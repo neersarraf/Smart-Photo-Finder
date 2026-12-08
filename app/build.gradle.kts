@@ -23,7 +23,8 @@ android {
       ?.takeIf { it.matches(Regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$")) } ?: "1.0.0"
     val ciGithubRepo = providers.gradleProperty("githubRepoSlug").orNull
       ?.trim()
-      ?.takeIf { it.matches(Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")) } ?: ""
+      ?.takeIf { it.matches(Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")) }
+      ?: "neersarraf/Smart-Photo-Finder"
 
     applicationId = "com.aistudio.smartphotofinder.kxqmvz"
     minSdk = 24

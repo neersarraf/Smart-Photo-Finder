@@ -162,6 +162,8 @@ jobs:
         env:
           SIGNED_RELEASE: ${{ steps.signing.outputs.signed_release }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
           REPO_SLUG: ${{ github.repository }}
         run: |
           mkdir -p dist
@@ -175,10 +177,30 @@ jobs:
           OUT_APK="dist/${APK_FILENAME}"
           cp "$SRC_APK" "$OUT_APK"
 
-          APK_SIZE_MB=$(awk -v bytes="$(stat -c%s "$OUT_APK")" 'BEGIN { printf "%.2f MB", bytes / 1048576 }')
+          APK_SIZE_BYTES=$(stat -c%s "$OUT_APK")
+          APK_SIZE_MB=$(awk -v bytes="$APK_SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / 1048576 }')
           APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
           APK_DOWNLOAD_URL="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/${APK_FILENAME}"
           RELEASE_PAGE_URL="https://github.com/${REPO_SLUG}/releases/tag/${RELEASE_TAG}"
+          ALL_RELEASES_URL="https://github.com/${REPO_SLUG}/releases"
+          PUBLISHED_DATE=$(date -u +%Y-%m-%d)
+
+          cat <<EOF > dist/latest-release.json
+          {
+            "tagName": "${RELEASE_TAG}",
+            "versionCode": ${APP_VERSION_CODE},
+            "versionName": "${APP_VERSION_NAME}",
+            "releaseName": "SmartPhoto Finder ${RELEASE_TAG}",
+            "releaseNotes": "SmartPhoto Finder ${RELEASE_TAG} (Build ${APP_VERSION_CODE}) — ${APK_SIZE_MB}",
+            "apkFileName": "${APK_FILENAME}",
+            "apkSizeBytes": ${APK_SIZE_BYTES},
+            "apkSha256": "${APK_SHA256}",
+            "apkDownloadUrl": "${APK_DOWNLOAD_URL}",
+            "releasePageUrl": "${RELEASE_PAGE_URL}",
+            "allReleasesUrl": "${ALL_RELEASES_URL}",
+            "publishedAt": "${PUBLISHED_DATE}"
+          }
+          EOF
 
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
           echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
@@ -208,7 +230,9 @@ jobs:
             - **APK File:** `${{ steps.package.outputs.apk_filename }}` (${{ steps.package.outputs.apk_size }})
             - **SHA-256:** `${{ steps.package.outputs.apk_sha256 }}`
             - **Auto-Update Pre-Configured:** This APK automatically checks `${{ github.repository }}` for future releases on launch.
-          files: ${{ steps.package.outputs.apk_path }}
+          files: |
+            ${{ steps.package.outputs.apk_path }}
+            dist/latest-release.json
 
       - name: Write APK Location Summary
         env:
