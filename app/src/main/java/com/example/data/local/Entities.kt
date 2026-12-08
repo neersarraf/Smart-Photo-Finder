@@ -1,0 +1,172 @@
+package com.example.data.local
+
+import androidx.room.ColumnInfo
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import com.example.domain.model.PhotoCategory
+
+@Entity(
+    tableName = "indexed_photos",
+    indices = [
+        Index(value = ["assetId"], unique = true),
+        Index(value = ["category"]),
+        Index(value = ["userOverrideCategory"]),
+        Index(value = ["fileSizeBytes"]),
+        Index(value = ["createdAt"]),
+        Index(value = ["folderName"]),
+        Index(value = ["city"]),
+        Index(value = ["country"]),
+        Index(value = ["faceCount"]),
+        Index(value = ["mimeType"]),
+        Index(value = ["orientation"]),
+        Index(value = ["sizeHash"])
+    ]
+)
+data class IndexedPhotoEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val assetId: String,
+    val contentUri: String,
+    val filePath: String,
+    val fileName: String,
+    val folderName: String,
+    val fileSizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val mimeType: String,
+    val formatTag: String,
+    val orientation: String,
+    val createdAt: Long,
+    val modifiedAt: Long,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val city: String? = null,
+    val state: String? = null,
+    val country: String? = null,
+    val category: String = PhotoCategory.PHOTO.dbValue,
+    val categoryConfidence: Float = 0f,
+    val userOverrideCategory: String? = null,
+    val faceCount: Int = 0,
+    val ocrText: String = "",
+    val hasExifCamera: Boolean = false,
+    val cameraMakeModel: String? = null,
+    val sizeHash: String = "",
+    val isIndexed: Boolean = false
+) {
+    val effectiveCategory: PhotoCategory
+        get() = PhotoCategory.fromDb(userOverrideCategory ?: category)
+}
+
+@Entity(
+    tableName = "photo_faces",
+    foreignKeys = [
+        ForeignKey(
+            entity = IndexedPhotoEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["photoId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["photoId"]),
+        Index(value = ["clusterId"])
+    ]
+)
+data class PhotoFaceEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val photoId: Long,
+    val clusterId: Long? = null,
+    val boxLeft: Float,
+    val boxTop: Float,
+    val boxWidth: Float,
+    val boxHeight: Float,
+    val faceThumbPath: String? = null,
+    @ColumnInfo(typeAffinity = ColumnInfo.BLOB)
+    val embeddingBlob: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PhotoFaceEntity) return false
+        return id == other.id && photoId == other.photoId && clusterId == other.clusterId
+    }
+
+    override fun hashCode(): Int = (id * 31 + photoId).toInt()
+}
+
+@Entity(
+    tableName = "face_clusters",
+    indices = [
+        Index(value = ["contactId"]),
+        Index(value = ["displayName"])
+    ]
+)
+data class FaceClusterEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val displayName: String,
+    val contactId: String? = null,
+    val contactName: String? = null,
+    val representativePhotoId: Long? = null,
+    val representativePhotoUri: String? = null,
+    val representativeThumbPath: String? = null,
+    val representativeBoxLeft: Float = 0f,
+    val representativeBoxTop: Float = 0f,
+    val representativeBoxWidth: Float = 1f,
+    val representativeBoxHeight: Float = 1f,
+    @ColumnInfo(typeAffinity = ColumnInfo.BLOB)
+    val centroidBlob: ByteArray,
+    val photoCount: Int = 1
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FaceClusterEntity) return false
+        return id == other.id &&
+            displayName == other.displayName &&
+            contactId == other.contactId &&
+            representativeThumbPath == other.representativeThumbPath &&
+            photoCount == other.photoCount
+    }
+
+    override fun hashCode(): Int = id.hashCode()
+}
+
+@Entity(tableName = "location_cache")
+data class LocationCacheEntity(
+    @PrimaryKey val gridKey: String,
+    val locality: String? = null,
+    val city: String? = null,
+    val state: String? = null,
+    val country: String? = null,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class CategoryCountRow(
+    val effectiveCategory: String,
+    val totalCount: Int
+)
+
+data class FolderCountRow(
+    val folderName: String,
+    val totalCount: Int
+)
+
+data class PlaceCountRow(
+    val country: String,
+    val city: String,
+    val totalCount: Int,
+    val samplePhotoUri: String?
+)
+
+data class FaceWithClusterRow(
+    val faceId: Long,
+    val photoId: Long,
+    val clusterId: Long?,
+    val displayName: String?,
+    val contactId: String?,
+    val contactName: String?,
+    val faceThumbPath: String?,
+    val boxLeft: Float,
+    val boxTop: Float,
+    val boxWidth: Float,
+    val boxHeight: Float
+)

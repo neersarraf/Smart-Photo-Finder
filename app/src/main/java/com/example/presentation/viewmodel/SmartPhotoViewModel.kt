@@ -1,0 +1,488 @@
+package com.example.presentation.viewmodel
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.FaceClusterEntity
+import com.example.data.local.FaceWithClusterRow
+import com.example.data.local.FolderCountRow
+import com.example.data.local.IndexedPhotoEntity
+import com.example.data.local.PlaceCountRow
+import com.example.data.permissions.PermissionManager
+import com.example.data.permissions.PermissionSnapshot
+import com.example.data.repository.SmartPhotoRepository
+import com.example.domain.model.AppSettings
+import com.example.domain.model.DeviceContact
+import com.example.domain.model.FaceFilterMode
+import com.example.domain.model.IndexingProgress
+import com.example.domain.model.LocationFilterMode
+import com.example.domain.model.PhotoCategory
+import com.example.domain.model.PhotoFilterCriteria
+import com.example.domain.model.PhotoSortOption
+import com.example.domain.model.ThemeMode
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+class SmartPhotoViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository = SmartPhotoRepository.getInstance(application)
+
+    val settings: StateFlow<AppSettings> = repository.settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = AppSettings()
+    )
+
+    val isUsingTfliteMobileFaceNet: Boolean
+        get() = repository.faceRecognition.isUsingMobileFaceNetTflite
+
+    private val _permissions = MutableStateFlow(PermissionManager.snapshot(application))
+    val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
+
+    val indexingProgress: StateFlow<IndexingProgress> = repository.indexingProgress
+
+    val totalPhotoCount: StateFlow<Int> = repository.totalPhotoCount.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        0
+    )
+
+    val indexedPhotoCount: StateFlow<Int> = repository.indexedPhotoCount.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        0
+    )
+
+    private val _filterCriteria = MutableStateFlow(PhotoFilterCriteria())
+    val filterCriteria: StateFlow<PhotoFilterCriteria> = _filterCriteria.asStateFlow()
+
+    private val _draftCriteria = MutableStateFlow(PhotoFilterCriteria())
+    val draftCriteria: StateFlow<PhotoFilterCriteria> = _draftCriteria.asStateFlow()
+
+    val filteredPhotos: StateFlow<List<IndexedPhotoEntity>> = _filterCriteria
+        .debounce { criteria -> if (criteria.searchQuery.isNotBlank()) 60L else 0L }
+        .flatMapLatest { criteria -> repository.observeFilteredPhotos(criteria) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    val draftMatchCount: StateFlow<Int> = _draftCriteria
+        .debounce(40)
+        .flatMapLatest { criteria -> repository.observeFilteredCount(criteria) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = 0
+        )
+
+    val categoryCounts: StateFlow<Map<PhotoCategory, Int>> = repository.categoryCounts
+        .map { rows ->
+            rows.associate { PhotoCategory.fromDb(it.effectiveCategory) to it.totalCount }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val folders: StateFlow<List<FolderCountRow>> = repository.folders.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val places: StateFlow<List<PlaceCountRow>> = repository.places.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val placesByCountry: StateFlow<Map<String, List<PlaceCountRow>>> = repository.places
+        .map { rows -> rows.groupBy { it.country } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val faceClusters: StateFlow<List<FaceClusterEntity>> = repository.faceClusters.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    private val _selectedPhotoIds = MutableStateFlow<Set<Long>>(emptySet())
+    val selectedPhotoIds: StateFlow<Set<Long>> = _selectedPhotoIds.asStateFlow()
+
+    private val _deviceContacts = MutableStateFlow<List<DeviceContact>>(emptyList())
+    val deviceContacts: StateFlow<List<DeviceContact>> = _deviceContacts.asStateFlow()
+
+    private val _visualSearchBusy = MutableStateFlow(false)
+    val visualSearchBusy: StateFlow<Boolean> = _visualSearchBusy.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    fun refreshPermissions(autoSyncIfGranted: Boolean = false) {
+        val snap = PermissionManager.snapshot(getApplication())
+        _permissions.value = snap
+        if (autoSyncIfGranted && snap.canScanGallery) {
+            repository.indexer.startIncrementalSync(forceFullReindex = false)
+        }
+    }
+
+    fun completeOnboardingAndSync() {
+        viewModelScope.launch {
+            repository.setOnboardingCompleted(true)
+            val snap = PermissionManager.snapshot(getApplication())
+            _permissions.value = snap
+            if (snap.canScanGallery) {
+                repository.indexer.startIncrementalSync(forceFullReindex = false)
+            }
+        }
+    }
+
+    fun startIncrementalSync(forceFullReindex: Boolean = false) {
+        repository.indexer.startIncrementalSync(forceFullReindex = forceFullReindex)
+    }
+
+    fun pauseIndexing() = repository.indexer.pause()
+    fun resumeIndexing() = repository.indexer.resume()
+    fun stopIndexing() = repository.indexer.stop()
+
+    fun importPickedPhotos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        repository.indexer.importPickedUris(uris)
+        showMessage("Importing ${uris.size} photo(s) for offline indexing…")
+    }
+
+    fun addCustomFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            repository.addCustomFolderUri(treeUri)
+            repository.indexer.startIncrementalSync(forceFullReindex = false)
+            showMessage("Added custom folder to offline index")
+        }
+    }
+
+    fun removeCustomFolder(uriString: String) {
+        viewModelScope.launch {
+            repository.removeCustomFolderUri(uriString)
+            showMessage("Removed custom folder")
+        }
+    }
+
+    // --- Search & Filter Controls ---
+
+    fun updateSearchQuery(query: String) {
+        _filterCriteria.update {
+            it.copy(
+                searchQuery = query,
+                sortBy = if (query.isNotBlank() && it.sortBy == PhotoSortOption.DATE_DESC) {
+                    PhotoSortOption.RELEVANCE
+                } else if (query.isBlank() && it.sortBy == PhotoSortOption.RELEVANCE && it.visualMatchedPhotoIds == null) {
+                    PhotoSortOption.DATE_DESC
+                } else {
+                    it.sortBy
+                }
+            )
+        }
+    }
+
+    fun updateSort(sortOption: PhotoSortOption) {
+        _filterCriteria.update { it.copy(sortBy = sortOption) }
+    }
+
+    fun clearAllFilters() {
+        _filterCriteria.value = PhotoFilterCriteria()
+        _draftCriteria.value = PhotoFilterCriteria()
+    }
+
+    fun clearVisualSearch() {
+        _filterCriteria.update {
+            it.copy(
+                visualMatchedPhotoIds = null,
+                visualMatchLabel = null,
+                sortBy = PhotoSortOption.DATE_DESC
+            )
+        }
+    }
+
+    fun toggleQuickFilter(chipKey: String) {
+        _filterCriteria.update { current ->
+            when (chipKey) {
+                "ALL" -> PhotoFilterCriteria(searchQuery = current.searchQuery, sortBy = current.sortBy)
+                "FACES" -> current.copy(
+                    faceFilterMode = if (current.faceFilterMode == FaceFilterMode.ANY_FACE) null else FaceFilterMode.ANY_FACE
+                )
+                "HANDWRITTEN" -> toggleCategory(current, PhotoCategory.HANDWRITTEN_PAPER)
+                "TYPED" -> toggleCategory(current, PhotoCategory.TYPED_DOCUMENT)
+                "SCREENSHOTS" -> toggleCategory(current, PhotoCategory.SCREENSHOT)
+                "PLACES" -> current.copy(
+                    locationFilterMode = if (current.locationFilterMode == LocationFilterMode.HAS_LOCATION) null else LocationFilterMode.HAS_LOCATION
+                )
+                "LARGE" -> current.copy(
+                    onlyLargeOrDuplicates = !current.onlyLargeOrDuplicates,
+                    sortBy = if (!current.onlyLargeOrDuplicates) PhotoSortOption.SIZE_DESC else PhotoSortOption.DATE_DESC
+                )
+                "WHATSAPP" -> {
+                    val hasWa = current.folders.any { it.equals("WhatsApp", ignoreCase = true) }
+                    current.copy(
+                        folders = if (hasWa) {
+                            current.folders.filterNot { it.equals("WhatsApp", ignoreCase = true) }.toSet()
+                        } else {
+                            current.folders + "WhatsApp"
+                        }
+                    )
+                }
+                else -> current
+            }
+        }
+    }
+
+    private fun toggleCategory(current: PhotoFilterCriteria, cat: PhotoCategory): PhotoFilterCriteria {
+        val next = if (cat in current.categories) current.categories - cat else current.categories + cat
+        return current.copy(categories = next)
+    }
+
+    // Draft filter sheet lifecycle
+    fun openFilterSheet() {
+        _draftCriteria.value = _filterCriteria.value
+    }
+
+    fun updateDraft(transform: (PhotoFilterCriteria) -> PhotoFilterCriteria) {
+        _draftCriteria.update(transform)
+    }
+
+    fun resetDraftFilters() {
+        _draftCriteria.value = PhotoFilterCriteria(searchQuery = _filterCriteria.value.searchQuery)
+    }
+
+    fun applyDraftFilters() {
+        _filterCriteria.value = _draftCriteria.value
+    }
+
+    // Drill-down helpers from Explore tabs
+    fun filterByCategory(category: PhotoCategory) {
+        _filterCriteria.value = PhotoFilterCriteria(categories = setOf(category))
+    }
+
+    fun filterByCluster(clusterId: Long) {
+        _filterCriteria.value = PhotoFilterCriteria(
+            faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+            selectedClusterIds = setOf(clusterId),
+            peopleMatchAll = true
+        )
+    }
+
+    fun filterByPeople(clusterIds: Set<Long>, matchAllTogether: Boolean, soloOnly: Boolean = false) {
+        if (clusterIds.isEmpty()) return
+        _filterCriteria.value = PhotoFilterCriteria(
+            faceFilterMode = if (soloOnly && clusterIds.size == 1) FaceFilterMode.SINGLE_PERSON else FaceFilterMode.SPECIFIC_PEOPLE,
+            selectedClusterIds = clusterIds,
+            peopleMatchAll = matchAllTogether
+        )
+    }
+
+    fun togglePeopleMatchMode() {
+        _filterCriteria.update { it.copy(peopleMatchAll = !it.peopleMatchAll) }
+    }
+
+    fun toggleSoloForSelectedPerson() {
+        _filterCriteria.update { cur ->
+            val nextMode = if (cur.faceFilterMode == FaceFilterMode.SINGLE_PERSON) {
+                FaceFilterMode.SPECIFIC_PEOPLE
+            } else {
+                FaceFilterMode.SINGLE_PERSON
+            }
+            cur.copy(faceFilterMode = nextMode)
+        }
+    }
+
+    fun clearPeopleFilter() {
+        _filterCriteria.update {
+            it.copy(
+                selectedClusterIds = emptySet(),
+                faceFilterMode = null,
+                peopleMatchAll = true
+            )
+        }
+    }
+
+    fun filterByCity(city: String) {
+        _filterCriteria.value = PhotoFilterCriteria(selectedCities = setOf(city))
+    }
+
+    fun filterByCountry(country: String) {
+        _filterCriteria.value = PhotoFilterCriteria(selectedCountries = setOf(country))
+    }
+
+    fun activateNearMeFilter(onReady: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            val coords = repository.getCurrentLocation()
+            if (coords != null) {
+                _filterCriteria.update {
+                    it.copy(
+                        locationFilterMode = LocationFilterMode.NEAR_ME,
+                        nearLatitude = coords.first,
+                        nearLongitude = coords.second
+                    )
+                }
+                _draftCriteria.update {
+                    it.copy(
+                        locationFilterMode = LocationFilterMode.NEAR_ME,
+                        nearLatitude = coords.first,
+                        nearLongitude = coords.second
+                    )
+                }
+                showMessage("Filtering photos within 25 km of your location")
+                onReady?.invoke()
+            } else {
+                showMessage("Location unavailable. Grant Location permission to filter Near Me.")
+            }
+        }
+    }
+
+    // --- Camera Visual Lookup ---
+
+    fun runCameraFaceSearch(bitmap: Bitmap, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _visualSearchBusy.value = true
+            try {
+                val result = repository.visualFaceSearch(bitmap)
+                if (result.matchedPhotoIds.isNotEmpty()) {
+                    _filterCriteria.value = PhotoFilterCriteria(
+                        visualMatchedPhotoIds = result.matchedPhotoIds,
+                        visualMatchLabel = result.summaryLabel,
+                        sortBy = PhotoSortOption.RELEVANCE
+                    )
+                    showMessage("Found ${result.matchedPhotoIds.size} matching photo(s)")
+                    onComplete(true)
+                } else {
+                    showMessage(result.summaryLabel)
+                    onComplete(false)
+                }
+            } finally {
+                _visualSearchBusy.value = false
+            }
+        }
+    }
+
+    fun runCameraDocumentSearch(bitmap: Bitmap, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _visualSearchBusy.value = true
+            try {
+                val result = repository.visualDocumentSearch(bitmap)
+                if (result.matchedPhotoIds.isNotEmpty()) {
+                    _filterCriteria.value = PhotoFilterCriteria(
+                        visualMatchedPhotoIds = result.matchedPhotoIds,
+                        visualMatchLabel = result.summaryLabel,
+                        sortBy = PhotoSortOption.RELEVANCE
+                    )
+                    showMessage("Found ${result.matchedPhotoIds.size} matching document(s)")
+                    onComplete(true)
+                } else {
+                    showMessage(result.summaryLabel)
+                    onComplete(false)
+                }
+            } finally {
+                _visualSearchBusy.value = false
+            }
+        }
+    }
+
+    // --- Multi-Select ---
+
+    fun togglePhotoSelection(photoId: Long) {
+        _selectedPhotoIds.update { current ->
+            if (photoId in current) current - photoId else current + photoId
+        }
+    }
+
+    fun clearSelection() {
+        _selectedPhotoIds.value = emptySet()
+    }
+
+    fun deletePhotosFromIndex(ids: List<Long>) {
+        viewModelScope.launch {
+            repository.deletePhotosFromIndex(ids)
+            _selectedPhotoIds.value = emptySet()
+            showMessage("Removed ${ids.size} photo(s) from index")
+        }
+    }
+
+    // --- Detail & Faces ---
+
+    fun observePhoto(photoId: Long): Flow<IndexedPhotoEntity?> = repository.observePhotoById(photoId)
+    fun observeFacesForPhoto(photoId: Long): Flow<List<FaceWithClusterRow>> = repository.observeFacesForPhoto(photoId)
+
+    fun overridePhotoCategory(photoId: Long, category: PhotoCategory) {
+        viewModelScope.launch {
+            repository.setUserCategoryOverride(photoId, category)
+            showMessage("Category updated to ${category.displayName}")
+        }
+    }
+
+    fun renameCluster(clusterId: Long, newName: String) {
+        viewModelScope.launch {
+            repository.renameCluster(clusterId, newName)
+            showMessage("Renamed to $newName")
+        }
+    }
+
+    fun linkClusterToContact(clusterId: Long, contact: DeviceContact) {
+        viewModelScope.launch {
+            repository.linkClusterToContact(clusterId, contact)
+            showMessage("Linked to ${contact.name}")
+        }
+    }
+
+    fun mergeClusters(sourceId: Long, targetId: Long) {
+        viewModelScope.launch {
+            repository.mergeClusters(sourceId, targetId)
+            showMessage("Merged face clusters")
+        }
+    }
+
+    fun loadContacts(query: String = "") {
+        viewModelScope.launch {
+            _deviceContacts.value = repository.loadContacts(query)
+        }
+    }
+
+    // --- Settings ---
+
+    fun setFaceMatchThreshold(threshold: Float) {
+        viewModelScope.launch { repository.setFaceMatchThreshold(threshold) }
+    }
+
+    fun setChargingOnlyIndexing(enabled: Boolean) {
+        viewModelScope.launch { repository.setChargingOnlyIndexing(enabled) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { repository.setThemeMode(mode) }
+    }
+
+    fun clearAiCaches() {
+        viewModelScope.launch {
+            repository.clearAiCaches()
+            showMessage("Cleared OCR, Face, and Location caches")
+        }
+    }
+
+    fun showMessage(msg: String) {
+        _snackbarMessage.value = msg
+    }
+
+    fun consumeMessage() {
+        _snackbarMessage.value = null
+    }
+}

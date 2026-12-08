@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">SmartPhoto Finder</string>
+    <string name="privacy_badge">100% On-Device — Your photos never leave your phone</string>
+    <string name="onboarding_title">Find Any Photo Instantly</string>
+    <string name="onboarding_subtitle">Offline OCR, handwritten note detection, face clustering, and GPS indexing directly on your device.</string>
+    <string name="action_continue_gallery">Start Exploring Gallery</string>
+    <string name="action_pick_photos">Import Specific Photos (Zero Permissions)</string>
+    <string name="action_open_settings">Open App Settings</string>
+    <string name="action_grant">Grant</string>
+    <string name="badge_granted">Granted</string>
+    <string name="badge_required">Required</string>
+    <string name="badge_optional">Optional</string>
+    <string name="badge_limited">Selected Only</string>
+    <string name="partial_access_banner">Showing selected photos only. Expand access to index your full library.</string>
+    <string name="action_expand_access">Expand to All</string>
+    <string name="search_placeholder">Search files, OCR text, people, or cities…</string>
+    <string name="tab_search">Search</string>
+    <string name="tab_people">People</string>
+    <string name="tab_documents">Documents</string>
+    <string name="tab_places">Places</string>
+    <string name="tab_settings">Settings</string>
+    <string name="indexing_channel_name">Offline Photo Indexing</string>
+    <string name="indexing_channel_desc">Shows live progress while SmartPhoto Finder indexes photos locally on-device.</string>
+    <string name="camera_mode_face">Find Face</string>
+    <string name="camera_mode_document">Find Document / Text</string>
+    <string name="cd_camera_search">Live camera visual search</string>
+    <string name="cd_advanced_filters">Open advanced filters</string>
+    <string name="cd_clear_search">Clear search query</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_share">Share selected photos</string>
+    <string name="cd_delete">Delete selected photos</string>
+    <string name="cd_open_gallery">Open in default gallery</string>
+    <string name="cd_copy_ocr">Copy extracted OCR text</string>
+    <string name="cd_share_ocr">Share extracted OCR text</string>
+    <string name="cd_settings">Open settings</string>
+</resources>

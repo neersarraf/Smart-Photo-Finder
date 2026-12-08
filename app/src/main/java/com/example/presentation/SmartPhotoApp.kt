@@ -1,0 +1,392 @@
+package com.example.presentation
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Face
+import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import com.example.presentation.navigation.CameraSearchRoute
+import com.example.presentation.navigation.DocumentsRoute
+import com.example.presentation.navigation.HomeSearchRoute
+import com.example.presentation.navigation.OnboardingRoute
+import com.example.presentation.navigation.PeopleRoute
+import com.example.presentation.navigation.PhotoDetailRoute
+import com.example.presentation.navigation.PlacesRoute
+import com.example.presentation.navigation.SettingsRoute
+import com.example.presentation.screens.AdvancedFilterBottomSheet
+import com.example.presentation.screens.CameraSearchScreen
+import com.example.presentation.screens.DocumentsHubScreen
+import com.example.presentation.screens.HomeSearchScreen
+import com.example.presentation.screens.OnboardingScreen
+import com.example.presentation.screens.PeopleScreen
+import com.example.presentation.screens.PhotoDetailScreen
+import com.example.presentation.screens.PlacesHubScreen
+import com.example.presentation.screens.SettingsScreen
+import com.example.presentation.viewmodel.SmartPhotoViewModel
+import com.example.ui.theme.SmartPhotoFinderTheme
+
+private data class TopLevelTab(
+    val route: Any,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+private val TopLevelTabs = listOf(
+    TopLevelTab(HomeSearchRoute, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
+    TopLevelTab(PeopleRoute, "People", Icons.Filled.Face, Icons.Outlined.Face, "nav_tab_people"),
+    TopLevelTab(DocumentsRoute, "Documents", Icons.Filled.Description, Icons.Outlined.Description, "nav_tab_documents"),
+    TopLevelTab(PlacesRoute, "Places", Icons.Filled.LocationOn, Icons.Outlined.LocationOn, "nav_tab_places")
+)
+
+@Composable
+fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+    val indexingProgress by viewModel.indexingProgress.collectAsStateWithLifecycle()
+    val totalPhotoCount by viewModel.totalPhotoCount.collectAsStateWithLifecycle()
+    val indexedPhotoCount by viewModel.indexedPhotoCount.collectAsStateWithLifecycle()
+    val criteria by viewModel.filterCriteria.collectAsStateWithLifecycle()
+    val draftCriteria by viewModel.draftCriteria.collectAsStateWithLifecycle()
+    val draftMatchCount by viewModel.draftMatchCount.collectAsStateWithLifecycle()
+    val filteredPhotos by viewModel.filteredPhotos.collectAsStateWithLifecycle()
+    val categoryCounts by viewModel.categoryCounts.collectAsStateWithLifecycle()
+    val folders by viewModel.folders.collectAsStateWithLifecycle()
+    val places by viewModel.places.collectAsStateWithLifecycle()
+    val placesByCountry by viewModel.placesByCountry.collectAsStateWithLifecycle()
+    val faceClusters by viewModel.faceClusters.collectAsStateWithLifecycle()
+    val selectedIds by viewModel.selectedPhotoIds.collectAsStateWithLifecycle()
+    val deviceContacts by viewModel.deviceContacts.collectAsStateWithLifecycle()
+    val visualSearchBusy by viewModel.visualSearchBusy.collectAsStateWithLifecycle()
+    val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    var showFilterSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(snackbarMessage) {
+        snackbarMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            viewModel.consumeMessage()
+        }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshPermissions(autoSyncIfGranted = settings.onboardingCompleted)
+    }
+
+    SmartPhotoFinderTheme(themeMode = settings.themeMode) {
+        val navController = rememberNavController()
+        val backStackEntry by navController.currentBackStackEntryAsState()
+        val currentDest = backStackEntry?.destination
+
+        val showMainChrome = currentDest != null && (
+            currentDest.hasRoute<HomeSearchRoute>() ||
+                currentDest.hasRoute<PeopleRoute>() ||
+                currentDest.hasRoute<DocumentsRoute>() ||
+                currentDest.hasRoute<PlacesRoute>()
+            )
+
+        val startDestination: Any = remember(settings.onboardingCompleted) {
+            if (settings.onboardingCompleted) HomeSearchRoute else OnboardingRoute
+        }
+
+        fun navigateToTab(route: Any) {
+            navController.navigate(route) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+
+        if (showFilterSheet) {
+            AdvancedFilterBottomSheet(
+                draft = draftCriteria,
+                matchCount = draftMatchCount,
+                folders = folders,
+                places = places,
+                faceClusters = faceClusters,
+                onUpdateDraft = viewModel::updateDraft,
+                onRequestNearMe = { viewModel.activateNearMeFilter() },
+                onResetAll = viewModel::resetDraftFilters,
+                onApply = {
+                    viewModel.applyDraftFilters()
+                    showFilterSheet = false
+                },
+                onDismiss = { showFilterSheet = false }
+            )
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useNavRail = maxWidth >= 600.dp
+
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                contentWindowInsets = WindowInsets.safeDrawing,
+                containerColor = MaterialTheme.colorScheme.background,
+                bottomBar = {
+                    if (showMainChrome && !useNavRail) {
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            TopLevelTabs.forEach { tab ->
+                                val selected = currentDest?.hasRoute(tab.route::class) == true
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { navigateToTab(tab.route) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag(tab.testTag)
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    if (showMainChrome && useNavRail) {
+                        NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                            TopLevelTabs.forEach { tab ->
+                                val selected = currentDest?.hasRoute(tab.route::class) == true
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { navigateToTab(tab.route) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag(tab.testTag)
+                                )
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.weight(1f)) {
+                        NavHost(
+                            navController = navController,
+                            startDestination = startDestination
+                        ) {
+                            composable<OnboardingRoute> {
+                                OnboardingScreen(
+                                    permissions = permissions,
+                                    customFolderCount = settings.customFolderUris.size,
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
+                                    onImportPickedPhotos = viewModel::importPickedPhotos,
+                                    onAddCustomFolder = viewModel::addCustomFolder,
+                                    onContinueToApp = {
+                                        viewModel.completeOnboardingAndSync()
+                                        navController.navigate(HomeSearchRoute) {
+                                            popUpTo<OnboardingRoute> { inclusive = true }
+                                        }
+                                    }
+                                )
+                            }
+
+                            composable<HomeSearchRoute> {
+                                HomeSearchScreen(
+                                    photos = filteredPhotos,
+                                    totalPhotoCount = totalPhotoCount,
+                                    faceClusters = faceClusters,
+                                    criteria = criteria,
+                                    indexingProgress = indexingProgress,
+                                    permissions = permissions,
+                                    selectedIds = selectedIds,
+                                    onSearchQueryChange = viewModel::updateSearchQuery,
+                                    onToggleQuickFilter = viewModel::toggleQuickFilter,
+                                    onSortChange = viewModel::updateSort,
+                                    onTogglePeopleMatchMode = viewModel::togglePeopleMatchMode,
+                                    onToggleSoloPerson = viewModel::toggleSoloForSelectedPerson,
+                                    onClearPeopleFilter = viewModel::clearPeopleFilter,
+                                    onClearAllFilters = viewModel::clearAllFilters,
+                                    onClearVisualSearch = viewModel::clearVisualSearch,
+                                    onOpenFilterSheet = {
+                                        viewModel.openFilterSheet()
+                                        showFilterSheet = true
+                                    },
+                                    onOpenCameraSearch = { navController.navigate(CameraSearchRoute) },
+                                    onOpenSettings = { navController.navigate(SettingsRoute) },
+                                    onPhotoClick = { id -> navController.navigate(PhotoDetailRoute(id)) },
+                                    onToggleSelect = viewModel::togglePhotoSelection,
+                                    onClearSelection = viewModel::clearSelection,
+                                    onDeleteSelectedFromIndex = viewModel::deletePhotosFromIndex,
+                                    onPauseIndexing = viewModel::pauseIndexing,
+                                    onResumeIndexing = viewModel::resumeIndexing,
+                                    onStartSync = { viewModel.startIncrementalSync(forceFullReindex = false) },
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = true) },
+                                    onImportPickedPhotos = viewModel::importPickedPhotos,
+                                    onAddCustomFolder = viewModel::addCustomFolder
+                                )
+                            }
+
+                            composable<PeopleRoute> {
+                                PeopleScreen(
+                                    clusters = faceClusters,
+                                    contacts = deviceContacts,
+                                    permissions = permissions,
+                                    onClusterClick = { clusterId ->
+                                        viewModel.filterByCluster(clusterId)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onFilterMultiplePeople = { clusterIds, matchAllTogether ->
+                                        viewModel.filterByPeople(clusterIds, matchAllTogether)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onRenameCluster = viewModel::renameCluster,
+                                    onLinkClusterToContact = viewModel::linkClusterToContact,
+                                    onMergeClusters = viewModel::mergeClusters,
+                                    onLoadContacts = viewModel::loadContacts,
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) }
+                                )
+                            }
+
+                            composable<DocumentsRoute> {
+                                DocumentsHubScreen(
+                                    categoryCounts = categoryCounts,
+                                    onCategoryClick = { cat ->
+                                        viewModel.filterByCategory(cat)
+                                        navigateToTab(HomeSearchRoute)
+                                    }
+                                )
+                            }
+
+                            composable<PlacesRoute> {
+                                PlacesHubScreen(
+                                    placesByCountry = placesByCountry,
+                                    permissions = permissions,
+                                    onCityClick = { city ->
+                                        viewModel.filterByCity(city)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onCountryClick = { country ->
+                                        viewModel.filterByCountry(country)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onNearMeClick = {
+                                        viewModel.activateNearMeFilter {
+                                            navigateToTab(HomeSearchRoute)
+                                        }
+                                    },
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) }
+                                )
+                            }
+
+                            composable<SettingsRoute> {
+                                SettingsScreen(
+                                    settings = settings,
+                                    permissions = permissions,
+                                    totalPhotoCount = totalPhotoCount,
+                                    indexedPhotoCount = indexedPhotoCount,
+                                    isUsingTfliteMobileFaceNet = viewModel.isUsingTfliteMobileFaceNet,
+                                    onBack = { navController.popBackStack() },
+                                    onSyncNow = {
+                                        viewModel.startIncrementalSync(forceFullReindex = false)
+                                        viewModel.showMessage("Incremental offline sync started")
+                                    },
+                                    onFullReindex = {
+                                        viewModel.startIncrementalSync(forceFullReindex = true)
+                                        viewModel.showMessage("Full offline re-indexing started")
+                                    },
+                                    onClearCaches = viewModel::clearAiCaches,
+                                    onFaceThresholdChange = viewModel::setFaceMatchThreshold,
+                                    onChargingOnlyChange = viewModel::setChargingOnlyIndexing,
+                                    onThemeModeChange = viewModel::setThemeMode,
+                                    onAddCustomFolder = viewModel::addCustomFolder,
+                                    onRemoveCustomFolder = viewModel::removeCustomFolder
+                                )
+                            }
+
+                            composable<CameraSearchRoute> {
+                                CameraSearchScreen(
+                                    permissions = permissions,
+                                    isBusy = visualSearchBusy,
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
+                                    onFindFace = viewModel::runCameraFaceSearch,
+                                    onFindDocument = viewModel::runCameraDocumentSearch,
+                                    onMatchesFound = { navController.popBackStack() },
+                                    onBack = { navController.popBackStack() }
+                                )
+                            }
+
+                            composable<PhotoDetailRoute> { entry ->
+                                val route = entry.toRoute<PhotoDetailRoute>()
+                                val photo by viewModel.observePhoto(route.photoId).collectAsStateWithLifecycle(initialValue = null)
+                                val faces by viewModel.observeFacesForPhoto(route.photoId).collectAsStateWithLifecycle(initialValue = emptyList())
+                                PhotoDetailScreen(
+                                    photo = photo,
+                                    faces = faces,
+                                    contacts = deviceContacts,
+                                    permissions = permissions,
+                                    onBack = { navController.popBackStack() },
+                                    onOverrideCategory = viewModel::overridePhotoCategory,
+                                    onFilterByCluster = { clusterId ->
+                                        viewModel.filterByCluster(clusterId)
+                                        navController.popBackStack()
+                                    },
+                                    onLinkClusterToContact = viewModel::linkClusterToContact,
+                                    onLoadContacts = viewModel::loadContacts,
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
+                                    onDeletePhoto = { id -> viewModel.deletePhotosFromIndex(listOf(id)) },
+                                    onShowMessage = viewModel::showMessage
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

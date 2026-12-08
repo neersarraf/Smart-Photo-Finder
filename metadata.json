@@ -1,0 +1,6 @@
+{
+  "name": "SmartPhoto Finder",
+  "description": "100% offline on-device Android photo search with OCR document classification, face clustering, Contacts linking, GPS place grouping, and live camera visual lookup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

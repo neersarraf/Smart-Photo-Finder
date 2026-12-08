@@ -1,0 +1,170 @@
+package com.example.domain.model
+
+enum class PhotoCategory(
+    val dbValue: String,
+    val displayName: String,
+    val shortBadge: String,
+    val isDocumentType: Boolean
+) {
+    PHOTO("PHOTO", "Photo", "Photo", false),
+    SCREENSHOT("SCREENSHOT", "Screenshot", "Screen", true),
+    HANDWRITTEN_PAPER("HANDWRITTEN_PAPER", "Handwritten Paper", "Notes", true),
+    TYPED_DOCUMENT("TYPED_DOCUMENT", "Typed Document", "Typed", true),
+    RECEIPT_BILL("RECEIPT_BILL", "Receipt & Bill", "Receipt", true),
+    ID_CARD("ID_CARD", "ID Card", "ID", true),
+    WHITEBOARD("WHITEBOARD", "Whiteboard", "Board", true);
+
+    companion object {
+        fun fromDb(value: String?): PhotoCategory =
+            entries.firstOrNull { it.dbValue == value } ?: PHOTO
+
+        val documentCategories: List<PhotoCategory> =
+            entries.filter { it.isDocumentType }
+    }
+}
+
+enum class OrientationFilter(val dbValue: String, val label: String) {
+    PORTRAIT("PORTRAIT", "Portrait"),
+    LANDSCAPE("LANDSCAPE", "Landscape"),
+    SQUARE("SQUARE", "Square");
+
+    companion object {
+        fun fromDimensions(width: Int, height: Int): OrientationFilter {
+            if (width <= 0 || height <= 0) return PORTRAIT
+            val ratio = width.toFloat() / height.toFloat()
+            return when {
+                ratio in 0.9f..1.1f -> SQUARE
+                width > height -> LANDSCAPE
+                else -> PORTRAIT
+            }
+        }
+    }
+}
+
+enum class ResolutionFilter(val label: String, val description: String) {
+    LOW_RES("Low-Res", "< 720p"),
+    HD("HD", "720p – 1080p"),
+    FULL_HD("Full HD", "1080p – 4K"),
+    FOUR_K_PLUS("4K+", "≥ 8 MP")
+}
+
+enum class SizePreset(val label: String, val minBytes: Long?, val maxBytes: Long?) {
+    UNDER_500KB("< 500 KB", null, 500L * 1024L),
+    KB500_TO_2MB("500 KB – 2 MB", 500L * 1024L, 2L * 1024L * 1024L),
+    MB2_TO_10MB("2 MB – 10 MB", 2L * 1024L * 1024L, 10L * 1024L * 1024L),
+    OVER_10MB("> 10 MB", 10L * 1024L * 1024L, null)
+}
+
+enum class DatePreset(val label: String) {
+    TODAY("Today"),
+    LAST_7_DAYS("Last 7 Days"),
+    LAST_30_DAYS("Last 30 Days"),
+    THIS_YEAR("This Year"),
+    CUSTOM("Custom Range")
+}
+
+enum class FaceFilterMode(val label: String) {
+    ANY_FACE("Any Face"),
+    SINGLE_PERSON("Single Person"),
+    GROUP_3_PLUS("Group (3+ Faces)"),
+    NO_FACES("No Faces"),
+    SPECIFIC_PEOPLE("Selected People")
+}
+
+enum class LocationFilterMode(val label: String) {
+    HAS_LOCATION("With Location"),
+    NO_LOCATION("No Location"),
+    NEAR_ME("Near Me (25 km)")
+}
+
+enum class PhotoSortOption(val label: String) {
+    DATE_DESC("Newest First"),
+    DATE_ASC("Oldest First"),
+    SIZE_DESC("Largest Size"),
+    SIZE_ASC("Smallest Size"),
+    NAME_ASC("Name (A–Z)"),
+    RELEVANCE("Best Match")
+}
+
+enum class ThemeMode(val label: String) {
+    DARK("Darkroom"),
+    LIGHT("Daylight"),
+    SYSTEM("System")
+}
+
+data class PhotoFilterCriteria(
+    val searchQuery: String = "",
+    val categories: Set<PhotoCategory> = emptySet(),
+    val sizePreset: SizePreset? = null,
+    val minSizeBytes: Long? = null,
+    val maxSizeBytes: Long? = null,
+    val resolutionFilter: ResolutionFilter? = null,
+    val orientationFilter: OrientationFilter? = null,
+    val formats: Set<String> = emptySet(),
+    val datePreset: DatePreset? = null,
+    val dateFromMillis: Long? = null,
+    val dateToMillis: Long? = null,
+    val folders: Set<String> = emptySet(),
+    val faceFilterMode: FaceFilterMode? = null,
+    val selectedClusterIds: Set<Long> = emptySet(),
+    val peopleMatchAll: Boolean = true,
+    val locationFilterMode: LocationFilterMode? = null,
+    val selectedCities: Set<String> = emptySet(),
+    val selectedCountries: Set<String> = emptySet(),
+    val nearLatitude: Double? = null,
+    val nearLongitude: Double? = null,
+    val nearRadiusKm: Double = 25.0,
+    val onlyLargeOrDuplicates: Boolean = false,
+    val visualMatchedPhotoIds: List<Long>? = null,
+    val visualMatchLabel: String? = null,
+    val sortBy: PhotoSortOption = PhotoSortOption.DATE_DESC
+) {
+    fun effectiveMinSizeBytes(): Long? = minSizeBytes ?: sizePreset?.minBytes
+    fun effectiveMaxSizeBytes(): Long? = maxSizeBytes ?: sizePreset?.maxBytes
+
+    fun activeFilterCount(): Int {
+        var count = 0
+        if (categories.isNotEmpty()) count++
+        if (effectiveMinSizeBytes() != null || effectiveMaxSizeBytes() != null) count++
+        if (resolutionFilter != null) count++
+        if (orientationFilter != null) count++
+        if (formats.isNotEmpty()) count++
+        if (datePreset != null || dateFromMillis != null || dateToMillis != null) count++
+        if (folders.isNotEmpty()) count++
+        if (faceFilterMode != null || selectedClusterIds.isNotEmpty()) count++
+        if (locationFilterMode != null || selectedCities.isNotEmpty() || selectedCountries.isNotEmpty()) count++
+        if (onlyLargeOrDuplicates) count++
+        if (visualMatchedPhotoIds != null) count++
+        return count
+    }
+
+    fun hasAnyActiveFilters(): Boolean =
+        searchQuery.isNotBlank() || activeFilterCount() > 0
+}
+
+data class AppSettings(
+    val faceMatchThreshold: Float = 0.65f,
+    val chargingOnlyIndexing: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val onboardingCompleted: Boolean = false,
+    val customFolderUris: Set<String> = emptySet()
+)
+
+data class IndexingProgress(
+    val isRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val indexedCount: Int = 0,
+    val totalCount: Int = 0,
+    val currentFileName: String = "",
+    val statusMessage: String = "Ready",
+    val errorMessage: String? = null
+) {
+    val fraction: Float
+        get() = if (totalCount > 0) (indexedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class DeviceContact(
+    val id: String,
+    val name: String,
+    val photoUri: String? = null
+)

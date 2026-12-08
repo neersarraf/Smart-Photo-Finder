@@ -1,0 +1,72 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.AppSettings
+import com.example.domain.model.ThemeMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.smartPhotoDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "smart_photo_settings"
+)
+
+class PreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val FACE_THRESHOLD = floatPreferencesKey("face_match_threshold")
+        val CHARGING_ONLY = booleanPreferencesKey("charging_only_indexing")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val ONBOARDING_DONE = booleanPreferencesKey("onboarding_completed")
+        val CUSTOM_FOLDERS = stringSetPreferencesKey("custom_folder_uris")
+    }
+
+    val settingsFlow: Flow<AppSettings> = context.smartPhotoDataStore.data.map { prefs ->
+        val themeStr = prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name
+        val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
+        AppSettings(
+            faceMatchThreshold = prefs[Keys.FACE_THRESHOLD] ?: 0.65f,
+            chargingOnlyIndexing = prefs[Keys.CHARGING_ONLY] ?: false,
+            themeMode = themeMode,
+            onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
+            customFolderUris = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
+        )
+    }
+
+    suspend fun setFaceMatchThreshold(threshold: Float) {
+        context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.45f, 0.90f) }
+    }
+
+    suspend fun setChargingOnlyIndexing(enabled: Boolean) {
+        context.smartPhotoDataStore.edit { it[Keys.CHARGING_ONLY] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.smartPhotoDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.smartPhotoDataStore.edit { it[Keys.ONBOARDING_DONE] = completed }
+    }
+
+    suspend fun addCustomFolderUri(uriString: String) {
+        context.smartPhotoDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
+            prefs[Keys.CUSTOM_FOLDERS] = current + uriString
+        }
+    }
+
+    suspend fun removeCustomFolderUri(uriString: String) {
+        context.smartPhotoDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
+            prefs[Keys.CUSTOM_FOLDERS] = current - uriString
+        }
+    }
+}
