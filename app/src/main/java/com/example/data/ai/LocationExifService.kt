@@ -38,11 +38,15 @@ class LocationExifService(
     private val dao: SmartPhotoDao
 ) {
 
-    fun extractExif(uri: Uri, formatTag: String = ""): ExifMetadataResult {
+    fun extractExif(uri: Uri, formatTag: String = "", folderName: String = ""): ExifMetadataResult {
         if (formatTag.equals("PNG", ignoreCase = true) ||
             formatTag.equals("WEBP", ignoreCase = true) ||
             formatTag.equals("GIF", ignoreCase = true)
         ) {
+            return ExifMetadataResult()
+        }
+        val lowerFolder = folderName.lowercase(Locale.US)
+        if (lowerFolder.isNotEmpty() && NON_EXIF_FOLDER_HINTS.any { lowerFolder.contains(it) }) {
             return ExifMetadataResult()
         }
 
@@ -178,6 +182,26 @@ class LocationExifService(
     companion object {
         // ~0.018 degrees latitude ≈ 2.0 km spatial bucket
         private const val GRID_STEP_DEG = 0.018
+
+        private val NON_EXIF_FOLDER_HINTS = listOf(
+            "whatsapp",
+            "screenshot",
+            "download",
+            "instagram",
+            "telegram",
+            "facebook",
+            "messenger",
+            "snapchat",
+            "pinterest",
+            "twitter",
+            "reddit",
+            "sticker",
+            "meme",
+            "status",
+            "saved",
+            "received",
+            "share"
+        )
 
         fun toSpatialGridKey(lat: Double, lng: Double): String {
             val latBucket = (lat / GRID_STEP_DEG).roundToLong()

@@ -71,6 +71,12 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         0
     )
 
+    val faceIndexedPhotoCount: StateFlow<Int> = repository.faceIndexedPhotoCount.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        0
+    )
+
     private val _filterCriteria = MutableStateFlow(PhotoFilterCriteria())
     val filterCriteria: StateFlow<PhotoFilterCriteria> = _filterCriteria.asStateFlow()
 
@@ -301,6 +307,28 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             selectedClusterIds = setOf(clusterId),
             peopleMatchAll = true
         )
+    }
+
+    fun selectPersonFromSearch(clusterId: Long) {
+        _filterCriteria.update { cur ->
+            val updatedIds = if (clusterId in cur.selectedClusterIds) {
+                cur.selectedClusterIds
+            } else {
+                cur.selectedClusterIds + clusterId
+            }
+            cur.copy(
+                searchQuery = "",
+                faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+                selectedClusterIds = updatedIds,
+                excludedClusterIds = cur.excludedClusterIds - clusterId,
+                peopleMatchAll = true,
+                sortBy = if (cur.sortBy == PhotoSortOption.RELEVANCE && cur.visualMatchedPhotoIds == null) {
+                    PhotoSortOption.DATE_DESC
+                } else {
+                    cur.sortBy
+                }
+            )
+        }
     }
 
     fun filterByPeople(

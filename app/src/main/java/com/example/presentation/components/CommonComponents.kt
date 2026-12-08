@@ -196,18 +196,31 @@ fun IndexingProgressBanner(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    val speedEtaSuffix = buildString {
+                        if (!progress.isPaused && progress.photosPerSecond >= 1f) {
+                            append(" • ${progress.photosPerSecond.toInt()}/s")
+                        }
+                        if (!progress.isPaused && progress.etaSeconds in 1..3600) {
+                            val mins = progress.etaSeconds / 60
+                            val secs = progress.etaSeconds % 60
+                            val etaText = if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
+                            append(" • ~$etaText left")
+                        }
+                    }
                     Text(
                         text = if (progress.totalCount > 0) {
-                            "${progress.indexedCount} / ${progress.totalCount} photos"
+                            "${progress.indexedCount} / ${progress.totalCount}$speedEtaSuffix"
                         } else {
                             progress.statusMessage
                         },
                         style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (expanded && progress.currentFileName.isNotBlank()) {
                         Text(
-                            text = progress.currentFileName,
+                            text = "Search & filters work live • ${progress.currentFileName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -100,10 +101,13 @@ import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
 import com.example.presentation.components.IndexingProgressBanner
 import com.example.presentation.components.MediaActionHelper
+import com.example.presentation.components.NamePersonDialog
 import com.example.presentation.components.PartialAccessBanner
+import com.example.presentation.components.PeopleSearchStrip
 import com.example.presentation.components.UpdateAvailableBanner
 import com.example.presentation.components.categoryAccentColor
 import com.example.presentation.components.categoryIcon
+import com.example.presentation.components.isUnnamedPerson
 import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 
@@ -157,6 +161,10 @@ fun HomeSearchScreen(
     onRefreshPermissions: () -> Unit,
     onImportPickedPhotos: (List<Uri>) -> Unit,
     onAddCustomFolder: (Uri) -> Unit,
+    onSelectPersonCluster: (Long) -> Unit = {},
+    onOpenPeopleTab: () -> Unit = {},
+    onRenameCluster: (Long, String) -> Unit = { _, _ -> },
+    onMergeClusters: (Long, Long) -> Unit = { _, _ -> },
     availableUpdate: GitHubReleaseInfo? = null,
     onDismissUpdateBanner: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
@@ -164,6 +172,36 @@ fun HomeSearchScreen(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<com.example.data.local.FaceClusterEntity?>(null) }
+
+    val activeVisibleClusters = remember(faceClusters) {
+        faceClusters.filter { !it.isHidden }
+    }
+    val matchingPeopleSuggestions = remember(activeVisibleClusters, criteria.searchQuery) {
+        val q = criteria.searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            emptyList()
+        } else {
+            val tokens = q.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            activeVisibleClusters.filter { cluster ->
+                val name = cluster.displayName.lowercase()
+                val contact = cluster.contactName?.lowercase().orEmpty()
+                name.contains(q) || contact.contains(q) || tokens.any { token ->
+                    token.length >= 2 && (name.contains(token) || contact.contains(token))
+                }
+            }.take(12)
+        }
+    }
+
+    renameTarget?.let { target ->
+        NamePersonDialog(
+            cluster = target,
+            allClusters = faceClusters,
+            onSaveName = { newName -> onRenameCluster(target.id, newName) },
+            onMergeIntoExisting = { targetId -> onMergeClusters(target.id, targetId) },
+            onDismiss = { renameTarget = null }
+        )
+    }
 
     val expandAccessLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -461,6 +499,34 @@ fun HomeSearchScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                if (activePeople.size == 1 && excludedPeople.isEmpty()) {
+                                    val singlePerson = activePeople.first()
+                                    if (singlePerson.isUnnamedPerson()) {
+                                        FilledTonalButton(
+                                            onClick = { renameTarget = singlePerson },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.testTag("active_person_add_name_button")
+                                        ) {
+                                            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Add Name", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = { renameTarget = singlePerson },
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .testTag("active_person_edit_name_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Edit,
+                                                contentDescription = "Edit person name",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 IconButton(
                                     onClick = onClearPeopleFilter,
                                     modifier = Modifier
@@ -554,6 +620,36 @@ fun HomeSearchScreen(
                             modifier = Modifier.testTag("quick_chip_${chip.key.lowercase()}")
                         )
                     }
+                }
+
+                // Google Photos-Style People Face Strip:
+                // 1) Instant matching people suggestions while typing a name in the search bar
+                // 2) Horizontal distinct People faces strip when browsing all photos or Faces filter
+                if (matchingPeopleSuggestions.isNotEmpty()) {
+                    PeopleSearchStrip(
+                        clusters = matchingPeopleSuggestions,
+                        totalDistinctPeople = activeVisibleClusters.size,
+                        isSearchSuggestionMode = true,
+                        selectedClusterIds = criteria.selectedClusterIds,
+                        onSelectPerson = { onSelectPersonCluster(it.id) },
+                        onNamePerson = { renameTarget = it },
+                        onOpenPeopleHub = onOpenPeopleTab
+                    )
+                } else if (criteria.searchQuery.isBlank() &&
+                    activeVisibleClusters.isNotEmpty() &&
+                    criteria.selectedClusterIds.isEmpty() &&
+                    criteria.excludedClusterIds.isEmpty() &&
+                    criteria.visualMatchedPhotoIds == null
+                ) {
+                    PeopleSearchStrip(
+                        clusters = activeVisibleClusters.take(16),
+                        totalDistinctPeople = activeVisibleClusters.size,
+                        isSearchSuggestionMode = false,
+                        selectedClusterIds = criteria.selectedClusterIds,
+                        onSelectPerson = { onSelectPersonCluster(it.id) },
+                        onNamePerson = { renameTarget = it },
+                        onOpenPeopleHub = onOpenPeopleTab
+                    )
                 }
 
                 // Status Row: Match count + Sort dropdown + Quick sync

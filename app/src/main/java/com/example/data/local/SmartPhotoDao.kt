@@ -61,6 +61,24 @@ interface SmartPhotoDao {
     @Query("SELECT COUNT(*) FROM indexed_photos WHERE ocrIndexed = 0")
     suspend fun countUnindexedOcrPhotos(): Int
 
+    @Query(
+        """
+        UPDATE indexed_photos
+        SET ocrIndexed = 1, isIndexed = 1
+        WHERE ocrIndexed = 0
+          AND faceIndexed = 1
+          AND faceCount >= :minFaces
+          AND hasExifCamera = 1
+          AND lower(folderName) NOT LIKE '%screenshot%'
+          AND lower(folderName) NOT LIKE '%whatsapp%'
+          AND lower(folderName) NOT LIKE '%download%'
+          AND lower(folderName) NOT LIKE '%doc%'
+          AND lower(folderName) NOT LIKE '%scan%'
+          AND lower(folderName) NOT LIKE '%note%'
+        """
+    )
+    suspend fun fastMarkCameraFacePhotosOcrDone(minFaces: Int): Int
+
     @Query("SELECT COUNT(*) FROM indexed_photos WHERE isIndexed = 0")
     suspend fun countUnindexedPhotos(): Int
 
@@ -185,6 +203,22 @@ interface SmartPhotoDao {
 
     @Update
     suspend fun updateCluster(cluster: FaceClusterEntity)
+
+    @Query(
+        """
+        UPDATE face_clusters
+        SET centroidBlob = :centroidBlob,
+            photoCount = :photoCount,
+            representativeThumbPath = COALESCE(representativeThumbPath, :representativeThumbPath)
+        WHERE id = :clusterId
+        """
+    )
+    suspend fun updateClusterCentroidAndCount(
+        clusterId: Long,
+        centroidBlob: ByteArray,
+        photoCount: Int,
+        representativeThumbPath: String?
+    )
 
     @Query("SELECT * FROM face_clusters ORDER BY isPinned DESC, photoCount DESC, displayName ASC")
     fun observeFaceClusters(): Flow<List<FaceClusterEntity>>

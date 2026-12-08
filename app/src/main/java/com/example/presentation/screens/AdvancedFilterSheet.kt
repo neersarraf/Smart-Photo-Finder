@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandLess
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.DatePickerDialog
@@ -36,9 +38,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -67,6 +71,7 @@ import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.ResolutionFilter
 import com.example.domain.model.SizePreset
+import com.example.presentation.components.PersonFaceAvatar
 import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 
@@ -348,21 +353,48 @@ fun AdvancedFilterBottomSheet(
                             )
                         }
 
-                        val selectablePeople = remember(faceClusters, draft.selectedClusterIds, draft.excludedClusterIds) {
+                        var personFilterSearch by remember { mutableStateOf("") }
+                        val selectablePeople = remember(faceClusters, draft.selectedClusterIds, draft.excludedClusterIds, personFilterSearch) {
+                            val q = personFilterSearch.trim().lowercase()
                             faceClusters.filter {
-                                !it.isHidden || it.id in draft.selectedClusterIds || it.id in draft.excludedClusterIds
-                            }.take(28)
+                                val visibleOk = !it.isHidden || it.id in draft.selectedClusterIds || it.id in draft.excludedClusterIds
+                                val queryOk = q.isEmpty() ||
+                                    it.displayName.lowercase().contains(q) ||
+                                    it.contactName?.lowercase()?.contains(q) == true
+                                visibleOk && queryOk
+                            }.take(32)
                         }
-                        if (selectablePeople.isNotEmpty()) {
+                        if (faceClusters.any { !it.isHidden } || selectablePeople.isNotEmpty()) {
                             var excludePickMode by remember { mutableStateOf(false) }
                             Spacer(Modifier.height(12.dp))
+                            OutlinedTextField(
+                                value = personFilterSearch,
+                                onValueChange = { personFilterSearch = it },
+                                placeholder = { Text("Search person by name…") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                trailingIcon = {
+                                    if (personFilterSearch.isNotEmpty()) {
+                                        IconButton(onClick = { personFilterSearch = "" }) {
+                                            Icon(Icons.Filled.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("filter_sheet_person_search")
+                            )
+                            Spacer(Modifier.height(8.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = if (excludePickMode) "Tap Person to Exclude (WITHOUT)" else "Tap Person to Include (WITH)",
+                                    text = if (excludePickMode) "Tap Face to Exclude (WITHOUT)" else "Tap Face to Include (WITH)",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (excludePickMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                 )
@@ -423,6 +455,20 @@ fun AdvancedFilterBottomSheet(
                                                     }
                                                 }
                                             }
+                                        },
+                                        leadingIcon = {
+                                            PersonFaceAvatar(
+                                                thumbPath = cluster.representativeThumbPath,
+                                                fallbackPhotoUri = cluster.representativePhotoUri,
+                                                contentDescription = cluster.displayName,
+                                                size = 22.dp,
+                                                borderColor = when {
+                                                    isIncluded -> MaterialTheme.colorScheme.primary
+                                                    isExcluded -> MaterialTheme.colorScheme.error
+                                                    else -> MaterialTheme.colorScheme.outline
+                                                },
+                                                borderWidth = 1.dp
+                                            )
                                         },
                                         label = {
                                             val prefix = when {

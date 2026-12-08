@@ -86,6 +86,7 @@ import com.example.domain.model.PhotoCategory
 import com.example.presentation.components.CategoryBadgePill
 import com.example.presentation.components.ContactPickerDialog
 import com.example.presentation.components.MediaActionHelper
+import com.example.presentation.components.NamePersonDialog
 import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 
@@ -100,6 +101,8 @@ fun PhotoDetailScreen(
     onBack: () -> Unit,
     onOverrideCategory: (Long, PhotoCategory) -> Unit,
     onFilterByCluster: (Long) -> Unit,
+    onRenameCluster: (Long, String) -> Unit = { _, _ -> },
+    onMergeClusters: (Long, Long) -> Unit = { _, _ -> },
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
     onReassignFaceToCluster: (Long, Long, String) -> Unit = { _, _, _ -> },
     onSplitFaceToNewCluster: (Long, String, String) -> Unit = { _, _, _ -> },
@@ -114,6 +117,7 @@ fun PhotoDetailScreen(
     var detailsExpanded by remember { mutableStateOf(true) }
     var showCategoryDialog by remember { mutableStateOf(false) }
     var linkClusterId by remember { mutableStateOf<Long?>(null) }
+    var renameClusterTarget by remember { mutableStateOf<FaceClusterEntity?>(null) }
     var reassignFaceTarget by remember { mutableStateOf<FaceWithClusterRow?>(null) }
 
     val contactsPermLauncher = rememberLauncherForActivityResult(
@@ -194,6 +198,20 @@ fun PhotoDetailScreen(
                 linkClusterId = null
             },
             onDismiss = { linkClusterId = null }
+        )
+    }
+
+    renameClusterTarget?.let { targetCluster ->
+        NamePersonDialog(
+            cluster = targetCluster,
+            allClusters = allClusters,
+            onSaveName = { newName -> onRenameCluster(targetCluster.id, newName) },
+            onMergeIntoExisting = { targetId -> onMergeClusters(targetCluster.id, targetId) },
+            onPickContact = {
+                if (permissions.hasContacts) onLoadContacts("")
+                linkClusterId = targetCluster.id
+            },
+            onDismiss = { renameClusterTarget = null }
         )
     }
 
@@ -513,16 +531,17 @@ fun PhotoDetailScreen(
                                                     )
                                                 }
                                                 if (face.clusterId != null) {
+                                                    val clusterObj = allClusters.firstOrNull { it.id == face.clusterId }
                                                     Text(
-                                                        text = if (face.contactId == null) "· Link" else "· Filter",
+                                                        text = if (label.startsWith("Person ")) "· Add Name" else "· Rename",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.primary,
                                                         modifier = Modifier.clickable {
-                                                            if (face.contactId == null) {
+                                                            if (clusterObj != null) {
+                                                                renameClusterTarget = clusterObj
+                                                            } else {
                                                                 if (permissions.hasContacts) onLoadContacts("")
                                                                 linkClusterId = face.clusterId
-                                                            } else {
-                                                                onFilterByCluster(face.clusterId)
                                                             }
                                                         }
                                                     )

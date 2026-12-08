@@ -9,6 +9,7 @@ import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -32,11 +33,13 @@ data class DocumentAnalysisResult(
  */
 class OcrDocumentClassifierService(private val context: Context) {
 
-    private val textRecognizerDelegate = lazy {
-        SmartPhotoApplication.ensureMlKitAccelerationStore(context)
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
+    private val textRecognizerDelegate = lazy { createWorkerTextRecognizer() }
     private val textRecognizer by textRecognizerDelegate
+
+    fun createWorkerTextRecognizer(): TextRecognizer {
+        SmartPhotoApplication.ensureMlKitAccelerationStore(context)
+        return TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
 
     private val imageLabelerDelegate = lazy {
         SmartPhotoApplication.ensureMlKitAccelerationStore(context)
@@ -88,11 +91,14 @@ class OcrDocumentClassifierService(private val context: Context) {
         width: Int,
         height: Int,
         hasExifCamera: Boolean,
-        faceCount: Int = 0
+        faceCount: Int = 0,
+        workerTextRecognizer: TextRecognizer? = null,
+        skipImageLabeling: Boolean = false
     ): DocumentAnalysisResult {
+        val activeRecognizer = workerTextRecognizer ?: textRecognizer
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         val ocrResult: Text? = try {
-            textRecognizer.process(inputImage).await()
+            activeRecognizer.process(inputImage).await()
         } catch (_: Throwable) {
             null
         }
@@ -112,8 +118,9 @@ class OcrDocumentClassifierService(private val context: Context) {
             return DocumentAnalysisResult(PhotoCategory.SCREENSHOT, 0.84f, fullText, emptyList())
         }
 
-        // Fast-path: plain people/portrait photos with negligible text don't need Image Labeling
-        val shouldRunImageLabeler = fullText.length >= 12 || (faceCount == 0 && (blocks.isNotEmpty() || !hasExifCamera))
+        // Fast-path: plain people/portrait photos or high-throughput budget mode skip Image Labeling
+        val shouldRunImageLabeler = !skipImageLabeling &&
+            (fullText.length >= 16 || (faceCount == 0 && blocks.size >= 2))
         val labels: List<String> = if (shouldRunImageLabeler) {
             try {
                 imageLabeler.process(inputImage).await().map { it.text.lowercase() }

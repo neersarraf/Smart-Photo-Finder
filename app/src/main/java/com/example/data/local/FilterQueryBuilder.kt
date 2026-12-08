@@ -42,41 +42,45 @@ object FilterQueryBuilder {
             }
         }
 
-        // 2. Unified Search Query (File Name, Folder, City, Country, OCR FTS5, Linked Contact/Person)
+        // 2. Unified Google Photos-Style Search Query
+        // Supports single names ("Rahul"), multiple people ("Rahul Priya"), or person + place/expression ("Rahul Delhi", "Rahul smiling")
         val trimmedQuery = criteria.searchQuery.trim()
         if (trimmedQuery.isNotEmpty()) {
-            val likeArg = "%$trimmedQuery%"
-            val searchParts = mutableListOf<String>()
-            searchParts.add("p.fileName LIKE ?")
-            args.add(likeArg)
-            searchParts.add("p.folderName LIKE ?")
-            args.add(likeArg)
-            searchParts.add("p.ocrText LIKE ?")
-            args.add(likeArg)
-            searchParts.add("p.city LIKE ?")
-            args.add(likeArg)
-            searchParts.add("p.country LIKE ?")
-            args.add(likeArg)
-            searchParts.add(
-                """
-                EXISTS (
-                    SELECT 1 FROM photo_faces pf
-                    INNER JOIN face_clusters fc ON pf.clusterId = fc.id
-                    WHERE pf.photoId = p.id
-                      AND (fc.displayName LIKE ? OR fc.contactName LIKE ?)
-                )
-                """.trimIndent()
-            )
-            args.add(likeArg)
-            args.add(likeArg)
+            val tokens = trimmedQuery
+                .split(Regex("\\s+"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
 
-            if (ftsMatchedIds.isNotEmpty()) {
-                val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
-                searchParts.add("p.id IN ($ftsPlaceholders)")
-                args.addAll(ftsMatchedIds)
+            if (tokens.size <= 1) {
+                val likeArg = "%$trimmedQuery%"
+                val searchParts = mutableListOf<String>()
+                appendSingleTokenConditions(trimmedQuery, likeArg, searchParts, args)
+                if (ftsMatchedIds.isNotEmpty()) {
+                    val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
+                    searchParts.add("p.id IN ($ftsPlaceholders)")
+                    args.addAll(ftsMatchedIds)
+                }
+                whereClauses.add("(${searchParts.joinToString(" OR ")})")
+            } else {
+                // Full-phrase match OR every individual word matches across person names, places, OCR, folders, or face keywords
+                val fullPhraseParts = mutableListOf<String>()
+                val fullLike = "%$trimmedQuery%"
+                appendSingleTokenConditions(trimmedQuery, fullLike, fullPhraseParts, args)
+                if (ftsMatchedIds.isNotEmpty()) {
+                    val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
+                    fullPhraseParts.add("p.id IN ($ftsPlaceholders)")
+                    args.addAll(ftsMatchedIds)
+                }
+
+                val perTokenClauses = mutableListOf<String>()
+                for (token in tokens.take(4)) {
+                    val tokenParts = mutableListOf<String>()
+                    appendSingleTokenConditions(token, "%$token%", tokenParts, args)
+                    perTokenClauses.add("(${tokenParts.joinToString(" OR ")})")
+                }
+                val allTokensMatchSql = perTokenClauses.joinToString(" AND ")
+                whereClauses.add("((${fullPhraseParts.joinToString(" OR ")}) OR ($allTokensMatchSql))")
             }
-
-            whereClauses.add("(${searchParts.joinToString(" OR ")})")
         }
 
         // 3. Document / Category multi-select (respects manual user override)
@@ -338,6 +342,54 @@ object FilterQueryBuilder {
                 cal.timeInMillis to now
             }
             DatePreset.CUSTOM, null -> criteria.dateFromMillis to criteria.dateToMillis
+        }
+    }
+
+    private fun appendSingleTokenConditions(
+        rawToken: String,
+        likeArg: String,
+        outParts: MutableList<String>,
+        args: MutableList<Any>
+    ) {
+        outParts.add("p.fileName LIKE ?")
+        args.add(likeArg)
+        outParts.add("p.folderName LIKE ?")
+        args.add(likeArg)
+        outParts.add("p.ocrText LIKE ?")
+        args.add(likeArg)
+        outParts.add("p.city LIKE ?")
+        args.add(likeArg)
+        outParts.add("p.country LIKE ?")
+        args.add(likeArg)
+        outParts.add(
+            """
+            EXISTS (
+                SELECT 1 FROM photo_faces pf
+                INNER JOIN face_clusters fc ON pf.clusterId = fc.id
+                WHERE pf.photoId = p.id
+                  AND (fc.displayName LIKE ? OR fc.contactName LIKE ?)
+            )
+            """.trimIndent()
+        )
+        args.add(likeArg)
+        args.add(likeArg)
+
+        when (rawToken.lowercase()) {
+            "smiling", "smile", "happy" -> {
+                outParts.add("EXISTS (SELECT 1 FROM photo_faces pf_s WHERE pf_s.photoId = p.id AND pf_s.smilingProb >= 0.60)")
+            }
+            "solo", "selfie", "portrait" -> {
+                outParts.add("p.faceCount = 1")
+            }
+            "couple", "pair" -> {
+                outParts.add("p.faceCount = 2")
+            }
+            "group", "family", "friends" -> {
+                outParts.add("p.faceCount >= 3")
+            }
+            "crowd" -> {
+                outParts.add("p.faceCount >= 6")
+            }
         }
     }
 }

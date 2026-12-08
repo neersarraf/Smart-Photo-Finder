@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -101,16 +102,23 @@ import com.example.data.repository.SimilarClusterSuggestion
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.PhotoCategory
 import com.example.presentation.components.ContactPickerDialog
+import com.example.presentation.components.NamePersonDialog
+import com.example.presentation.components.isUnnamedPerson
 import com.example.presentation.components.categoryAccentColor
 import com.example.presentation.components.categoryIcon
 import com.example.ui.theme.MonoMetricStyle
 import java.io.File
 import kotlin.math.roundToInt
 
+private enum class PeopleTabFilter { ALL, NAMED, UNNAMED }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PeopleScreen(
     clusters: List<FaceClusterEntity>,
+    totalPhotoCount: Int = 0,
+    faceIndexedCount: Int = 0,
+    isScanningFaces: Boolean = false,
     similarSuggestions: List<SimilarClusterSuggestion> = emptyList(),
     showHiddenClusters: Boolean = false,
     visualSearchBusy: Boolean = false,
@@ -120,6 +128,7 @@ fun PeopleScreen(
     onFilterMultiplePeople: (includedIds: Set<Long>, excludedIds: Set<Long>, matchAllTogether: Boolean, smilingOnly: Boolean) -> Unit,
     onFindByGalleryPhoto: (Uri) -> Unit = {},
     onOpenCameraSearch: () -> Unit = {},
+    onScanFacesNow: () -> Unit = {},
     onRenameCluster: (Long, String) -> Unit,
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
     onMergeClusters: (Long, Long) -> Unit,
@@ -132,6 +141,7 @@ fun PeopleScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     var searchPeopleQuery by remember { mutableStateOf("") }
+    var peopleTabFilter by remember { mutableStateOf(PeopleTabFilter.ALL) }
     var multiSelectMode by remember { mutableStateOf(false) }
     var pickExcludeMode by remember { mutableStateOf(false) }
     var includedClusterIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -158,60 +168,43 @@ fun PeopleScreen(
         }
     }
 
+    val activeClusters = remember(clusters) { clusters.filter { !it.isHidden } }
     val hiddenCount = remember(clusters) { clusters.count { it.isHidden } }
-    val visibleClusters = remember(clusters, searchPeopleQuery, showHiddenClusters) {
+    val namedCount = remember(activeClusters) { activeClusters.count { !it.isUnnamedPerson() } }
+    val unnamedCount = remember(activeClusters) { activeClusters.count { it.isUnnamedPerson() } }
+
+    val visibleClusters = remember(clusters, searchPeopleQuery, showHiddenClusters, peopleTabFilter) {
         val q = searchPeopleQuery.trim().lowercase()
         clusters.filter { cluster ->
             val hiddenOk = if (showHiddenClusters) cluster.isHidden else !cluster.isHidden
+            val tabOk = if (showHiddenClusters) {
+                true
+            } else {
+                when (peopleTabFilter) {
+                    PeopleTabFilter.ALL -> true
+                    PeopleTabFilter.NAMED -> !cluster.isUnnamedPerson()
+                    PeopleTabFilter.UNNAMED -> cluster.isUnnamedPerson()
+                }
+            }
             val queryOk = q.isEmpty() ||
                 cluster.displayName.lowercase().contains(q) ||
                 cluster.contactName?.lowercase()?.contains(q) == true
-            hiddenOk && queryOk
+            hiddenOk && tabOk && queryOk
         }
     }
     val hasSelection = includedClusterIds.isNotEmpty() || excludedClusterIds.isNotEmpty()
 
     renameTarget?.let { cluster ->
-        var text by remember(cluster.id) {
-            mutableStateOf(if (cluster.displayName.startsWith("Person ")) "" else cluster.displayName)
-        }
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("Name This Person") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        label = { Text("Enter name (e.g., Rahul, Mom)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            renameTarget = null
-                            if (permissions.hasContacts) onLoadContacts("")
-                            linkTarget = cluster
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Filled.Contacts, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Or Pick From Phone Contacts")
-                    }
-                }
+        NamePersonDialog(
+            cluster = cluster,
+            allClusters = clusters,
+            onSaveName = { newName -> onRenameCluster(cluster.id, newName) },
+            onMergeIntoExisting = { targetId -> onMergeClusters(cluster.id, targetId) },
+            onPickContact = {
+                if (permissions.hasContacts) onLoadContacts("")
+                linkTarget = cluster
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (text.isNotBlank()) onRenameCluster(cluster.id, text)
-                        renameTarget = null
-                    }
-                ) { Text("Save Name") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
-            }
+            onDismiss = { renameTarget = null }
         )
     }
 
@@ -276,7 +269,7 @@ fun PeopleScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Header
+            // Header + Total People Discovery Summary
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -285,10 +278,29 @@ fun PeopleScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (showHiddenClusters) "Hidden People" else "People",
-                        style = MaterialTheme.typography.headlineMedium
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (showHiddenClusters) "Hidden People" else "People & Faces",
+                            style = MaterialTheme.typography.headlineMedium
+                        )
+                        if (!showHiddenClusters && activeClusters.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.testTag("people_total_count_badge")
+                            ) {
+                                Text(
+                                    text = "${activeClusters.size} found",
+                                    style = MonoMetricStyle,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = when {
                             multiSelectMode || hasSelection -> if (pickExcludeMode) {
@@ -297,7 +309,9 @@ fun PeopleScreen(
                                 "Tap faces to INCLUDE (+ together in photo)"
                             }
                             showHiddenClusters -> "Tap 3-dots on any face to restore it"
-                            else -> "Tap any face, pick a photo to match, or build A + B without C"
+                            isScanningFaces -> "Scanning faces ($faceIndexedCount/$totalPhotoCount photos) · ${activeClusters.size} people found"
+                            activeClusters.isNotEmpty() -> "$namedCount named · $unnamedCount unnamed across $totalPhotoCount photos · Tap a face or + Add Name"
+                            else -> "Automatically finds every distinct person across your gallery"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (pickExcludeMode && (multiSelectMode || hasSelection)) {
@@ -307,11 +321,21 @@ fun PeopleScreen(
                         }
                     )
                 }
-                if (visualSearchBusy) {
+                if (visualSearchBusy || isScanningFaces) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(22.dp),
                         strokeWidth = 2.dp
                     )
+                } else if (!showHiddenClusters && (totalPhotoCount == 0 || faceIndexedCount < totalPhotoCount)) {
+                    FilledTonalButton(
+                        onClick = onScanFacesNow,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("people_scan_faces_button")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Scan", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
 
@@ -396,7 +420,7 @@ fun PeopleScreen(
                 }
             }
 
-            // Quick Search by Person Name
+            // Quick Search by Person Name + All / Named / Unnamed filter tabs
             if (clusters.isNotEmpty()) {
                 OutlinedTextField(
                     value = searchPeopleQuery,
@@ -423,6 +447,39 @@ fun PeopleScreen(
                         .padding(horizontal = 18.dp, vertical = 4.dp)
                         .testTag("people_search_input")
                 )
+
+                if (!showHiddenClusters) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = peopleTabFilter == PeopleTabFilter.ALL,
+                                onClick = { peopleTabFilter = PeopleTabFilter.ALL },
+                                label = { Text("All (${activeClusters.size})") },
+                                modifier = Modifier.testTag("people_tab_all")
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = peopleTabFilter == PeopleTabFilter.NAMED,
+                                onClick = { peopleTabFilter = PeopleTabFilter.NAMED },
+                                label = { Text("Named ($namedCount)") },
+                                modifier = Modifier.testTag("people_tab_named")
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = peopleTabFilter == PeopleTabFilter.UNNAMED,
+                                onClick = { peopleTabFilter = PeopleTabFilter.UNNAMED },
+                                label = { Text("Unnamed ($unnamedCount)") },
+                                modifier = Modifier.testTag("people_tab_unnamed")
+                            )
+                        }
+                    }
+                }
             }
 
             // Smart Duplicate Merge Suggestion Banner
@@ -959,19 +1016,31 @@ private fun PersonCircleItem(
         Spacer(Modifier.height(6.dp))
 
         if (isUnnamed) {
-            Text(
-                text = "+ Add Name",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
                 modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
                     .clickable(onClick = onRename)
-                    .padding(vertical = 2.dp)
-            )
+                    .testTag("person_add_name_pill_${cluster.id}")
+            ) {
+                Text(
+                    text = "+ Add Name",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
         } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onRename)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
                 Text(
                     text = cluster.displayName,

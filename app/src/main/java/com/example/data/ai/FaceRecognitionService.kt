@@ -9,6 +9,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceContour
 import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
 import kotlinx.coroutines.tasks.await
@@ -47,19 +48,25 @@ data class DetectedFaceEmbedding(
  */
 class FaceRecognitionService(private val context: Context) {
 
-    private val detectorDelegate = lazy {
+    private val detectorDelegate = lazy { createWorkerDetector() }
+    private val detector by detectorDelegate
+
+    /**
+     * Creates an independent ML Kit FaceDetector instance so parallel indexing worker
+     * coroutines run across multiple CPU cores without contending on one native queue.
+     */
+    fun createWorkerDetector(minFaceSize: Float = 0.08f): FaceDetector {
         SmartPhotoApplication.ensureMlKitAccelerationStore(context)
-        FaceDetection.getClient(
+        return FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
                 .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
                 .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
-                .setMinFaceSize(0.07f)
+                .setMinFaceSize(minFaceSize)
                 .build()
         )
     }
-    private val detector by detectorDelegate
 
     private val tfliteLock = Any()
     @Volatile
@@ -93,10 +100,14 @@ class FaceRecognitionService(private val context: Context) {
         }
     }
 
-    suspend fun detectAndEmbed(bitmap: Bitmap): List<DetectedFaceEmbedding> {
+    suspend fun detectAndEmbed(
+        bitmap: Bitmap,
+        workerDetector: FaceDetector? = null
+    ): List<DetectedFaceEmbedding> {
+        val activeDetector = workerDetector ?: detector
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         val faces = try {
-            detector.process(inputImage).await()
+            activeDetector.process(inputImage).await()
         } catch (_: Throwable) {
             emptyList()
         }

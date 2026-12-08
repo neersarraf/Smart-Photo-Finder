@@ -197,6 +197,8 @@ data class IndexingProgress(
     val stageLabel: String = "",
     val indexedCount: Int = 0,
     val totalCount: Int = 0,
+    val photosPerSecond: Float = 0f,
+    val etaSeconds: Int = -1,
     val currentFileName: String = "",
     val statusMessage: String = "Ready",
     val errorMessage: String? = null

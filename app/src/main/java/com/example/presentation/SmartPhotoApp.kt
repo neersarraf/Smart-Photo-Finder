@@ -16,6 +16,8 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -90,6 +92,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val indexingProgress by viewModel.indexingProgress.collectAsStateWithLifecycle()
     val totalPhotoCount by viewModel.totalPhotoCount.collectAsStateWithLifecycle()
     val indexedPhotoCount by viewModel.indexedPhotoCount.collectAsStateWithLifecycle()
+    val faceIndexedPhotoCount by viewModel.faceIndexedPhotoCount.collectAsStateWithLifecycle()
     val criteria by viewModel.filterCriteria.collectAsStateWithLifecycle()
     val draftCriteria by viewModel.draftCriteria.collectAsStateWithLifecycle()
     val draftMatchCount by viewModel.draftMatchCount.collectAsStateWithLifecycle()
@@ -99,6 +102,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val places by viewModel.places.collectAsStateWithLifecycle()
     val placesByCountry by viewModel.placesByCountry.collectAsStateWithLifecycle()
     val faceClusters by viewModel.faceClusters.collectAsStateWithLifecycle()
+    val visiblePeopleCount = remember(faceClusters) { faceClusters.count { !it.isHidden } }
     val showHiddenClusters by viewModel.showHiddenClusters.collectAsStateWithLifecycle()
     val similarClusterSuggestions by viewModel.similarClusterSuggestions.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedPhotoIds.collectAsStateWithLifecycle()
@@ -185,10 +189,25 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     selected = selected,
                                     onClick = { navigateToTab(tab.route) },
                                     icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
-                                        )
+                                        if (tab.route == PeopleRoute && visiblePeopleCount > 0) {
+                                            BadgedBox(
+                                                badge = {
+                                                    Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                                                        Text(if (visiblePeopleCount > 99) "99+" else "$visiblePeopleCount")
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = tab.label
+                                                )
+                                            }
+                                        } else {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = tab.label
+                                            )
+                                        }
                                     },
                                     label = { Text(tab.label) },
                                     modifier = Modifier.testTag(tab.testTag)
@@ -211,10 +230,25 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     selected = selected,
                                     onClick = { navigateToTab(tab.route) },
                                     icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
-                                        )
+                                        if (tab.route == PeopleRoute && visiblePeopleCount > 0) {
+                                            BadgedBox(
+                                                badge = {
+                                                    Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                                                        Text(if (visiblePeopleCount > 99) "99+" else "$visiblePeopleCount")
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = tab.label
+                                                )
+                                            }
+                                        } else {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = tab.label
+                                            )
+                                        }
                                     },
                                     label = { Text(tab.label) },
                                     modifier = Modifier.testTag(tab.testTag)
@@ -283,6 +317,10 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = true) },
                                     onImportPickedPhotos = viewModel::importPickedPhotos,
                                     onAddCustomFolder = viewModel::addCustomFolder,
+                                    onSelectPersonCluster = viewModel::selectPersonFromSearch,
+                                    onOpenPeopleTab = { navigateToTab(PeopleRoute) },
+                                    onRenameCluster = viewModel::renameCluster,
+                                    onMergeClusters = viewModel::mergeClusters,
                                     availableUpdate = availableUpdate,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                     onShowMessage = viewModel::showMessage
@@ -292,6 +330,9 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                             composable<PeopleRoute> {
                                 PeopleScreen(
                                     clusters = faceClusters,
+                                    totalPhotoCount = totalPhotoCount,
+                                    faceIndexedCount = faceIndexedPhotoCount,
+                                    isScanningFaces = indexingProgress.isRunning && faceIndexedPhotoCount < totalPhotoCount,
                                     similarSuggestions = similarClusterSuggestions,
                                     showHiddenClusters = showHiddenClusters,
                                     visualSearchBusy = visualSearchBusy,
@@ -316,6 +357,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                         }
                                     },
                                     onOpenCameraSearch = { navController.navigate(CameraSearchRoute) },
+                                    onScanFacesNow = { viewModel.startIncrementalSync(forceFullReindex = false) },
                                     onRenameCluster = viewModel::renameCluster,
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
                                     onMergeClusters = viewModel::mergeClusters,
@@ -417,6 +459,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                         viewModel.filterByCluster(clusterId)
                                         navController.popBackStack()
                                     },
+                                    onRenameCluster = viewModel::renameCluster,
+                                    onMergeClusters = viewModel::mergeClusters,
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
                                     onReassignFaceToCluster = viewModel::reassignFaceToCluster,
                                     onSplitFaceToNewCluster = viewModel::splitFaceToNewCluster,

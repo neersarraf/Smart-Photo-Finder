@@ -13,7 +13,7 @@
     <string name="badge_limited">Selected Only</string>
     <string name="partial_access_banner">Showing selected photos only. Expand access to index your full library.</string>
     <string name="action_expand_access">Expand to All</string>
-    <string name="search_placeholder">Search files, OCR text, people, or cities…</string>
+    <string name="search_placeholder">Search people by name, text, or places…</string>
     <string name="tab_search">Search</string>
     <string name="tab_people">People</string>
     <string name="tab_documents">Documents</string>
