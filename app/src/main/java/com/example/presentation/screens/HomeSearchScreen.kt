@@ -542,7 +542,7 @@ fun HomeSearchScreen(
             UpdateAvailableBanner(
                 release = availableUpdate,
                 onDownloadClick = {
-                    val opened = MediaActionHelper.openVerifiedGitHubUrl(context, availableUpdate.releasePageUrl)
+                    val opened = MediaActionHelper.openVerifiedGitHubUrl(context, availableUpdate.preferredDownloadUrl)
                     if (!opened) {
                         onShowMessage("No browser found to open GitHub Releases")
                     }

@@ -22,7 +22,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.OpenInNew
@@ -70,6 +72,7 @@ import com.example.domain.model.ThemeMode
 import com.example.domain.model.UpdateCheckState
 import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.PrivacyAssuranceChip
+import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 import java.util.Locale
 
@@ -221,6 +224,14 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+                if (BuildConfig.DEFAULT_GITHUB_REPO.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Auto-configured from GitHub build (${BuildConfig.DEFAULT_GITHUB_REPO})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = repoInput,
@@ -228,7 +239,7 @@ fun SettingsScreen(
                     label = { Text("Public GitHub Repository") },
                     placeholder = { Text("username/smartphoto-finder") },
                     supportingText = {
-                        Text("Paste owner/repo or your public GitHub URL. Photos stay 100% offline.")
+                        Text("Auto-detected on GitHub builds, or paste owner/repo. Photos stay 100% offline.")
                     },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
@@ -276,6 +287,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 when (updateState) {
                     is UpdateCheckState.UpdateAvailable -> {
+                        val rel = updateState.release
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
@@ -289,7 +301,7 @@ fun SettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = updateState.release.releaseName,
+                                        text = rel.releaseName,
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                                         maxLines = 1,
@@ -297,18 +309,41 @@ fun SettingsScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = updateState.release.tagName,
+                                        text = rel.tagName,
                                         style = MonoMetricStyle,
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
-                                if (updateState.release.releaseNotes.isNotBlank()) {
+                                if (!rel.apkFileName.isNullOrBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    val sizeLabel = if (rel.apkSizeBytes > 0L) {
+                                        " • ${FormatUtils.formatBytes(rel.apkSizeBytes)}"
+                                    } else {
+                                        ""
+                                    }
+                                    Text(
+                                        text = "APK: ${rel.apkFileName}$sizeLabel",
+                                        style = MonoMetricStyle,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = rel.preferredDownloadUrl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (rel.releaseNotes.isNotBlank()) {
                                     Spacer(Modifier.height(6.dp))
                                     Text(
-                                        text = updateState.release.releaseNotes,
+                                        text = rel.releaseNotes,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        maxLines = 6,
+                                        maxLines = 5,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -317,7 +352,7 @@ fun SettingsScreen(
                                     onClick = {
                                         val opened = MediaActionHelper.openVerifiedGitHubUrl(
                                             context,
-                                            updateState.release.releasePageUrl
+                                            rel.preferredDownloadUrl
                                         )
                                         if (!opened) {
                                             onShowMessage("No browser found to open GitHub Releases")
@@ -327,9 +362,50 @@ fun SettingsScreen(
                                         .fillMaxWidth()
                                         .testTag("settings_download_update_button")
                                 ) {
-                                    Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text(stringResource(R.string.action_download_github))
+                                    Text("Download APK (${rel.tagName})")
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            MediaActionHelper.copyTextToClipboard(
+                                                context,
+                                                "GitHub APK URL",
+                                                rel.preferredDownloadUrl
+                                            )
+                                            onShowMessage("APK download link copied")
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_copy_apk_url_button")
+                                    ) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Copy Link")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val opened = MediaActionHelper.openVerifiedGitHubUrl(
+                                                context,
+                                                rel.allReleasesUrl.ifBlank { rel.releasePageUrl }
+                                            )
+                                            if (!opened) {
+                                                onShowMessage("No browser found to open GitHub Releases")
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_all_releases_button")
+                                    ) {
+                                        Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("All Releases")
+                                    }
                                 }
                             }
                         }
@@ -340,6 +416,54 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary
                         )
+                        val rel = updateState.release
+                        if (rel != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "APK Location: ${rel.preferredDownloadUrl}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        MediaActionHelper.copyTextToClipboard(
+                                            context,
+                                            "GitHub APK URL",
+                                            rel.preferredDownloadUrl
+                                        )
+                                        onShowMessage("APK download link copied")
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy APK Link")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val opened = MediaActionHelper.openVerifiedGitHubUrl(
+                                            context,
+                                            rel.allReleasesUrl.ifBlank { rel.releasePageUrl }
+                                        )
+                                        if (!opened) {
+                                            onShowMessage("No browser found to open GitHub Releases")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Releases")
+                                }
+                            }
+                        }
                     }
                     is UpdateCheckState.Error -> {
                         Text(
@@ -348,19 +472,31 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.error
                         )
                     }
-                    is UpdateCheckState.NotConfigured -> {
-                        Text(
-                            text = "Push this project to GitHub and create a version tag (e.g. v1.1.0) to automatically build & publish an APK via GitHub Actions.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                     else -> {
                         Text(
-                            text = "Push to GitHub with a version tag (v1.1.0) or run the GitHub Actions workflow to auto-build a downloadable APK.",
+                            text = "Every push to main or master on GitHub automatically builds and publishes the next v1.0.X APK release.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (settings.githubRepoSlug.isNotBlank()) {
+                            val releasesUrl = "https://github.com/${settings.githubRepoSlug}/releases"
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    val opened = MediaActionHelper.openVerifiedGitHubUrl(context, releasesUrl)
+                                    if (!opened) {
+                                        onShowMessage("No browser found to open GitHub Releases")
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_open_releases_page_button")
+                            ) {
+                                Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open GitHub Releases Page")
+                            }
+                        }
                     }
                 }
 

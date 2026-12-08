@@ -14,6 +14,13 @@ import java.net.URI
 import java.net.URL
 
 @Serializable
+private data class GitHubReleaseAssetDto(
+    @SerialName("name") val name: String = "",
+    @SerialName("size") val size: Long = 0L,
+    @SerialName("browser_download_url") val browserDownloadUrl: String = ""
+)
+
+@Serializable
 private data class GitHubLatestReleaseDto(
     @SerialName("tag_name") val tagName: String = "",
     @SerialName("name") val name: String = "",
@@ -21,7 +28,8 @@ private data class GitHubLatestReleaseDto(
     @SerialName("html_url") val htmlUrl: String = "",
     @SerialName("published_at") val publishedAt: String = "",
     @SerialName("draft") val draft: Boolean = false,
-    @SerialName("prerelease") val prerelease: Boolean = false
+    @SerialName("prerelease") val prerelease: Boolean = false,
+    @SerialName("assets") val assets: List<GitHubReleaseAssetDto> = emptyList()
 )
 
 /**
@@ -29,8 +37,8 @@ private data class GitHubLatestReleaseDto(
  *
  * - Strictly validates `owner/repo` input against an allowlist regex before making any call.
  * - Connects exclusively to `https://api.github.com/repos/{owner}/{repo}/releases/latest`.
- * - Verifies all release links stay on `https://github.com/` so the user opens the official
- *   GitHub Releases page in Android's browser (no REQUEST_INSTALL_PACKAGES or dynamic APK execution).
+ * - Verifies all release & APK links stay on `https://github.com/` so the user opens the official
+ *   GitHub download link in Android's browser (no REQUEST_INSTALL_PACKAGES or dynamic APK execution).
  */
 class GitHubUpdateChecker {
 
@@ -78,21 +86,33 @@ class GitHubUpdateChecker {
                         return@withContext UpdateCheckState.Error("No release version found in GitHub response")
                     }
 
-                    val fallbackReleasesPage = "https://github.com/$normalizedSlug/releases"
-                    val safeReleaseUrl = verifyGitHubWebUrl(dto.htmlUrl) ?: fallbackReleasesPage
+                    val allReleasesPage = "https://github.com/$normalizedSlug/releases"
+                    val safeReleaseUrl = verifyGitHubWebUrl(dto.htmlUrl) ?: allReleasesPage
+                    val apkAsset = dto.assets.firstOrNull { asset ->
+                        asset.name.endsWith(".apk", ignoreCase = true) &&
+                            verifyGitHubWebUrl(asset.browserDownloadUrl) != null
+                    }
+                    val verifiedApkUrl = apkAsset?.let { verifyGitHubWebUrl(it.browserDownloadUrl) }
+
+                    val releaseInfo = GitHubReleaseInfo(
+                        tagName = dto.tagName.trim(),
+                        releaseName = dto.name.trim().ifEmpty { "SmartPhoto Finder ${dto.tagName.trim()}" },
+                        releaseNotes = dto.body.trim().take(1200),
+                        releasePageUrl = safeReleaseUrl,
+                        allReleasesUrl = allReleasesPage,
+                        apkFileName = apkAsset?.name?.trim()?.takeIf { it.isNotEmpty() },
+                        apkSizeBytes = apkAsset?.size?.coerceAtLeast(0L) ?: 0L,
+                        apkDownloadUrl = verifiedApkUrl,
+                        publishedAt = dto.publishedAt.take(10)
+                    )
 
                     if (isNewerVersion(remoteTag = dto.tagName, currentVersion = currentVersionName)) {
-                        UpdateCheckState.UpdateAvailable(
-                            GitHubReleaseInfo(
-                                tagName = dto.tagName.trim(),
-                                releaseName = dto.name.trim().ifEmpty { "SmartPhoto Finder ${dto.tagName.trim()}" },
-                                releaseNotes = dto.body.trim().take(1200),
-                                releasePageUrl = safeReleaseUrl,
-                                publishedAt = dto.publishedAt.take(10)
-                            )
-                        )
+                        UpdateCheckState.UpdateAvailable(releaseInfo)
                     } else {
-                        UpdateCheckState.UpToDate(latestVersion = dto.tagName.trim())
+                        UpdateCheckState.UpToDate(
+                            latestVersion = dto.tagName.trim(),
+                            release = releaseInfo
+                        )
                     }
                 }
                 HttpURLConnection.HTTP_NOT_FOUND -> {

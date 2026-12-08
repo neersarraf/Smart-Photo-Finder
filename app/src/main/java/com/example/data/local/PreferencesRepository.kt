@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
 import com.example.domain.model.AppSettings
 import com.example.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -40,7 +41,7 @@ class PreferencesRepository(private val context: Context) {
             themeMode = themeMode,
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
             customFolderUris = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet(),
-            githubRepoSlug = prefs[Keys.GITHUB_REPO_SLUG] ?: "",
+            githubRepoSlug = prefs[Keys.GITHUB_REPO_SLUG] ?: BuildConfig.DEFAULT_GITHUB_REPO,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
             dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG] ?: ""
         )

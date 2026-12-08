@@ -311,8 +311,15 @@ fun UpdateAvailableBanner(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val subtitle = if (!release.apkFileName.isNullOrBlank() && release.apkSizeBytes > 0L) {
+                    "${release.apkFileName} • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
+                } else if (!release.apkFileName.isNullOrBlank()) {
+                    release.apkFileName
+                } else {
+                    stringResource(R.string.update_banner_subtitle)
+                }
                 Text(
-                    text = stringResource(R.string.update_banner_subtitle),
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                     maxLines = 1,

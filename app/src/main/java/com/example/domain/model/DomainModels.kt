@@ -158,14 +158,24 @@ data class GitHubReleaseInfo(
     val releaseName: String,
     val releaseNotes: String,
     val releasePageUrl: String,
+    val allReleasesUrl: String = "",
+    val apkFileName: String? = null,
+    val apkSizeBytes: Long = 0L,
+    val apkDownloadUrl: String? = null,
     val publishedAt: String = ""
-)
+) {
+    val preferredDownloadUrl: String
+        get() = apkDownloadUrl ?: releasePageUrl
+}
 
 sealed interface UpdateCheckState {
     data object Idle : UpdateCheckState
     data object NotConfigured : UpdateCheckState
     data object Checking : UpdateCheckState
-    data class UpToDate(val latestVersion: String) : UpdateCheckState
+    data class UpToDate(
+        val latestVersion: String,
+        val release: GitHubReleaseInfo? = null
+    ) : UpdateCheckState
     data class UpdateAvailable(val release: GitHubReleaseInfo) : UpdateCheckState
     data class Error(val message: String) : UpdateCheckState
 }

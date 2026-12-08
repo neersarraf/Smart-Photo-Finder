@@ -14,11 +14,23 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
+    val ciVersionCode = providers.gradleProperty("appVersionCode").orNull
+      ?.trim()
+      ?.toIntOrNull()
+      ?.coerceAtLeast(1) ?: 1
+    val ciVersionName = providers.gradleProperty("appVersionName").orNull
+      ?.trim()
+      ?.takeIf { it.matches(Regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$")) } ?: "1.0.0"
+    val ciGithubRepo = providers.gradleProperty("githubRepoSlug").orNull
+      ?.trim()
+      ?.takeIf { it.matches(Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")) } ?: ""
+
     applicationId = "com.aistudio.smartphotofinder.kxqmvz"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = ciVersionCode
+    versionName = ciVersionName
+    buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"$ciGithubRepo\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

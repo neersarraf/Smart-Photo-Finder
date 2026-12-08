@@ -1,28 +1,35 @@
-name: Build & Release Android APK
+name: Auto-Version & Release Android APK
 
 on:
   push:
     branches:
       - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional release tag (e.g. v1.1.0) to publish a public GitHub Release with the APK'
+        description: 'Optional custom version tag (e.g. v1.1.0). Leave empty to auto-increment v1.0.X.'
         required: false
         default: ''
 
 permissions:
   contents: write
 
+concurrency:
+  group: android-apk-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build-apk:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with full tag history
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -32,6 +39,68 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Compute next version series (v1.0.1, v1.0.2, ...)
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          git fetch --tags --force || true
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$RELEASE_TAG_INPUT" ]; then
+            if ! [[ "$RELEASE_TAG_INPUT" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid release_tag format. Use semantic version like v1.0.5 or 1.1.0."
+              exit 1
+            fi
+            CLEAN_VER="${RELEASE_TAG_INPUT#v}"
+            TAG="v${CLEAN_VER}"
+          elif [[ "$REF_NAME" == refs/tags/v* ]]; then
+            TAG="${REF_NAME#refs/tags/}"
+            CLEAN_VER="${TAG#v}"
+            if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "Tag must follow numeric semver format (e.g. v1.0.1)."
+              exit 1
+            fi
+          else
+            # Auto-increment v1.0.X series based on existing repository tags
+            MAX_PATCH=0
+            while IFS= read -r existing_tag; do
+              if [[ "$existing_tag" =~ ^v1\.0\.([0-9]+)$ ]]; then
+                num="${BASH_REMATCH[1]}"
+                if (( num > MAX_PATCH )); then
+                  MAX_PATCH=$num
+                fi
+              fi
+            done < <(git tag -l 'v1.0.*')
+
+            NEXT_PATCH=$((MAX_PATCH + 1))
+            CLEAN_VER="1.0.${NEXT_PATCH}"
+            TAG="v${CLEAN_VER}"
+          fi
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
+          MAJOR="${MAJOR:-1}"
+          MINOR="${MINOR:-0}"
+          PATCH="${PATCH:-0}"
+          VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          if (( VERSION_CODE < 1 )); then
+            VERSION_CODE=1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_name=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${TAG} (versionName=${CLEAN_VER}, versionCode=${VERSION_CODE})"
+
+      - name: Restore consistent debug signing keystore for seamless phone upgrades
+        uses: actions/cache@v4
+        with:
+          path: debug.keystore
+          key: smartphoto-debug-keystore-v1-${{ github.repository }}
+          restore-keys: |
+            smartphoto-debug-keystore-v1-
 
       - name: Ensure Android debug keystore exists
         run: |
@@ -47,7 +116,7 @@ jobs:
               -dname "CN=SmartPhoto Finder,O=Android,C=US"
           fi
 
-      - name: Determine release signing availability
+      - name: Check optional custom release keystore secrets
         id: signing
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -61,24 +130,39 @@ jobs:
             echo "signed_release=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build signed Release APK
+      - name: Build signed Release APK with version series & auto-update repo
         if: steps.signing.outputs.signed_release == 'true'
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon \
+            -PappVersionCode="$APP_VERSION_CODE" \
+            -PappVersionName="$APP_VERSION_NAME" \
+            -PgithubRepoSlug="$REPO_SLUG"
 
-      - name: Build ready-to-install Debug APK
+      - name: Build ready-to-install APK with version series & auto-update repo
         if: steps.signing.outputs.signed_release != 'true'
-        run: ./gradlew :app:assembleDebug --no-daemon
+        env:
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon \
+            -PappVersionCode="$APP_VERSION_CODE" \
+            -PappVersionName="$APP_VERSION_NAME" \
+            -PgithubRepoSlug="$REPO_SLUG"
 
-      - name: Package APK for upload
+      - name: Package versioned APK & compute download URLs
         id: package
         env:
           SIGNED_RELEASE: ${{ steps.signing.outputs.signed_release }}
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           mkdir -p dist
           if [ "$SIGNED_RELEASE" = "true" ]; then
@@ -87,35 +171,63 @@ jobs:
             SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
           fi
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$RELEASE_TAG_INPUT" ]; then
-            if ! [[ "$RELEASE_TAG_INPUT" =~ ^[A-Za-z0-9._-]+$ ]]; then
-              echo "Invalid release_tag format. Use letters, numbers, dots, dashes, or underscores."
-              exit 1
-            fi
-            TAG="$RELEASE_TAG_INPUT"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TAG="build-${GITHUB_RUN_NUMBER}"
-          fi
-
-          OUT_APK="dist/SmartPhotoFinder-${TAG}.apk"
+          APK_FILENAME="SmartPhotoFinder-${RELEASE_TAG}.apk"
+          OUT_APK="dist/${APK_FILENAME}"
           cp "$SRC_APK" "$OUT_APK"
+
+          APK_SIZE_MB=$(awk -v bytes="$(stat -c%s "$OUT_APK")" 'BEGIN { printf "%.2f MB", bytes / 1048576 }')
+          APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
+          APK_DOWNLOAD_URL="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/${APK_FILENAME}"
+          RELEASE_PAGE_URL="https://github.com/${REPO_SLUG}/releases/tag/${RELEASE_TAG}"
+
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "apk_download_url=$APK_DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
+          echo "release_page_url=$RELEASE_PAGE_URL" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmartPhotoFinder-${{ steps.package.outputs.release_tag }}
+          name: SmartPhotoFinder-${{ steps.version.outputs.tag }}
           path: ${{ steps.package.outputs.apk_path }}
           retention-days: 30
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+      - name: Publish versioned GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.package.outputs.release_tag }}
-          name: SmartPhoto Finder ${{ steps.package.outputs.release_tag }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: SmartPhoto Finder ${{ steps.version.outputs.tag }}
           generate_release_notes: true
+          make_latest: true
+          body: |
+            ### SmartPhoto Finder ${{ steps.version.outputs.tag }} (Build ${{ steps.version.outputs.version_code }})
+
+            - **Direct APK Download:** ${{ steps.package.outputs.apk_download_url }}
+            - **APK File:** `${{ steps.package.outputs.apk_filename }}` (${{ steps.package.outputs.apk_size }})
+            - **SHA-256:** `${{ steps.package.outputs.apk_sha256 }}`
+            - **Auto-Update Pre-Configured:** This APK automatically checks `${{ github.repository }}` for future releases on launch.
           files: ${{ steps.package.outputs.apk_path }}
+
+      - name: Write APK Location Summary
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APK_FILENAME: ${{ steps.package.outputs.apk_filename }}
+          APK_SIZE: ${{ steps.package.outputs.apk_size }}
+          APK_DOWNLOAD_URL: ${{ steps.package.outputs.apk_download_url }}
+          RELEASE_PAGE_URL: ${{ steps.package.outputs.release_page_url }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          {
+            echo "## SmartPhoto Finder ${RELEASE_TAG} Built & Published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| **Version Series** | \`${RELEASE_TAG}\` (Build \`${VERSION_CODE}\`) |"
+            echo "| **APK File** | \`${APK_FILENAME}\` (${APK_SIZE}) |"
+            echo "| **Direct APK Download URL** | ${APK_DOWNLOAD_URL} |"
+            echo "| **GitHub Release Page** | ${RELEASE_PAGE_URL} |"
+            echo "| **Mobile Auto-Update Repo** | \`${REPO_SLUG}\` (pre-configured inside APK) |"
+          } >> "$GITHUB_STEP_SUMMARY"
