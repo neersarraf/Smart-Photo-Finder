@@ -343,7 +343,10 @@ class GitHubUpdateChecker {
             if (!uri.scheme.equals("https", ignoreCase = true)) return null
             if (uri.userInfo != null || uri.port != -1) return null
             val host = uri.host?.lowercase() ?: return null
-            if (host !in ALLOWED_FETCH_HOSTS) return null
+            val isAllowed = host == "github.com" ||
+                host in ALLOWED_FETCH_HOSTS ||
+                host.endsWith(".githubusercontent.com")
+            if (!isAllowed) return null
             return trimmed
         }
 

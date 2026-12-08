@@ -102,8 +102,11 @@ jobs:
           restore-keys: |
             smartphoto-debug-keystore-v1-
 
-      - name: Ensure Android debug keystore exists
+      - name: Ensure consistent Android debug keystore exists
         run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+          fi
           if [ ! -f debug.keystore ]; then
             keytool -genkey -v \
               -keystore debug.keystore \
@@ -115,6 +118,7 @@ jobs:
               -validity 10000 \
               -dname "CN=SmartPhoto Finder,O=Android,C=US"
           fi
+          chmod +x gradlew || true
 
       - name: Check optional custom release keystore secrets
         id: signing
