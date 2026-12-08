@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -63,7 +64,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.update.GitHubUpdateChecker
 import com.example.domain.model.DeviceContact
+import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.PhotoCategory
 import com.example.ui.theme.MonoMetricStyle
@@ -275,6 +278,68 @@ fun PartialAccessBanner(
 }
 
 @Composable
+fun UpdateAvailableBanner(
+    release: GitHubReleaseInfo,
+    onDownloadClick: () -> Unit,
+    onDismissClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("github_update_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.SystemUpdateAlt,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.update_banner_title, release.tagName),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = stringResource(R.string.update_banner_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FilledTonalButton(
+                onClick = onDownloadClick,
+                modifier = Modifier.testTag("home_download_update_button")
+            ) {
+                Text("Download")
+            }
+            IconButton(
+                onClick = onDismissClick,
+                modifier = Modifier.testTag("home_dismiss_update_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.cd_dismiss_update),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun ContactPickerDialog(
     contacts: List<DeviceContact>,
     hasContactsPermission: Boolean,
@@ -438,6 +503,19 @@ object MediaActionHelper {
                 }
             }
             null
+        }
+    }
+
+    fun openVerifiedGitHubUrl(context: Context, url: String): Boolean {
+        val verified = GitHubUpdateChecker.verifyGitHubWebUrl(url) ?: return false
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(verified)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        return try {
+            context.startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 }

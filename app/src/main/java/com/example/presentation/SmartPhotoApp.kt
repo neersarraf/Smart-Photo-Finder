@@ -47,6 +47,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.domain.model.UpdateCheckState
 import com.example.presentation.navigation.CameraSearchRoute
 import com.example.presentation.navigation.DocumentsRoute
 import com.example.presentation.navigation.HomeSearchRoute
@@ -102,6 +103,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val deviceContacts by viewModel.deviceContacts.collectAsStateWithLifecycle()
     val visualSearchBusy by viewModel.visualSearchBusy.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -111,6 +113,10 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
             snackbarHostState.showSnackbar(it)
             viewModel.consumeMessage()
         }
+    }
+
+    LaunchedEffect(settings.githubRepoSlug, settings.autoCheckUpdates) {
+        viewModel.checkForUpdatesOnLaunchIfEnabled()
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -237,6 +243,9 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                             }
 
                             composable<HomeSearchRoute> {
+                                val availableUpdate = (updateState as? UpdateCheckState.UpdateAvailable)
+                                    ?.release
+                                    ?.takeIf { it.tagName != settings.dismissedUpdateTag }
                                 HomeSearchScreen(
                                     photos = filteredPhotos,
                                     totalPhotoCount = totalPhotoCount,
@@ -268,7 +277,10 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onStartSync = { viewModel.startIncrementalSync(forceFullReindex = false) },
                                     onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = true) },
                                     onImportPickedPhotos = viewModel::importPickedPhotos,
-                                    onAddCustomFolder = viewModel::addCustomFolder
+                                    onAddCustomFolder = viewModel::addCustomFolder,
+                                    availableUpdate = availableUpdate,
+                                    onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                    onShowMessage = viewModel::showMessage
                                 )
                             }
 
@@ -331,6 +343,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     totalPhotoCount = totalPhotoCount,
                                     indexedPhotoCount = indexedPhotoCount,
                                     isUsingTfliteMobileFaceNet = viewModel.isUsingTfliteMobileFaceNet,
+                                    updateState = updateState,
                                     onBack = { navController.popBackStack() },
                                     onSyncNow = {
                                         viewModel.startIncrementalSync(forceFullReindex = false)
@@ -345,7 +358,11 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onChargingOnlyChange = viewModel::setChargingOnlyIndexing,
                                     onThemeModeChange = viewModel::setThemeMode,
                                     onAddCustomFolder = viewModel::addCustomFolder,
-                                    onRemoveCustomFolder = viewModel::removeCustomFolder
+                                    onRemoveCustomFolder = viewModel::removeCustomFolder,
+                                    onSaveGitHubRepoAndCheck = viewModel::saveGitHubRepoAndCheck,
+                                    onCheckForUpdatesNow = viewModel::checkForUpdatesNow,
+                                    onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
+                                    onShowMessage = viewModel::showMessage
                                 )
                             }
 

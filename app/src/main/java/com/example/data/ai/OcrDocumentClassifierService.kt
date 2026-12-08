@@ -1,6 +1,8 @@
 package com.example.data.ai
 
+import android.content.Context
 import android.graphics.Bitmap
+import com.example.SmartPhotoApplication
 import com.example.domain.model.PhotoCategory
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabeling
@@ -28,14 +30,23 @@ data class DocumentAnalysisResult(
  * ML Kit Image Labeling, EXIF/aspect-ratio heuristics, OCR line geometry variance,
  * and receipt/ID keyword rules.
  */
-class OcrDocumentClassifierService {
+class OcrDocumentClassifierService(private val context: Context) {
 
-    private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    private val imageLabeler = ImageLabeling.getClient(
-        ImageLabelerOptions.Builder()
-            .setConfidenceThreshold(0.55f)
-            .build()
-    )
+    private val textRecognizerDelegate = lazy {
+        SmartPhotoApplication.ensureMlKitAccelerationStore(context)
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+    private val textRecognizer by textRecognizerDelegate
+
+    private val imageLabelerDelegate = lazy {
+        SmartPhotoApplication.ensureMlKitAccelerationStore(context)
+        ImageLabeling.getClient(
+            ImageLabelerOptions.Builder()
+                .setConfidenceThreshold(0.55f)
+                .build()
+        )
+    }
+    private val imageLabeler by imageLabelerDelegate
 
     private val receiptKeywords = Regex(
         "\\b(total|subtotal|invoice|receipt|tax|vat|gst|amount due|balance due|cashier|change due|payment|qty|bill no|order #)\\b|[\\$€£₹]\\s?\\d+[.,]\\d{2}",
@@ -190,8 +201,12 @@ class OcrDocumentClassifierService {
     }
 
     fun close() {
-        textRecognizer.close()
-        imageLabeler.close()
+        if (textRecognizerDelegate.isInitialized()) {
+            textRecognizer.close()
+        }
+        if (imageLabelerDelegate.isInitialized()) {
+            imageLabeler.close()
+        }
     }
 
     private fun hasPaperNotebookHint(labels: List<String>): Boolean =

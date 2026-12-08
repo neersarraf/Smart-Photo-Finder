@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import com.example.SmartPhotoApplication
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceContour
@@ -39,20 +40,37 @@ data class DetectedFaceEmbedding(
  */
 class FaceRecognitionService(private val context: Context) {
 
-    private val detector = FaceDetection.getClient(
-        FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
-            .setMinFaceSize(0.08f)
-            .build()
-    )
+    private val detectorDelegate = lazy {
+        SmartPhotoApplication.ensureMlKitAccelerationStore(context)
+        FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+                .setMinFaceSize(0.08f)
+                .build()
+        )
+    }
+    private val detector by detectorDelegate
 
     private val tfliteLock = Any()
-    private var tfliteInterpreter: Interpreter? = loadMobileFaceNetIfPresent()
+    @Volatile
+    private var tfliteLoaded: Boolean = false
+    private var tfliteInterpreter: Interpreter? = null
 
     val isUsingMobileFaceNetTflite: Boolean
-        get() = tfliteInterpreter != null
+        get() = getOrLoadTfliteInterpreter() != null
+
+    private fun getOrLoadTfliteInterpreter(): Interpreter? {
+        if (tfliteLoaded) return tfliteInterpreter
+        return synchronized(tfliteLock) {
+            if (!tfliteLoaded) {
+                tfliteInterpreter = loadMobileFaceNetIfPresent()
+                tfliteLoaded = true
+            }
+            tfliteInterpreter
+        }
+    }
 
     private fun loadMobileFaceNetIfPresent(): Interpreter? {
         return try {
@@ -121,7 +139,7 @@ class FaceRecognitionService(private val context: Context) {
     }
 
     private fun runTfliteEmbedding(face112: Bitmap): FloatArray? {
-        val interpreter = tfliteInterpreter ?: return null
+        val interpreter = getOrLoadTfliteInterpreter() ?: return null
         return try {
             val inputBuffer = ByteBuffer.allocateDirect(4 * INPUT_SIZE * INPUT_SIZE * 3)
                 .order(ByteOrder.nativeOrder())
@@ -273,9 +291,14 @@ class FaceRecognitionService(private val context: Context) {
     }
 
     fun close() {
-        detector.close()
-        tfliteInterpreter?.close()
-        tfliteInterpreter = null
+        if (detectorDelegate.isInitialized()) {
+            detector.close()
+        }
+        synchronized(tfliteLock) {
+            tfliteInterpreter?.close()
+            tfliteInterpreter = null
+            tfliteLoaded = false
+        }
     }
 
     companion object {

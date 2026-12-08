@@ -92,6 +92,7 @@ import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.permissions.PhotoAccessLevel
 import com.example.domain.model.FaceFilterMode
+import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.LocationFilterMode
 import com.example.domain.model.PhotoCategory
@@ -100,6 +101,7 @@ import com.example.domain.model.PhotoSortOption
 import com.example.presentation.components.IndexingProgressBanner
 import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.PartialAccessBanner
+import com.example.presentation.components.UpdateAvailableBanner
 import com.example.presentation.components.categoryAccentColor
 import com.example.presentation.components.categoryIcon
 import com.example.presentation.util.FormatUtils
@@ -151,7 +153,10 @@ fun HomeSearchScreen(
     onStartSync: () -> Unit,
     onRefreshPermissions: () -> Unit,
     onImportPickedPhotos: (List<Uri>) -> Unit,
-    onAddCustomFolder: (Uri) -> Unit
+    onAddCustomFolder: (Uri) -> Unit,
+    availableUpdate: GitHubReleaseInfo? = null,
+    onDismissUpdateBanner: (String) -> Unit = {},
+    onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -530,6 +535,21 @@ fun HomeSearchScreen(
                     }
                 }
             }
+        }
+
+        // Optional GitHub Release Update Banner
+        if (availableUpdate != null) {
+            UpdateAvailableBanner(
+                release = availableUpdate,
+                onDownloadClick = {
+                    val opened = MediaActionHelper.openVerifiedGitHubUrl(context, availableUpdate.releasePageUrl)
+                    if (!opened) {
+                        onShowMessage("No browser found to open GitHub Releases")
+                    }
+                },
+                onDismissClick = { onDismissUpdateBanner(availableUpdate.tagName) },
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+            )
         }
 
         // Android 14+ Partial Access Banner

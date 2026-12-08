@@ -147,8 +147,28 @@ data class AppSettings(
     val chargingOnlyIndexing: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val onboardingCompleted: Boolean = false,
-    val customFolderUris: Set<String> = emptySet()
+    val customFolderUris: Set<String> = emptySet(),
+    val githubRepoSlug: String = "",
+    val autoCheckUpdates: Boolean = true,
+    val dismissedUpdateTag: String = ""
 )
+
+data class GitHubReleaseInfo(
+    val tagName: String,
+    val releaseName: String,
+    val releaseNotes: String,
+    val releasePageUrl: String,
+    val publishedAt: String = ""
+)
+
+sealed interface UpdateCheckState {
+    data object Idle : UpdateCheckState
+    data object NotConfigured : UpdateCheckState
+    data object Checking : UpdateCheckState
+    data class UpToDate(val latestVersion: String) : UpdateCheckState
+    data class UpdateAvailable(val release: GitHubReleaseInfo) : UpdateCheckState
+    data class Error(val message: String) : UpdateCheckState
+}
 
 data class IndexingProgress(
     val isRunning: Boolean = false,

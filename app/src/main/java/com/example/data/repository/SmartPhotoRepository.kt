@@ -17,12 +17,14 @@ import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.SmartPhotoDatabase
+import com.example.data.update.GitHubUpdateChecker
 import com.example.domain.model.AppSettings
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.ThemeMode
+import com.example.domain.model.UpdateCheckState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,7 +45,8 @@ class SmartPhotoRepository(
     val faceRecognition: FaceRecognitionService,
     val locationExifService: LocationExifService,
     private val contactsService: ContactsService,
-    val indexer: PhotoIndexingOrchestrator
+    val indexer: PhotoIndexingOrchestrator,
+    private val updateChecker: GitHubUpdateChecker = GitHubUpdateChecker()
 ) {
     private val dao = database.smartPhotoDao()
 
@@ -192,6 +195,12 @@ class SmartPhotoRepository(
     suspend fun setOnboardingCompleted(done: Boolean) = preferences.setOnboardingCompleted(done)
     suspend fun addCustomFolderUri(uri: Uri) = preferences.addCustomFolderUri(uri.toString())
     suspend fun removeCustomFolderUri(uriString: String) = preferences.removeCustomFolderUri(uriString)
+    suspend fun setGitHubRepoSlug(slug: String) = preferences.setGitHubRepoSlug(slug)
+    suspend fun setAutoCheckUpdates(enabled: Boolean) = preferences.setAutoCheckUpdates(enabled)
+    suspend fun setDismissedUpdateTag(tag: String) = preferences.setDismissedUpdateTag(tag)
+
+    suspend fun checkForGitHubUpdate(repoSlug: String): UpdateCheckState =
+        updateChecker.checkLatestRelease(repoSlug)
 
     companion object {
         @Volatile
@@ -203,7 +212,7 @@ class SmartPhotoRepository(
                     val appContext = context.applicationContext
                     val db = SmartPhotoDatabase.getInstance(appContext)
                     val prefs = PreferencesRepository(appContext)
-                    val ocr = OcrDocumentClassifierService()
+                    val ocr = OcrDocumentClassifierService(appContext)
                     val face = FaceRecognitionService(appContext)
                     val loc = LocationExifService(appContext, db.smartPhotoDao())
                     val contacts = ContactsService(appContext)

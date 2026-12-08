@@ -25,10 +25,13 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -36,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -44,6 +48,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -51,12 +60,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.permissions.PhotoAccessLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.ThemeMode
+import com.example.domain.model.UpdateCheckState
+import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.PrivacyAssuranceChip
 import com.example.ui.theme.MonoMetricStyle
 import java.util.Locale
@@ -69,6 +81,7 @@ fun SettingsScreen(
     totalPhotoCount: Int,
     indexedPhotoCount: Int,
     isUsingTfliteMobileFaceNet: Boolean,
+    updateState: UpdateCheckState,
     onBack: () -> Unit,
     onSyncNow: () -> Unit,
     onFullReindex: () -> Unit,
@@ -77,9 +90,17 @@ fun SettingsScreen(
     onChargingOnlyChange: (Boolean) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onAddCustomFolder: (Uri) -> Unit,
-    onRemoveCustomFolder: (String) -> Unit
+    onRemoveCustomFolder: (String) -> Unit,
+    onSaveGitHubRepoAndCheck: (String) -> Unit,
+    onCheckForUpdatesNow: () -> Unit,
+    onAutoCheckUpdatesChange: (Boolean) -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    var repoInput by remember { mutableStateOf(settings.githubRepoSlug) }
+    LaunchedEffect(settings.githubRepoSlug) {
+        repoInput = settings.githubRepoSlug
+    }
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
@@ -181,6 +202,187 @@ fun SettingsScreen(
                     Icon(Icons.Filled.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Clear OCR, Face & Location Cache")
+                }
+            }
+        }
+
+        // GitHub Releases App Updates Card
+        item {
+            SettingsCard(title = "App Updates (GitHub Releases)", icon = Icons.Filled.SystemUpdateAlt) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Installed Version", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = repoInput,
+                    onValueChange = { repoInput = it },
+                    label = { Text("Public GitHub Repository") },
+                    placeholder = { Text("username/smartphoto-finder") },
+                    supportingText = {
+                        Text("Paste owner/repo or your public GitHub URL. Photos stay 100% offline.")
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_github_repo_input")
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Button(
+                        onClick = { onSaveGitHubRepoAndCheck(repoInput) },
+                        enabled = updateState !is UpdateCheckState.Checking,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_save_check_update_button")
+                    ) {
+                        if (updateState is UpdateCheckState.Checking) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Checking…")
+                        } else {
+                            Text(stringResource(R.string.action_save_and_check))
+                        }
+                    }
+                    if (settings.githubRepoSlug.isNotBlank()) {
+                        FilledTonalButton(
+                            onClick = onCheckForUpdatesNow,
+                            enabled = updateState !is UpdateCheckState.Checking,
+                            modifier = Modifier.testTag("settings_check_updates_now_button")
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Check")
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                when (updateState) {
+                    is UpdateCheckState.UpdateAvailable -> {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = updateState.release.releaseName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = updateState.release.tagName,
+                                        style = MonoMetricStyle,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (updateState.release.releaseNotes.isNotBlank()) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = updateState.release.releaseNotes,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 6,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Button(
+                                    onClick = {
+                                        val opened = MediaActionHelper.openVerifiedGitHubUrl(
+                                            context,
+                                            updateState.release.releasePageUrl
+                                        )
+                                        if (!opened) {
+                                            onShowMessage("No browser found to open GitHub Releases")
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_download_update_button")
+                                ) {
+                                    Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.action_download_github))
+                                }
+                            }
+                        }
+                    }
+                    is UpdateCheckState.UpToDate -> {
+                        Text(
+                            text = "Up to date — latest GitHub release is ${updateState.latestVersion}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
+                    is UpdateCheckState.Error -> {
+                        Text(
+                            text = updateState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    is UpdateCheckState.NotConfigured -> {
+                        Text(
+                            text = "Push this project to GitHub and create a version tag (e.g. v1.1.0) to automatically build & publish an APK via GitHub Actions.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = "Push to GitHub with a version tag (v1.1.0) or run the GitHub Actions workflow to auto-build a downloadable APK.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outline)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-Check on App Launch", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Quietly check GitHub Releases once when opening the app",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoCheckUpdates,
+                        onCheckedChange = onAutoCheckUpdatesChange,
+                        modifier = Modifier.testTag("auto_check_updates_switch")
+                    )
                 }
             }
         }

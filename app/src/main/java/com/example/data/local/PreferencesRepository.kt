@@ -26,6 +26,9 @@ class PreferencesRepository(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_completed")
         val CUSTOM_FOLDERS = stringSetPreferencesKey("custom_folder_uris")
+        val GITHUB_REPO_SLUG = stringPreferencesKey("github_repo_slug")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
     }
 
     val settingsFlow: Flow<AppSettings> = context.smartPhotoDataStore.data.map { prefs ->
@@ -36,7 +39,10 @@ class PreferencesRepository(private val context: Context) {
             chargingOnlyIndexing = prefs[Keys.CHARGING_ONLY] ?: false,
             themeMode = themeMode,
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
-            customFolderUris = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
+            customFolderUris = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet(),
+            githubRepoSlug = prefs[Keys.GITHUB_REPO_SLUG] ?: "",
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG] ?: ""
         )
     }
 
@@ -68,5 +74,20 @@ class PreferencesRepository(private val context: Context) {
             val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
             prefs[Keys.CUSTOM_FOLDERS] = current - uriString
         }
+    }
+
+    suspend fun setGitHubRepoSlug(slug: String) {
+        context.smartPhotoDataStore.edit { prefs ->
+            prefs[Keys.GITHUB_REPO_SLUG] = slug
+            prefs[Keys.DISMISSED_UPDATE_TAG] = ""
+        }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.smartPhotoDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setDismissedUpdateTag(tag: String) {
+        context.smartPhotoDataStore.edit { it[Keys.DISMISSED_UPDATE_TAG] = tag }
     }
 }

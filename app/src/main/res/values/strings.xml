@@ -33,4 +33,10 @@
     <string name="cd_copy_ocr">Copy extracted OCR text</string>
     <string name="cd_share_ocr">Share extracted OCR text</string>
     <string name="cd_settings">Open settings</string>
+    <string name="cd_dismiss_update">Dismiss update notice</string>
+    <string name="action_download_github">Download on GitHub</string>
+    <string name="action_check_updates">Check for Updates</string>
+    <string name="action_save_and_check">Save &amp; Check</string>
+    <string name="update_banner_title">Update %1$s Available</string>
+    <string name="update_banner_subtitle">New GitHub release ready to download</string>
 </resources>

@@ -13,6 +13,7 @@ import com.example.data.local.PlaceCountRow
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.repository.SmartPhotoRepository
+import com.example.data.update.GitHubUpdateChecker
 import com.example.domain.model.AppSettings
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.FaceFilterMode
@@ -22,6 +23,7 @@ import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
 import com.example.domain.model.ThemeMode
+import com.example.domain.model.UpdateCheckState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
@@ -130,6 +132,11 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
+
+    private var hasCheckedUpdatesOnLaunch: Boolean = false
 
     fun refreshPermissions(autoSyncIfGranted: Boolean = false) {
         val snap = PermissionManager.snapshot(getApplication())
@@ -476,6 +483,78 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             repository.clearAiCaches()
             showMessage("Cleared OCR, Face, and Location caches")
         }
+    }
+
+    // --- GitHub Releases Update Checker ---
+
+    fun checkForUpdatesOnLaunchIfEnabled() {
+        val currentSettings = settings.value
+        if (hasCheckedUpdatesOnLaunch) return
+        if (!currentSettings.autoCheckUpdates || currentSettings.githubRepoSlug.isBlank()) return
+        hasCheckedUpdatesOnLaunch = true
+        viewModelScope.launch {
+            val result = repository.checkForGitHubUpdate(currentSettings.githubRepoSlug)
+            if (result is UpdateCheckState.UpdateAvailable || result is UpdateCheckState.UpToDate) {
+                _updateState.value = result
+            }
+        }
+    }
+
+    fun saveGitHubRepoAndCheck(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            viewModelScope.launch {
+                repository.setGitHubRepoSlug("")
+                _updateState.value = UpdateCheckState.NotConfigured
+                showMessage("GitHub update repository cleared")
+            }
+            return
+        }
+        val normalized = GitHubUpdateChecker.normalizeRepoSlug(trimmed)
+        if (normalized == null) {
+            _updateState.value = UpdateCheckState.Error(
+                "Invalid repo format. Use owner/repo (example: username/smartphoto-finder)."
+            )
+            return
+        }
+        viewModelScope.launch {
+            repository.setGitHubRepoSlug(normalized)
+            _updateState.value = UpdateCheckState.Checking
+            val result = repository.checkForGitHubUpdate(normalized)
+            _updateState.value = result
+            when (result) {
+                is UpdateCheckState.UpdateAvailable -> showMessage("Update ${result.release.tagName} is available on GitHub")
+                is UpdateCheckState.UpToDate -> showMessage("You are on the latest version (${result.latestVersion})")
+                else -> Unit
+            }
+        }
+    }
+
+    fun checkForUpdatesNow() {
+        val slug = settings.value.githubRepoSlug
+        if (slug.isBlank()) {
+            _updateState.value = UpdateCheckState.NotConfigured
+            showMessage("Enter your public GitHub owner/repo first")
+            return
+        }
+        viewModelScope.launch {
+            _updateState.value = UpdateCheckState.Checking
+            val result = repository.checkForGitHubUpdate(slug)
+            _updateState.value = result
+            when (result) {
+                is UpdateCheckState.UpdateAvailable -> showMessage("Update ${result.release.tagName} is available on GitHub")
+                is UpdateCheckState.UpToDate -> showMessage("SmartPhoto Finder is up to date")
+                else -> Unit
+            }
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoCheckUpdates(enabled) }
+    }
+
+    fun dismissUpdateBanner(tagName: String) {
+        viewModelScope.launch { repository.setDismissedUpdateTag(tagName) }
     }
 
     fun showMessage(msg: String) {
