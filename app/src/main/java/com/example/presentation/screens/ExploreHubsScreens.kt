@@ -4,6 +4,7 @@ import android.Manifest
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInVertically
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -37,20 +39,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -87,6 +97,7 @@ import com.example.data.local.FaceClusterEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
+import com.example.data.repository.SimilarClusterSuggestion
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.PhotoCategory
 import com.example.presentation.components.ContactPickerDialog
@@ -94,26 +105,39 @@ import com.example.presentation.components.categoryAccentColor
 import com.example.presentation.components.categoryIcon
 import com.example.ui.theme.MonoMetricStyle
 import java.io.File
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PeopleScreen(
     clusters: List<FaceClusterEntity>,
+    similarSuggestions: List<SimilarClusterSuggestion> = emptyList(),
+    showHiddenClusters: Boolean = false,
+    visualSearchBusy: Boolean = false,
     contacts: List<DeviceContact>,
     permissions: PermissionSnapshot,
     onClusterClick: (Long) -> Unit,
-    onFilterMultiplePeople: (Set<Long>, Boolean) -> Unit,
+    onFilterMultiplePeople: (includedIds: Set<Long>, excludedIds: Set<Long>, matchAllTogether: Boolean, smilingOnly: Boolean) -> Unit,
+    onFindByGalleryPhoto: (Uri) -> Unit = {},
+    onOpenCameraSearch: () -> Unit = {},
     onRenameCluster: (Long, String) -> Unit,
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
     onMergeClusters: (Long, Long) -> Unit,
+    onDismissMergeSuggestion: (String) -> Unit = {},
+    onTogglePinned: (Long, Boolean) -> Unit = { _, _ -> },
+    onToggleHidden: (Long, Boolean) -> Unit = { _, _ -> },
+    onToggleShowHidden: () -> Unit = {},
     onLoadContacts: (String) -> Unit,
     onRefreshPermissions: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     var searchPeopleQuery by remember { mutableStateOf("") }
     var multiSelectMode by remember { mutableStateOf(false) }
-    var selectedClusterIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var pickExcludeMode by remember { mutableStateOf(false) }
+    var includedClusterIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var excludedClusterIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var matchAllTogether by remember { mutableStateOf(true) }
+    var smilingOnly by remember { mutableStateOf(false) }
 
     var renameTarget by remember { mutableStateOf<FaceClusterEntity?>(null) }
     var linkTarget by remember { mutableStateOf<FaceClusterEntity?>(null) }
@@ -126,13 +150,26 @@ fun PeopleScreen(
         if (granted) onLoadContacts("")
     }
 
-    val visibleClusters = remember(clusters, searchPeopleQuery) {
-        val q = searchPeopleQuery.trim().lowercase()
-        if (q.isEmpty()) clusters else clusters.filter {
-            it.displayName.lowercase().contains(q) ||
-                it.contactName?.lowercase()?.contains(q) == true
+    val referencePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onFindByGalleryPhoto(uri)
         }
     }
+
+    val hiddenCount = remember(clusters) { clusters.count { it.isHidden } }
+    val visibleClusters = remember(clusters, searchPeopleQuery, showHiddenClusters) {
+        val q = searchPeopleQuery.trim().lowercase()
+        clusters.filter { cluster ->
+            val hiddenOk = if (showHiddenClusters) cluster.isHidden else !cluster.isHidden
+            val queryOk = q.isEmpty() ||
+                cluster.displayName.lowercase().contains(q) ||
+                cluster.contactName?.lowercase()?.contains(q) == true
+            hiddenOk && queryOk
+        }
+    }
+    val hasSelection = includedClusterIds.isNotEmpty() || excludedClusterIds.isNotEmpty()
 
     renameTarget?.let { cluster ->
         var text by remember(cluster.id) {
@@ -193,7 +230,7 @@ fun PeopleScreen(
     }
 
     mergeSource?.let { source ->
-        val candidates = clusters.filter { it.id != source.id }
+        val candidates = clusters.filter { it.id != source.id && !it.isHidden }
         AlertDialog(
             onDismissRequest = { mergeSource = null },
             title = { Text("Merge \"${source.displayName}\" into…") },
@@ -239,49 +276,123 @@ fun PeopleScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Header + Multi-Person Chooser Toggle
+            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                    .padding(start = 18.dp, end = 14.dp, top = 12.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("People", style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        text = if (multiSelectMode || selectedClusterIds.isNotEmpty()) {
-                            "Choose 2+ people to find photos of them together"
-                        } else {
-                            "Tap a face to see all photos, or choose multiple people"
+                        text = if (showHiddenClusters) "Hidden People" else "People",
+                        style = MaterialTheme.typography.headlineMedium
+                    )
+                    Text(
+                        text = when {
+                            multiSelectMode || hasSelection -> if (pickExcludeMode) {
+                                "Tap faces to EXCLUDE (− without them)"
+                            } else {
+                                "Tap faces to INCLUDE (+ together in photo)"
+                            }
+                            showHiddenClusters -> "Tap 3-dots on any face to restore it"
+                            else -> "Tap any face, pick a photo to match, or build A + B without C"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (pickExcludeMode && (multiSelectMode || hasSelection)) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
-                if (clusters.isNotEmpty()) {
+                if (visualSearchBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp
+                    )
+                }
+            }
+
+            // Pro Face Power-Tool Chips Row (Find by Photo, Live Camera, Choose People, Hidden)
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item {
                     FilterChip(
-                        selected = multiSelectMode || selectedClusterIds.isNotEmpty(),
+                        selected = false,
                         onClick = {
-                            if (multiSelectMode || selectedClusterIds.isNotEmpty()) {
-                                multiSelectMode = false
-                                selectedClusterIds = emptySet()
-                            } else {
-                                multiSelectMode = true
-                            }
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (multiSelectMode || selectedClusterIds.isNotEmpty()) Icons.Filled.Close else Icons.Filled.Group,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
+                            referencePhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         },
-                        label = {
-                            Text(if (multiSelectMode || selectedClusterIds.isNotEmpty()) "Done" else "Choose 2+")
+                        leadingIcon = {
+                            Icon(Icons.Filled.ImageSearch, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
-                        modifier = Modifier.testTag("people_multi_select_toggle")
+                        label = { Text("Find by Photo") },
+                        modifier = Modifier.testTag("people_find_by_photo_chip")
                     )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = onOpenCameraSearch,
+                        leadingIcon = {
+                            Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Camera") },
+                        modifier = Modifier.testTag("people_camera_search_chip")
+                    )
+                }
+                if (clusters.isNotEmpty() && !showHiddenClusters) {
+                    item {
+                        FilterChip(
+                            selected = multiSelectMode || hasSelection,
+                            onClick = {
+                                if (multiSelectMode || hasSelection) {
+                                    multiSelectMode = false
+                                    pickExcludeMode = false
+                                    includedClusterIds = emptySet()
+                                    excludedClusterIds = emptySet()
+                                    smilingOnly = false
+                                } else {
+                                    multiSelectMode = true
+                                    pickExcludeMode = false
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (multiSelectMode || hasSelection) Icons.Filled.Close else Icons.Filled.Group,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(if (multiSelectMode || hasSelection) "Done" else "Include / Exclude")
+                            },
+                            modifier = Modifier.testTag("people_multi_select_toggle")
+                        )
+                    }
+                }
+                if (hiddenCount > 0 || showHiddenClusters) {
+                    item {
+                        FilterChip(
+                            selected = showHiddenClusters,
+                            onClick = onToggleShowHidden,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (showHiddenClusters) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text(if (showHiddenClusters) "Back to People" else "Hidden ($hiddenCount)") },
+                            modifier = Modifier.testTag("people_toggle_hidden_chip")
+                        )
+                    }
                 }
             }
 
@@ -314,6 +425,17 @@ fun PeopleScreen(
                 )
             }
 
+            // Smart Duplicate Merge Suggestion Banner
+            val topSuggestion = similarSuggestions.firstOrNull()
+            if (!showHiddenClusters && topSuggestion != null && !hasSelection) {
+                SimilarPersonSuggestionCard(
+                    suggestion = topSuggestion,
+                    onMerge = { onMergeClusters(topSuggestion.source.id, topSuggestion.target.id) },
+                    onDismiss = { onDismissMergeSuggestion(topSuggestion.pairKey) },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+
             if (visibleClusters.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -330,15 +452,19 @@ fun PeopleScreen(
                         )
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = if (clusters.isEmpty()) "No Faces Grouped Yet" else "No Person Named \"$searchPeopleQuery\"",
+                            text = when {
+                                showHiddenClusters -> "No Hidden Faces"
+                                clusters.isEmpty() -> "No Faces Grouped Yet"
+                                else -> "No Person Named \"$searchPeopleQuery\""
+                            },
                             style = MaterialTheme.typography.titleLarge
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = if (clusters.isEmpty()) {
-                                "Detected faces automatically separate into individual portraits here as indexing runs."
-                            } else {
-                                "Try another name or tap \"Add Name\" under any face circle."
+                            text = when {
+                                showHiddenClusters -> "Use the 3-dot menu on any stranger face to hide them from your People grid."
+                                clusters.isEmpty() -> "Stage 1 Fast Face Scan automatically separates faces here as indexing runs."
+                                else -> "Try another name or tap \"+ Add Name\" under any face circle."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -359,7 +485,7 @@ fun PeopleScreen(
                             start = 14.dp,
                             end = 14.dp,
                             top = 10.dp,
-                            bottom = if (selectedClusterIds.isNotEmpty()) 140.dp else 20.dp
+                            bottom = if (hasSelection) 185.dp else 20.dp
                         ),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -368,29 +494,44 @@ fun PeopleScreen(
                             .testTag("people_cluster_grid")
                     ) {
                         items(visibleClusters, key = { it.id }) { cluster ->
-                            val isSelected = cluster.id in selectedClusterIds
+                            val isIncluded = cluster.id in includedClusterIds
+                            val isExcluded = cluster.id in excludedClusterIds
                             PersonCircleItem(
                                 cluster = cluster,
-                                isSelected = isSelected,
-                                multiSelectActive = multiSelectMode || selectedClusterIds.isNotEmpty(),
+                                isIncluded = isIncluded,
+                                isExcluded = isExcluded,
+                                multiSelectActive = multiSelectMode || hasSelection,
                                 onClick = {
-                                    if (multiSelectMode || selectedClusterIds.isNotEmpty()) {
-                                        selectedClusterIds = if (isSelected) {
-                                            selectedClusterIds - cluster.id
+                                    if (multiSelectMode || hasSelection) {
+                                        if (pickExcludeMode) {
+                                            if (isExcluded) {
+                                                excludedClusterIds = excludedClusterIds - cluster.id
+                                            } else {
+                                                excludedClusterIds = excludedClusterIds + cluster.id
+                                                includedClusterIds = includedClusterIds - cluster.id
+                                            }
                                         } else {
-                                            selectedClusterIds + cluster.id
+                                            if (isIncluded) {
+                                                includedClusterIds = includedClusterIds - cluster.id
+                                            } else {
+                                                includedClusterIds = includedClusterIds + cluster.id
+                                                excludedClusterIds = excludedClusterIds - cluster.id
+                                            }
                                         }
                                     } else {
                                         onClusterClick(cluster.id)
                                     }
                                 },
                                 onLongClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    multiSelectMode = true
-                                    selectedClusterIds = if (isSelected) {
-                                        selectedClusterIds - cluster.id
-                                    } else {
-                                        selectedClusterIds + cluster.id
+                                    if (!showHiddenClusters) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        multiSelectMode = true
+                                        if (isIncluded) {
+                                            includedClusterIds = includedClusterIds - cluster.id
+                                        } else {
+                                            includedClusterIds = includedClusterIds + cluster.id
+                                            excludedClusterIds = excludedClusterIds - cluster.id
+                                        }
                                     }
                                 },
                                 onRename = { renameTarget = cluster },
@@ -398,7 +539,9 @@ fun PeopleScreen(
                                     if (permissions.hasContacts) onLoadContacts("")
                                     linkTarget = cluster
                                 },
-                                onMerge = { mergeSource = cluster }
+                                onMerge = { mergeSource = cluster },
+                                onTogglePin = { onTogglePinned(cluster.id, !cluster.isPinned) },
+                                onToggleHide = { onToggleHidden(cluster.id, !cluster.isHidden) }
                             )
                         }
                     }
@@ -406,9 +549,9 @@ fun PeopleScreen(
             }
         }
 
-        // Floating Multi-Person Action Bar (Filter 2+ People Together in Same Photo!)
+        // Floating Include + Exclude Multi-Person Action Bar
         AnimatedVisibility(
-            visible = selectedClusterIds.isNotEmpty(),
+            visible = hasSelection,
             enter = slideInVertically(initialOffsetY = { it }),
             exit = slideOutVertically(targetOffsetY = { it }),
             modifier = Modifier
@@ -416,7 +559,8 @@ fun PeopleScreen(
                 .fillMaxWidth()
                 .padding(14.dp)
         ) {
-            val selectedList = clusters.filter { it.id in selectedClusterIds }
+            val includedList = clusters.filter { it.id in includedClusterIds }
+            val excludedList = clusters.filter { it.id in excludedClusterIds }
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -428,7 +572,7 @@ fun PeopleScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -436,28 +580,37 @@ fun PeopleScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val titleSummary = buildString {
+                                if (includedList.isNotEmpty()) {
+                                    append(includedList.joinToString(" + ") { it.displayName })
+                                }
+                                if (excludedList.isNotEmpty()) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("Without ${excludedList.joinToString(", ") { it.displayName }}")
+                                }
+                            }
                             Text(
-                                text = selectedList.joinToString(" + ") { it.displayName },
+                                text = titleSummary,
                                 style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (selectedClusterIds.size > 1) {
-                                    if (matchAllTogether) "Photos containing ALL selected people together" else "Photos containing ANY selected person"
+                                text = if (includedClusterIds.size > 1) {
+                                    if (matchAllTogether) "Photos containing ALL included people together" else "Photos containing ANY included person"
                                 } else {
-                                    "Tap another face to find photos together"
+                                    "Switch to − Exclude to remove someone from results"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (selectedClusterIds.size == 2) {
-                            val pair = selectedClusterIds.toList()
+                        if (includedClusterIds.size == 2 && excludedClusterIds.isEmpty()) {
+                            val pair = includedClusterIds.toList()
                             TextButton(
                                 onClick = {
                                     onMergeClusters(pair[0], pair[1])
-                                    selectedClusterIds = emptySet()
+                                    includedClusterIds = emptySet()
                                     multiSelectMode = false
                                 }
                             ) {
@@ -466,27 +619,49 @@ fun PeopleScreen(
                         }
                     }
 
-                    if (selectedClusterIds.size > 1) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Mode & Expression Quick Chips
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
                             FilterChip(
-                                selected = matchAllTogether,
-                                onClick = { matchAllTogether = true },
-                                label = { Text("Together (Same Photo)") },
-                                modifier = Modifier.testTag("people_mode_together_chip")
+                                selected = !pickExcludeMode,
+                                onClick = { pickExcludeMode = false },
+                                label = { Text("+ Include") }
                             )
+                        }
+                        item {
                             FilterChip(
-                                selected = !matchAllTogether,
-                                onClick = { matchAllTogether = false },
-                                label = { Text("Any Selected") },
-                                modifier = Modifier.testTag("people_mode_any_chip")
+                                selected = pickExcludeMode,
+                                onClick = { pickExcludeMode = true },
+                                label = { Text("− Exclude") },
+                                modifier = Modifier.testTag("people_pick_exclude_mode_chip")
+                            )
+                        }
+                        if (includedClusterIds.size > 1) {
+                            item {
+                                FilterChip(
+                                    selected = matchAllTogether,
+                                    onClick = { matchAllTogether = !matchAllTogether },
+                                    label = { Text(if (matchAllTogether) "Together" else "Any") },
+                                    modifier = Modifier.testTag("people_mode_together_chip")
+                                )
+                            }
+                        }
+                        item {
+                            FilterChip(
+                                selected = smilingOnly,
+                                onClick = { smilingOnly = !smilingOnly },
+                                label = { Text("Smiling") }
                             )
                         }
                     }
 
                     Button(
                         onClick = {
-                            onFilterMultiplePeople(selectedClusterIds, matchAllTogether)
-                            selectedClusterIds = emptySet()
+                            onFilterMultiplePeople(includedClusterIds, excludedClusterIds, matchAllTogether, smilingOnly)
+                            includedClusterIds = emptySet()
+                            excludedClusterIds = emptySet()
+                            pickExcludeMode = false
+                            smilingOnly = false
                             multiSelectMode = false
                         },
                         modifier = Modifier
@@ -497,9 +672,14 @@ fun PeopleScreen(
                     ) {
                         Text(
                             text = when {
-                                selectedClusterIds.size == 1 -> "Show ${selectedList.firstOrNull()?.displayName}'s Photos"
-                                matchAllTogether -> "Find ${selectedClusterIds.size} People Together"
-                                else -> "Show Photos of Any (${selectedClusterIds.size})"
+                                excludedClusterIds.isNotEmpty() && includedClusterIds.isNotEmpty() ->
+                                    "Find ${includedClusterIds.size} Included Without ${excludedClusterIds.size}"
+                                excludedClusterIds.isNotEmpty() ->
+                                    "Hide Photos With ${excludedClusterIds.size} Selected"
+                                includedClusterIds.size == 1 ->
+                                    "Show ${includedList.firstOrNull()?.displayName}'s Photos"
+                                matchAllTogether -> "Find ${includedClusterIds.size} People Together"
+                                else -> "Show Photos of Any (${includedClusterIds.size})"
                             },
                             style = MaterialTheme.typography.titleSmall
                         )
@@ -510,17 +690,89 @@ fun PeopleScreen(
     }
 }
 
+@Composable
+private fun SimilarPersonSuggestionCard(
+    suggestion: SimilarClusterSuggestion,
+    onMerge: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val pct = (suggestion.similarity * 100f).roundToInt().coerceIn(70, 99)
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("similar_person_merge_card"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f))
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
+                listOf(suggestion.target, suggestion.source).forEach { c ->
+                    val thumb = c.representativeThumbPath?.let { File(it) }?.takeIf { it.exists() }
+                    val model: Any? = thumb ?: c.representativePhotoUri?.let { Uri.parse(it) }
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(model)
+                            .size(120)
+                            .bitmapConfig(Bitmap.Config.RGB_565)
+                            .build(),
+                        contentDescription = c.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .border(2.dp, MaterialTheme.colorScheme.secondary, CircleShape)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Same person? ($pct% match)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = "${suggestion.target.displayName} & ${suggestion.source.displayName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            TextButton(onClick = onDismiss) {
+                Text("Skip")
+            }
+            FilledTonalButton(
+                onClick = onMerge,
+                modifier = Modifier.testTag("merge_suggestion_confirm_button")
+            ) {
+                Text("Merge")
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PersonCircleItem(
     cluster: FaceClusterEntity,
-    isSelected: Boolean,
+    isIncluded: Boolean,
+    isExcluded: Boolean,
     multiSelectActive: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onRename: () -> Unit,
     onLinkContact: () -> Unit,
-    onMerge: () -> Unit
+    onMerge: () -> Unit,
+    onTogglePin: () -> Unit,
+    onToggleHide: () -> Unit
 ) {
     val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
@@ -529,6 +781,14 @@ private fun PersonCircleItem(
         cluster.representativeThumbPath?.let { File(it) }?.takeIf { it.exists() }
     }
     val imageModel: Any? = thumbFile ?: cluster.representativePhotoUri?.let { Uri.parse(it) }
+
+    val borderColor = when {
+        isIncluded -> MaterialTheme.colorScheme.primary
+        isExcluded -> MaterialTheme.colorScheme.error
+        cluster.isPinned -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.outline
+    }
+    val borderWidth = if (isIncluded || isExcluded || cluster.isPinned) 3.dp else 1.5.dp
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -548,8 +808,8 @@ private fun PersonCircleItem(
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .border(
-                        width = if (isSelected) 3.dp else 1.5.dp,
-                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                        width = borderWidth,
+                        color = borderColor,
                         shape = CircleShape
                     )
             ) {
@@ -577,57 +837,105 @@ private fun PersonCircleItem(
                 }
             }
 
-            if (isSelected) {
+            if (cluster.isPinned) {
                 Icon(
-                    imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "Selected person",
-                    tint = MaterialTheme.colorScheme.primary,
+                    imageVector = Icons.Filled.Star,
+                    contentDescription = "Pinned favorite",
+                    tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(26.dp)
+                        .align(Alignment.TopStart)
+                        .size(22.dp)
                         .background(MaterialTheme.colorScheme.background, CircleShape)
+                        .padding(2.dp)
                 )
-            } else if (!multiSelectActive) {
-                Box(modifier = Modifier.align(Alignment.TopEnd)) {
-                    IconButton(
-                        onClick = { menuOpen = true },
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.MoreVert,
-                            contentDescription = "Person options",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .background(Color.Black.copy(alpha = 0.55f), CircleShape)
-                                .padding(2.dp)
-                        )
-                    }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        DropdownMenuItem(
-                            text = { Text("Add / Edit Name") },
-                            leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-                            onClick = {
-                                menuOpen = false
-                                onRename()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Link to Contact") },
-                            leadingIcon = { Icon(Icons.Filled.Contacts, contentDescription = null) },
-                            onClick = {
-                                menuOpen = false
-                                onLinkContact()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Merge Cluster") },
-                            leadingIcon = { Icon(Icons.Filled.MergeType, contentDescription = null) },
-                            onClick = {
-                                menuOpen = false
-                                onMerge()
-                            }
-                        )
+            }
+
+            when {
+                isIncluded -> {
+                    Icon(
+                        imageVector = Icons.Filled.CheckCircle,
+                        contentDescription = "Included person",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(26.dp)
+                            .background(MaterialTheme.colorScheme.background, CircleShape)
+                    )
+                }
+                isExcluded -> {
+                    Icon(
+                        imageVector = Icons.Filled.RemoveCircle,
+                        contentDescription = "Excluded person",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(26.dp)
+                            .background(MaterialTheme.colorScheme.background, CircleShape)
+                    )
+                }
+                !multiSelectActive -> {
+                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                        IconButton(
+                            onClick = { menuOpen = true },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "Person options",
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                                    .padding(2.dp)
+                            )
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (cluster.isPinned) "Unpin Favorite" else "Pin to Top") },
+                                leadingIcon = { Icon(Icons.Filled.PushPin, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onTogglePin()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Add / Edit Name") },
+                                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onRename()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Link to Contact") },
+                                leadingIcon = { Icon(Icons.Filled.Contacts, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onLinkContact()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Merge Cluster") },
+                                leadingIcon = { Icon(Icons.Filled.MergeType, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onMerge()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (cluster.isHidden) "Restore Person" else "Hide Stranger") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (cluster.isHidden) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onToggleHide()
+                                }
+                            )
+                        }
                     }
                 }
             }

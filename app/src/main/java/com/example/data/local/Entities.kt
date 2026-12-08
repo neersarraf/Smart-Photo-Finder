@@ -21,7 +21,9 @@ import com.example.domain.model.PhotoCategory
         Index(value = ["faceCount"]),
         Index(value = ["mimeType"]),
         Index(value = ["orientation"]),
-        Index(value = ["sizeHash"])
+        Index(value = ["sizeHash"]),
+        Index(value = ["faceIndexed"]),
+        Index(value = ["ocrIndexed"])
     ]
 )
 data class IndexedPhotoEntity(
@@ -52,7 +54,9 @@ data class IndexedPhotoEntity(
     val hasExifCamera: Boolean = false,
     val cameraMakeModel: String? = null,
     val sizeHash: String = "",
-    val isIndexed: Boolean = false
+    val isIndexed: Boolean = false,
+    val faceIndexed: Boolean = false,
+    val ocrIndexed: Boolean = false
 ) {
     val effectiveCategory: PhotoCategory
         get() = PhotoCategory.fromDb(userOverrideCategory ?: category)
@@ -83,7 +87,13 @@ data class PhotoFaceEntity(
     val boxHeight: Float,
     val faceThumbPath: String? = null,
     @ColumnInfo(typeAffinity = ColumnInfo.BLOB)
-    val embeddingBlob: ByteArray
+    val embeddingBlob: ByteArray,
+    val smilingProb: Float = -1f,
+    val leftEyeOpenProb: Float = -1f,
+    val rightEyeOpenProb: Float = -1f,
+    val headYaw: Float = 0f,
+    val headRoll: Float = 0f,
+    val faceAreaRatio: Float = 0f
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -115,7 +125,9 @@ data class FaceClusterEntity(
     val representativeBoxHeight: Float = 1f,
     @ColumnInfo(typeAffinity = ColumnInfo.BLOB)
     val centroidBlob: ByteArray,
-    val photoCount: Int = 1
+    val photoCount: Int = 1,
+    val isPinned: Boolean = false,
+    val isHidden: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -124,7 +136,9 @@ data class FaceClusterEntity(
             displayName == other.displayName &&
             contactId == other.contactId &&
             representativeThumbPath == other.representativeThumbPath &&
-            photoCount == other.photoCount
+            photoCount == other.photoCount &&
+            isPinned == other.isPinned &&
+            isHidden == other.isHidden
     }
 
     override fun hashCode(): Int = id.hashCode()
@@ -168,5 +182,9 @@ data class FaceWithClusterRow(
     val boxLeft: Float,
     val boxTop: Float,
     val boxWidth: Float,
-    val boxHeight: Float
+    val boxHeight: Float,
+    val smilingProb: Float = -1f,
+    val leftEyeOpenProb: Float = -1f,
+    val rightEyeOpenProb: Float = -1f,
+    val faceAreaRatio: Float = 0f
 )

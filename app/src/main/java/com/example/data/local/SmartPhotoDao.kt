@@ -33,6 +33,34 @@ interface SmartPhotoDao {
     @Query("SELECT * FROM indexed_photos WHERE isIndexed = 0 ORDER BY createdAt DESC LIMIT :limit")
     suspend fun getUnindexedPhotosBatch(limit: Int): List<IndexedPhotoEntity>
 
+    @Query("SELECT * FROM indexed_photos WHERE faceIndexed = 0 ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getUnindexedFacePhotosBatch(limit: Int): List<IndexedPhotoEntity>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE faceIndexed = 0")
+    suspend fun countUnindexedFacePhotos(): Int
+
+    @Query(
+        """
+        SELECT * FROM indexed_photos
+        WHERE ocrIndexed = 0
+        ORDER BY
+            CASE WHEN faceCount = 0 THEN 0 ELSE 1 END,
+            CASE
+                WHEN lower(folderName) LIKE '%screenshot%'
+                  OR lower(folderName) LIKE '%whatsapp%'
+                  OR lower(folderName) LIKE '%download%'
+                  OR lower(folderName) LIKE '%doc%'
+                THEN 0 ELSE 1
+            END,
+            createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getUnindexedOcrPhotosBatch(limit: Int): List<IndexedPhotoEntity>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE ocrIndexed = 0")
+    suspend fun countUnindexedOcrPhotos(): Int
+
     @Query("SELECT COUNT(*) FROM indexed_photos WHERE isIndexed = 0")
     suspend fun countUnindexedPhotos(): Int
 
@@ -44,6 +72,9 @@ interface SmartPhotoDao {
 
     @Query("SELECT COUNT(*) FROM indexed_photos WHERE isIndexed = 1")
     fun observeIndexedPhotoCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE faceIndexed = 1")
+    fun observeFaceIndexedPhotoCount(): Flow<Int>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPhoto(photo: IndexedPhotoEntity): Long
@@ -66,7 +97,7 @@ interface SmartPhotoDao {
     @Query("DELETE FROM indexed_photos WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
 
-    @Query("UPDATE indexed_photos SET isIndexed = 0, ocrText = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0")
+    @Query("UPDATE indexed_photos SET isIndexed = 0, faceIndexed = 0, ocrIndexed = 0, ocrText = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0")
     suspend fun resetAllIndexingFlags()
 
     @Query("DELETE FROM indexed_photos")
@@ -128,12 +159,20 @@ interface SmartPhotoDao {
     @Query("SELECT * FROM photo_faces")
     suspend fun getAllFaces(): List<PhotoFaceEntity>
 
+    @Query("SELECT * FROM photo_faces WHERE id = :faceId LIMIT 1")
+    suspend fun getFaceById(faceId: Long): PhotoFaceEntity?
+
+    @Query("UPDATE photo_faces SET clusterId = :targetClusterId WHERE id = :faceId")
+    suspend fun reassignSingleFace(faceId: Long, targetClusterId: Long)
+
     @Query(
         """
         SELECT f.id AS faceId, f.photoId AS photoId, f.clusterId AS clusterId,
                c.displayName AS displayName, c.contactId AS contactId, c.contactName AS contactName,
                COALESCE(f.faceThumbPath, c.representativeThumbPath) AS faceThumbPath,
-               f.boxLeft AS boxLeft, f.boxTop AS boxTop, f.boxWidth AS boxWidth, f.boxHeight AS boxHeight
+               f.boxLeft AS boxLeft, f.boxTop AS boxTop, f.boxWidth AS boxWidth, f.boxHeight AS boxHeight,
+               f.smilingProb AS smilingProb, f.leftEyeOpenProb AS leftEyeOpenProb,
+               f.rightEyeOpenProb AS rightEyeOpenProb, f.faceAreaRatio AS faceAreaRatio
         FROM photo_faces f
         LEFT JOIN face_clusters c ON f.clusterId = c.id
         WHERE f.photoId = :photoId
@@ -147,7 +186,7 @@ interface SmartPhotoDao {
     @Update
     suspend fun updateCluster(cluster: FaceClusterEntity)
 
-    @Query("SELECT * FROM face_clusters ORDER BY photoCount DESC, displayName ASC")
+    @Query("SELECT * FROM face_clusters ORDER BY isPinned DESC, photoCount DESC, displayName ASC")
     fun observeFaceClusters(): Flow<List<FaceClusterEntity>>
 
     @Query("SELECT * FROM face_clusters")
@@ -158,6 +197,12 @@ interface SmartPhotoDao {
 
     @Query("UPDATE face_clusters SET displayName = :newName WHERE id = :clusterId")
     suspend fun renameCluster(clusterId: Long, newName: String)
+
+    @Query("UPDATE face_clusters SET isPinned = :pinned WHERE id = :clusterId")
+    suspend fun setClusterPinned(clusterId: Long, pinned: Boolean)
+
+    @Query("UPDATE face_clusters SET isHidden = :hidden WHERE id = :clusterId")
+    suspend fun setClusterHidden(clusterId: Long, hidden: Boolean)
 
     @Query("UPDATE face_clusters SET contactId = :contactId, contactName = :contactName, displayName = :contactName WHERE id = :clusterId")
     suspend fun linkClusterToContact(clusterId: Long, contactId: String, contactName: String)

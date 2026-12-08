@@ -183,9 +183,22 @@ fun IndexingProgressBanner(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    if (progress.stageLabel.isNotBlank()) {
+                        Text(
+                            text = if (progress.isPaused) {
+                                "${progress.stageLabel} • ${progress.statusMessage}"
+                            } else {
+                                progress.stageLabel
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
                         text = if (progress.totalCount > 0) {
-                            "Indexed ${progress.indexedCount} / ${progress.totalCount} photos"
+                            "${progress.indexedCount} / ${progress.totalCount} photos"
                         } else {
                             progress.statusMessage
                         },

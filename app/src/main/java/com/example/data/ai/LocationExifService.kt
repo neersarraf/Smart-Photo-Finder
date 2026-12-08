@@ -38,7 +38,14 @@ class LocationExifService(
     private val dao: SmartPhotoDao
 ) {
 
-    fun extractExif(uri: Uri): ExifMetadataResult {
+    fun extractExif(uri: Uri, formatTag: String = ""): ExifMetadataResult {
+        if (formatTag.equals("PNG", ignoreCase = true) ||
+            formatTag.equals("WEBP", ignoreCase = true) ||
+            formatTag.equals("GIF", ignoreCase = true)
+        ) {
+            return ExifMetadataResult()
+        }
+
         val targetUri = if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             PermissionManager.snapshot(context).hasMediaLocation &&
@@ -79,10 +86,13 @@ class LocationExifService(
     }
 
     private val memoryGridCache = java.util.concurrent.ConcurrentHashMap<String, ResolvedPlace>()
+    private val consecutiveGeocodeMisses = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var geocodeBackoffUntilMs: Long = 0L
 
     /**
      * Groups GPS coordinates into ~2 km spatial grid buckets and caches resolved city/state/country
-     * in memory + SQLite with a strict 750ms Geocoder timeout so offline indexing never stalls.
+     * in memory + SQLite with a strict 450ms Geocoder timeout and automatic offline backoff.
      */
     suspend fun resolvePlaceWithGridCache(latitude: Double, longitude: Double): ResolvedPlace {
         val gridKey = toSpatialGridKey(latitude, longitude)
@@ -94,14 +104,20 @@ class LocationExifService(
             return place
         }
 
-        val resolved = kotlinx.coroutines.withTimeoutOrNull(750L) {
+        val now = System.currentTimeMillis()
+        if (now < geocodeBackoffUntilMs) {
+            return ResolvedPlace()
+        }
+
+        val resolved = kotlinx.coroutines.withTimeoutOrNull(450L) {
             withContext(Dispatchers.IO) {
                 reverseGeocodeSafely(latitude, longitude)
             }
         } ?: ResolvedPlace()
 
-        memoryGridCache[gridKey] = resolved
         if (resolved.city != null || resolved.country != null) {
+            consecutiveGeocodeMisses.set(0)
+            memoryGridCache[gridKey] = resolved
             dao.upsertLocationCache(
                 LocationCacheEntity(
                     gridKey = gridKey,
@@ -111,6 +127,12 @@ class LocationExifService(
                     country = resolved.country
                 )
             )
+        } else {
+            val misses = consecutiveGeocodeMisses.incrementAndGet()
+            if (misses >= 3) {
+                geocodeBackoffUntilMs = System.currentTimeMillis() + 60_000L
+                consecutiveGeocodeMisses.set(0)
+            }
         }
         return resolved
     }

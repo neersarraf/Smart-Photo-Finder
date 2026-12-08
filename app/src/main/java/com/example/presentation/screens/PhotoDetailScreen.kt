@@ -73,7 +73,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.OutlinedTextField
 import com.example.R
+import com.example.data.local.FaceClusterEntity
 import com.example.data.local.FaceWithClusterRow
 import com.example.data.local.IndexedPhotoEntity
 import com.example.data.permissions.PermissionSnapshot
@@ -90,12 +94,15 @@ import com.example.ui.theme.MonoMetricStyle
 fun PhotoDetailScreen(
     photo: IndexedPhotoEntity?,
     faces: List<FaceWithClusterRow>,
+    allClusters: List<FaceClusterEntity> = emptyList(),
     contacts: List<DeviceContact>,
     permissions: PermissionSnapshot,
     onBack: () -> Unit,
     onOverrideCategory: (Long, PhotoCategory) -> Unit,
     onFilterByCluster: (Long) -> Unit,
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
+    onReassignFaceToCluster: (Long, Long, String) -> Unit = { _, _, _ -> },
+    onSplitFaceToNewCluster: (Long, String, String) -> Unit = { _, _, _ -> },
     onLoadContacts: (String) -> Unit,
     onRefreshPermissions: () -> Unit,
     onDeletePhoto: (Long) -> Unit,
@@ -107,6 +114,7 @@ fun PhotoDetailScreen(
     var detailsExpanded by remember { mutableStateOf(true) }
     var showCategoryDialog by remember { mutableStateOf(false) }
     var linkClusterId by remember { mutableStateOf<Long?>(null) }
+    var reassignFaceTarget by remember { mutableStateOf<FaceWithClusterRow?>(null) }
 
     val contactsPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -186,6 +194,86 @@ fun PhotoDetailScreen(
                 linkClusterId = null
             },
             onDismiss = { linkClusterId = null }
+        )
+    }
+
+    reassignFaceTarget?.let { targetFace ->
+        var newPersonName by remember(targetFace.faceId) { mutableStateOf("") }
+        val otherClusters = remember(allClusters, targetFace.clusterId) {
+            allClusters.filter { it.id != targetFace.clusterId && !it.isHidden }
+        }
+        AlertDialog(
+            onDismissRequest = { reassignFaceTarget = null },
+            title = { Text("Move or Split Face") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Fix a misgrouped face by splitting it into a new person or moving it to an existing person.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = newPersonName,
+                        onValueChange = { newPersonName = it },
+                        label = { Text("Split as new person name (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            onSplitFaceToNewCluster(targetFace.faceId, photo.contentUri, newPersonName)
+                            reassignFaceTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Split Into New Person")
+                    }
+                    if (otherClusters.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        Text(
+                            text = "Or move to existing person:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(otherClusters, key = { it.id }) { candidate ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onReassignFaceToCluster(targetFace.faceId, candidate.id, candidate.displayName)
+                                            reassignFaceTarget = null
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(candidate.displayName, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            "${candidate.photoCount} photos",
+                                            style = MonoMetricStyle,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { reassignFaceTarget = null }) { Text("Cancel") }
+            }
         )
     }
 
@@ -417,6 +505,13 @@ fun PhotoDetailScreen(
                                                         face.clusterId?.let(onFilterByCluster)
                                                     }
                                                 )
+                                                if (face.smilingProb >= 0.60f) {
+                                                    Text(
+                                                        text = "· Smiling",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.secondary
+                                                    )
+                                                }
                                                 if (face.clusterId != null) {
                                                     Text(
                                                         text = if (face.contactId == null) "· Link" else "· Filter",
@@ -432,6 +527,14 @@ fun PhotoDetailScreen(
                                                         }
                                                     )
                                                 }
+                                                Text(
+                                                    text = "· Fix",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.tertiary,
+                                                    modifier = Modifier.clickable {
+                                                        reassignFaceTarget = face
+                                                    }
+                                                )
                                             }
                                         }
                                     }

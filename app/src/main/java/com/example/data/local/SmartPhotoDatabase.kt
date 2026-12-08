@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 data class FtsRecord(
@@ -22,7 +23,7 @@ data class FtsRecord(
         FaceClusterEntity::class,
         LocationCacheEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -121,6 +122,26 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
         @Volatile
         private var ftsInitialized: Boolean = false
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE indexed_photos ADD COLUMN faceIndexed INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE indexed_photos ADD COLUMN ocrIndexed INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE indexed_photos SET faceIndexed = isIndexed, ocrIndexed = isIndexed")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_faceIndexed ON indexed_photos(faceIndexed)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_ocrIndexed ON indexed_photos(ocrIndexed)")
+
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN smilingProb REAL NOT NULL DEFAULT -1.0")
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN leftEyeOpenProb REAL NOT NULL DEFAULT -1.0")
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN rightEyeOpenProb REAL NOT NULL DEFAULT -1.0")
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN headYaw REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN headRoll REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN faceAreaRatio REAL NOT NULL DEFAULT 0.0")
+
+                db.execSQL("ALTER TABLE face_clusters ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE face_clusters ADD COLUMN isHidden INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -128,6 +149,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                     SmartPhotoDatabase::class.java,
                     "smart_photo_finder.db"
                 )
+                    .addMigrations(MIGRATION_2_3)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)

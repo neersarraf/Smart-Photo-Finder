@@ -75,6 +75,11 @@ class OcrDocumentClassifierService(private val context: Context) {
         "whiteboard", "blackboard", "chalkboard", "presentation", "projector"
     )
 
+    fun isObviousScreenshot(fileName: String, folderName: String): Boolean {
+        return screenshotPathRegex.containsMatchIn(fileName) ||
+            screenshotPathRegex.containsMatchIn(folderName)
+    }
+
     suspend fun analyze(
         bitmap: Bitmap,
         fileName: String,
@@ -82,56 +87,57 @@ class OcrDocumentClassifierService(private val context: Context) {
         formatTag: String,
         width: Int,
         height: Int,
-        hasExifCamera: Boolean
-    ): DocumentAnalysisResult = coroutineScope {
+        hasExifCamera: Boolean,
+        faceCount: Int = 0
+    ): DocumentAnalysisResult {
         val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val ocrDeferred = async {
-            try {
-                textRecognizer.process(inputImage).await()
-            } catch (_: Throwable) {
-                null
-            }
+        val ocrResult: Text? = try {
+            textRecognizer.process(inputImage).await()
+        } catch (_: Throwable) {
+            null
         }
-        val labelsDeferred = async {
-            try {
-                imageLabeler.process(inputImage).await().map { it.text.lowercase() }
-            } catch (_: Throwable) {
-                emptyList()
-            }
-        }
-        val ocrResult: Text? = ocrDeferred.await()
-        val labels: List<String> = labelsDeferred.await()
 
         val fullText = ocrResult?.text?.trim().orEmpty()
         val blocks = ocrResult?.textBlocks.orEmpty()
         val lines = blocks.flatMap { it.lines }
 
-        // 1. Screenshot detection
-        val pathMatchesScreenshot = screenshotPathRegex.containsMatchIn(fileName) ||
-            screenshotPathRegex.containsMatchIn(folderName)
+        // 1. Screenshot detection (zero image-labeler overhead for obvious screenshots)
+        val pathMatchesScreenshot = isObviousScreenshot(fileName, folderName)
         val phoneAspectRatio = isPhoneScreenAspectRatio(width, height)
         val uiFormat = formatTag.equals("PNG", ignoreCase = true) || formatTag.equals("WEBP", ignoreCase = true)
         if (pathMatchesScreenshot) {
-            return@coroutineScope DocumentAnalysisResult(PhotoCategory.SCREENSHOT, 0.96f, fullText, labels)
+            return DocumentAnalysisResult(PhotoCategory.SCREENSHOT, 0.96f, fullText, emptyList())
         }
         if (!hasExifCamera && phoneAspectRatio && (uiFormat || fullText.length >= 40)) {
-            return@coroutineScope DocumentAnalysisResult(PhotoCategory.SCREENSHOT, 0.84f, fullText, labels)
+            return DocumentAnalysisResult(PhotoCategory.SCREENSHOT, 0.84f, fullText, emptyList())
+        }
+
+        // Fast-path: plain people/portrait photos with negligible text don't need Image Labeling
+        val shouldRunImageLabeler = fullText.length >= 12 || (faceCount == 0 && (blocks.isNotEmpty() || !hasExifCamera))
+        val labels: List<String> = if (shouldRunImageLabeler) {
+            try {
+                imageLabeler.process(inputImage).await().map { it.text.lowercase() }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } else {
+            emptyList()
         }
 
         // 2. ID Card & Receipt sub-classification via OCR regex
         val idMatches = idCardKeywords.findAll(fullText).count()
         if (idMatches >= 2 || (idMatches >= 1 && fullText.length in 25..600 && !hasPaperNotebookHint(labels))) {
-            return@coroutineScope DocumentAnalysisResult(PhotoCategory.ID_CARD, 0.88f, fullText, labels)
+            return DocumentAnalysisResult(PhotoCategory.ID_CARD, 0.88f, fullText, labels)
         }
 
         val receiptMatches = receiptKeywords.findAll(fullText).count()
         if (receiptMatches >= 2 || (labels.any { it.contains("receipt") || it.contains("invoice") } && fullText.length >= 20)) {
-            return@coroutineScope DocumentAnalysisResult(PhotoCategory.RECEIPT_BILL, 0.90f, fullText, labels)
+            return DocumentAnalysisResult(PhotoCategory.RECEIPT_BILL, 0.90f, fullText, labels)
         }
 
         // 3. Whiteboard detection
         if (labels.any { label -> whiteboardLabelHints.any { label.contains(it) } }) {
-            return@coroutineScope DocumentAnalysisResult(PhotoCategory.WHITEBOARD, 0.85f, fullText, labels)
+            return DocumentAnalysisResult(PhotoCategory.WHITEBOARD, 0.85f, fullText, labels)
         }
 
         // 4. OCR Line Geometry Analysis (Handwritten vs. Typed Document)
@@ -148,7 +154,7 @@ class OcrDocumentClassifierService(private val context: Context) {
                     (hasHandwrittenLabel || hasPaperLabel || lineGeometry.meanLineConfidence < 0.78f)
 
             if (looksHandwritten || (labels.any { it.contains("handwriting") || it.contains("calligraphy") })) {
-                return@coroutineScope DocumentAnalysisResult(
+                return DocumentAnalysisResult(
                     category = PhotoCategory.HANDWRITTEN_PAPER,
                     confidence = if (hasHandwrittenLabel) 0.86f else 0.74f,
                     extractedText = fullText,
@@ -161,7 +167,7 @@ class OcrDocumentClassifierService(private val context: Context) {
                 (hasTypedLabel || hasPaperLabel || fullText.length >= 60 || blocks.size >= 4)
 
             if (looksTyped) {
-                return@coroutineScope DocumentAnalysisResult(
+                return DocumentAnalysisResult(
                     category = PhotoCategory.TYPED_DOCUMENT,
                     confidence = if (hasTypedLabel) 0.91f else 0.80f,
                     extractedText = fullText,
@@ -169,10 +175,10 @@ class OcrDocumentClassifierService(private val context: Context) {
                 )
             }
         } else if (hasPaperLabel && (hasHandwrittenLabel || lines.isNotEmpty())) {
-            return@coroutineScope DocumentAnalysisResult(PhotoCategory.HANDWRITTEN_PAPER, 0.72f, fullText, labels)
+            return DocumentAnalysisResult(PhotoCategory.HANDWRITTEN_PAPER, 0.72f, fullText, labels)
         }
 
-        DocumentAnalysisResult(PhotoCategory.PHOTO, 0.70f, fullText, labels)
+        return DocumentAnalysisResult(PhotoCategory.PHOTO, 0.70f, fullText, labels)
     }
 
     /**

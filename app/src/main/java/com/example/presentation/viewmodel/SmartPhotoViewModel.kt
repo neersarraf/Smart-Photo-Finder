@@ -12,6 +12,7 @@ import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
+import com.example.data.repository.SimilarClusterSuggestion
 import com.example.data.repository.SmartPhotoRepository
 import com.example.data.update.GitHubUpdateChecker
 import com.example.domain.model.AppSettings
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -120,6 +122,18 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         SharingStarted.WhileSubscribed(5000),
         emptyList()
     )
+
+    private val _showHiddenClusters = MutableStateFlow(false)
+    val showHiddenClusters: StateFlow<Boolean> = _showHiddenClusters.asStateFlow()
+
+    private val _dismissedMergePairs = MutableStateFlow<Set<String>>(emptySet())
+
+    val similarClusterSuggestions: StateFlow<List<SimilarClusterSuggestion>> = combine(
+        faceClusters,
+        _dismissedMergePairs
+    ) { clusters, dismissed ->
+        repository.computeSimilarClusterSuggestions(clusters, dismissed)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _selectedPhotoIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedPhotoIds: StateFlow<Set<Long>> = _selectedPhotoIds.asStateFlow()
@@ -289,12 +303,25 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
-    fun filterByPeople(clusterIds: Set<Long>, matchAllTogether: Boolean, soloOnly: Boolean = false) {
-        if (clusterIds.isEmpty()) return
+    fun filterByPeople(
+        includedIds: Set<Long>,
+        excludedIds: Set<Long> = emptySet(),
+        matchAllTogether: Boolean = true,
+        soloOnly: Boolean = false,
+        smilingOnly: Boolean = false
+    ) {
+        if (includedIds.isEmpty() && excludedIds.isEmpty()) return
+        val mode = when {
+            soloOnly && includedIds.size == 1 -> FaceFilterMode.SINGLE_PERSON
+            includedIds.isNotEmpty() -> FaceFilterMode.SPECIFIC_PEOPLE
+            else -> null
+        }
         _filterCriteria.value = PhotoFilterCriteria(
-            faceFilterMode = if (soloOnly && clusterIds.size == 1) FaceFilterMode.SINGLE_PERSON else FaceFilterMode.SPECIFIC_PEOPLE,
-            selectedClusterIds = clusterIds,
-            peopleMatchAll = matchAllTogether
+            faceFilterMode = mode,
+            selectedClusterIds = includedIds,
+            excludedClusterIds = excludedIds - includedIds,
+            peopleMatchAll = matchAllTogether,
+            smilingOnly = smilingOnly
         )
     }
 
@@ -305,7 +332,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun toggleSoloForSelectedPerson() {
         _filterCriteria.update { cur ->
             val nextMode = if (cur.faceFilterMode == FaceFilterMode.SINGLE_PERSON) {
-                FaceFilterMode.SPECIFIC_PEOPLE
+                if (cur.selectedClusterIds.isNotEmpty()) FaceFilterMode.SPECIFIC_PEOPLE else null
             } else {
                 FaceFilterMode.SINGLE_PERSON
             }
@@ -313,12 +340,33 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun toggleSmilingFilter() {
+        _filterCriteria.update { it.copy(smilingOnly = !it.smilingOnly) }
+    }
+
+    fun toggleEyesOpenFilter() {
+        _filterCriteria.update { it.copy(eyesOpenOnly = !it.eyesOpenOnly) }
+    }
+
+    fun toggleFrontFacingFilter() {
+        _filterCriteria.update { it.copy(frontFacingOnly = !it.frontFacingOnly) }
+    }
+
+    fun toggleCloseUpFilter() {
+        _filterCriteria.update { it.copy(closeUpOnly = !it.closeUpOnly) }
+    }
+
     fun clearPeopleFilter() {
         _filterCriteria.update {
             it.copy(
                 selectedClusterIds = emptySet(),
+                excludedClusterIds = emptySet(),
                 faceFilterMode = null,
-                peopleMatchAll = true
+                peopleMatchAll = true,
+                smilingOnly = false,
+                eyesOpenOnly = false,
+                frontFacingOnly = false,
+                closeUpOnly = false
             )
         }
     }
@@ -405,6 +453,29 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun runGalleryPhotoFaceSearch(uri: Uri, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            _visualSearchBusy.value = true
+            try {
+                val result = repository.visualFaceSearchFromUri(uri)
+                if (result.matchedPhotoIds.isNotEmpty()) {
+                    _filterCriteria.value = PhotoFilterCriteria(
+                        visualMatchedPhotoIds = result.matchedPhotoIds,
+                        visualMatchLabel = result.summaryLabel,
+                        sortBy = PhotoSortOption.RELEVANCE
+                    )
+                    showMessage("Found ${result.matchedPhotoIds.size} photo(s) matching this face")
+                    onComplete(true)
+                } else {
+                    showMessage(result.summaryLabel)
+                    onComplete(false)
+                }
+            } finally {
+                _visualSearchBusy.value = false
+            }
+        }
+    }
+
     // --- Multi-Select ---
 
     fun togglePhotoSelection(photoId: Long) {
@@ -455,6 +526,42 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             repository.mergeClusters(sourceId, targetId)
             showMessage("Merged face clusters")
+        }
+    }
+
+    fun toggleClusterPinned(clusterId: Long, pinned: Boolean) {
+        viewModelScope.launch {
+            repository.setClusterPinned(clusterId, pinned)
+            showMessage(if (pinned) "Pinned to top of People" else "Unpinned person")
+        }
+    }
+
+    fun toggleClusterHidden(clusterId: Long, hidden: Boolean) {
+        viewModelScope.launch {
+            repository.setClusterHidden(clusterId, hidden)
+            showMessage(if (hidden) "Hidden from People grid" else "Restored to People grid")
+        }
+    }
+
+    fun toggleShowHiddenClusters() {
+        _showHiddenClusters.update { !it }
+    }
+
+    fun dismissMergeSuggestion(pairKey: String) {
+        _dismissedMergePairs.update { it + pairKey }
+    }
+
+    fun reassignFaceToCluster(faceId: Long, targetClusterId: Long, targetName: String) {
+        viewModelScope.launch {
+            repository.reassignFaceToCluster(faceId, targetClusterId)
+            showMessage("Moved face to $targetName")
+        }
+    }
+
+    fun splitFaceToNewCluster(faceId: Long, photoUri: String, newName: String) {
+        viewModelScope.launch {
+            repository.splitFaceToNewCluster(faceId, photoUri, newName)
+            showMessage("Split face into ${newName.ifBlank { "new person" }}")
         }
     }
 

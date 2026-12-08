@@ -99,6 +99,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val places by viewModel.places.collectAsStateWithLifecycle()
     val placesByCountry by viewModel.placesByCountry.collectAsStateWithLifecycle()
     val faceClusters by viewModel.faceClusters.collectAsStateWithLifecycle()
+    val showHiddenClusters by viewModel.showHiddenClusters.collectAsStateWithLifecycle()
+    val similarClusterSuggestions by viewModel.similarClusterSuggestions.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedPhotoIds.collectAsStateWithLifecycle()
     val deviceContacts by viewModel.deviceContacts.collectAsStateWithLifecycle()
     val visualSearchBusy by viewModel.visualSearchBusy.collectAsStateWithLifecycle()
@@ -259,6 +261,9 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onSortChange = viewModel::updateSort,
                                     onTogglePeopleMatchMode = viewModel::togglePeopleMatchMode,
                                     onToggleSoloPerson = viewModel::toggleSoloForSelectedPerson,
+                                    onToggleSmilingFilter = viewModel::toggleSmilingFilter,
+                                    onToggleEyesOpenFilter = viewModel::toggleEyesOpenFilter,
+                                    onToggleCloseUpFilter = viewModel::toggleCloseUpFilter,
                                     onClearPeopleFilter = viewModel::clearPeopleFilter,
                                     onClearAllFilters = viewModel::clearAllFilters,
                                     onClearVisualSearch = viewModel::clearVisualSearch,
@@ -287,19 +292,37 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                             composable<PeopleRoute> {
                                 PeopleScreen(
                                     clusters = faceClusters,
+                                    similarSuggestions = similarClusterSuggestions,
+                                    showHiddenClusters = showHiddenClusters,
+                                    visualSearchBusy = visualSearchBusy,
                                     contacts = deviceContacts,
                                     permissions = permissions,
                                     onClusterClick = { clusterId ->
                                         viewModel.filterByCluster(clusterId)
                                         navigateToTab(HomeSearchRoute)
                                     },
-                                    onFilterMultiplePeople = { clusterIds, matchAllTogether ->
-                                        viewModel.filterByPeople(clusterIds, matchAllTogether)
+                                    onFilterMultiplePeople = { includedIds, excludedIds, matchAllTogether, smilingOnly ->
+                                        viewModel.filterByPeople(
+                                            includedIds = includedIds,
+                                            excludedIds = excludedIds,
+                                            matchAllTogether = matchAllTogether,
+                                            smilingOnly = smilingOnly
+                                        )
                                         navigateToTab(HomeSearchRoute)
                                     },
+                                    onFindByGalleryPhoto = { uri ->
+                                        viewModel.runGalleryPhotoFaceSearch(uri) { matched ->
+                                            if (matched) navigateToTab(HomeSearchRoute)
+                                        }
+                                    },
+                                    onOpenCameraSearch = { navController.navigate(CameraSearchRoute) },
                                     onRenameCluster = viewModel::renameCluster,
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
                                     onMergeClusters = viewModel::mergeClusters,
+                                    onDismissMergeSuggestion = viewModel::dismissMergeSuggestion,
+                                    onTogglePinned = viewModel::toggleClusterPinned,
+                                    onToggleHidden = viewModel::toggleClusterHidden,
+                                    onToggleShowHidden = viewModel::toggleShowHiddenClusters,
                                     onLoadContacts = viewModel::loadContacts,
                                     onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) }
                                 )
@@ -385,6 +408,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                 PhotoDetailScreen(
                                     photo = photo,
                                     faces = faces,
+                                    allClusters = faceClusters,
                                     contacts = deviceContacts,
                                     permissions = permissions,
                                     onBack = { navController.popBackStack() },
@@ -394,6 +418,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                         navController.popBackStack()
                                     },
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
+                                    onReassignFaceToCluster = viewModel::reassignFaceToCluster,
+                                    onSplitFaceToNewCluster = viewModel::splitFaceToNewCluster,
                                     onLoadContacts = viewModel::loadContacts,
                                     onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
                                     onDeletePhoto = { id -> viewModel.deletePhotosFromIndex(listOf(id)) },

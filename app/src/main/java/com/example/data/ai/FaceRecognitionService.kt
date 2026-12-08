@@ -27,15 +27,22 @@ data class DetectedFaceEmbedding(
     val boxTop: Float,
     val boxWidth: Float,
     val boxHeight: Float,
-    val embedding: FloatArray
+    val embedding: FloatArray,
+    val smilingProb: Float = -1f,
+    val leftEyeOpenProb: Float = -1f,
+    val rightEyeOpenProb: Float = -1f,
+    val headYaw: Float = 0f,
+    val headRoll: Float = 0f,
+    val faceAreaRatio: Float = 0f
 )
 
 /**
- * Offline face detection & 192-D embedding engine:
- * - Step A: Google ML Kit Face Detection with landmark & contour extraction (filters tiny/extreme-angle faces).
+ * Offline face detection, facial attribute extraction & 192-D embedding engine:
+ * - Step A: Google ML Kit Face Detection (FAST + LANDMARK_MODE_ALL + CLASSIFICATION_MODE_ALL)
+ *           for smiling, eyes open, head pose angles, and face scale ratio.
  * - Step B: Uses MobileFaceNet (`assets/models/mobilefacenet.tflite`) via TensorFlow Lite when bundled;
- *           automatically falls back to a deterministic 192-D facial landmark geometry + aligned face-crop
- *           appearance descriptor so face clustering & camera face lookup work 100% out-of-the-box.
+ *           automatically falls back to an illumination-normalized 192-D facial landmark geometry +
+ *           4x4 LBP/Sobel gradient appearance descriptor so clustering resists lighting changes.
  * - Step C: Cosine similarity matching & normalized embedding serialization.
  */
 class FaceRecognitionService(private val context: Context) {
@@ -46,8 +53,9 @@ class FaceRecognitionService(private val context: Context) {
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
                 .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
-                .setMinFaceSize(0.08f)
+                .setMinFaceSize(0.07f)
                 .build()
         )
     }
@@ -100,8 +108,8 @@ class FaceRecognitionService(private val context: Context) {
         return faces.mapNotNull { face ->
             val box = face.boundingBox
             // Keep group-photo faces while filtering extreme profile angles
-            if (box.width() < 22 || box.height() < 22) return@mapNotNull null
-            if (abs(face.headEulerAngleY) > 52f || abs(face.headEulerAngleZ) > 52f) return@mapNotNull null
+            if (box.width() < 20 || box.height() < 20) return@mapNotNull null
+            if (abs(face.headEulerAngleY) > 54f || abs(face.headEulerAngleZ) > 54f) return@mapNotNull null
 
             val cropped = cropFaceSafe(bitmap, box) ?: return@mapNotNull null
             val embedding = try {
@@ -110,12 +118,21 @@ class FaceRecognitionService(private val context: Context) {
                 if (cropped !== bitmap) cropped.recycle()
             }
 
+            val normW = (box.width() / imgW).coerceIn(0.01f, 1f)
+            val normH = (box.height() / imgH).coerceIn(0.01f, 1f)
+
             DetectedFaceEmbedding(
                 boxLeft = (box.left / imgW).coerceIn(0f, 1f),
                 boxTop = (box.top / imgH).coerceIn(0f, 1f),
-                boxWidth = (box.width() / imgW).coerceIn(0.01f, 1f),
-                boxHeight = (box.height() / imgH).coerceIn(0.01f, 1f),
-                embedding = normalizeL2(embedding)
+                boxWidth = normW,
+                boxHeight = normH,
+                embedding = normalizeL2(embedding),
+                smilingProb = face.smilingProbability ?: -1f,
+                leftEyeOpenProb = face.leftEyeOpenProbability ?: -1f,
+                rightEyeOpenProb = face.rightEyeOpenProbability ?: -1f,
+                headYaw = face.headEulerAngleY,
+                headRoll = face.headEulerAngleZ,
+                faceAreaRatio = (normW * normH).coerceIn(0f, 1f)
             )
         }
     }
@@ -171,8 +188,11 @@ class FaceRecognitionService(private val context: Context) {
     }
 
     /**
-     * Deterministic 192-D on-device facial descriptor built from pose-normalized ML Kit landmarks,
-     * contour aspect geometry, and aligned face-crop luminance/chroma/gradient grid cells.
+     * Deterministic 192-D on-device facial descriptor built from:
+     * - Part 1 (dims 0..63): Pose-normalized ML Kit landmark positions & pairwise geometric ratios.
+     * - Part 2 (dims 64..191): Illumination-normalized (zero-mean/unit-std) 4x4 grid of
+     *   Local Binary Pattern (LBP) micro-texture responses + oriented Sobel gradients + relative contrast,
+     *   providing stronger stability across indoor/outdoor lighting shifts.
      */
     private fun computeLandmarkAppearanceEmbedding(face: Face, face112: Bitmap): FloatArray {
         val vec = FloatArray(EMBEDDING_DIM)
@@ -207,11 +227,11 @@ class FaceRecognitionService(private val context: Context) {
         var cursor = 0
         for (pt in points) {
             if (cursor + 2 <= 64) {
-                vec[cursor++] = if (pt != null) (pt.x - cx) / eyeDist else 0f
-                vec[cursor++] = if (pt != null) (pt.y - cy) / eyeDist else 0f
+                vec[cursor++] = if (pt != null) ((pt.x - cx) / eyeDist) * 1.15f else 0f
+                vec[cursor++] = if (pt != null) ((pt.y - cy) / eyeDist) * 1.15f else 0f
             }
         }
-        // Pairwise normalized landmark distances
+        // Pairwise normalized landmark distances (strongest identity geometry cues)
         val keyIndices = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7)
         for (i in keyIndices.indices) {
             for (j in i + 1 until keyIndices.size) {
@@ -219,13 +239,12 @@ class FaceRecognitionService(private val context: Context) {
                 val a = points[keyIndices[i]]
                 val b = points[keyIndices[j]]
                 vec[cursor++] = if (a != null && b != null) {
-                    hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()).toFloat() / eyeDist
+                    (hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()).toFloat() / eyeDist) * 1.1f
                 } else {
                     0f
                 }
             }
         }
-        // Face oval aspect & contour proportions
         vec[56] = bw / bh
         vec[57] = eyeDist / bw
         val oval = face.getContour(FaceContour.FACE)?.points.orEmpty()
@@ -238,52 +257,95 @@ class FaceRecognitionService(private val context: Context) {
             vec[59] = (botY - cy) / bh
         }
 
-        // Part 2 (dims 64..191): 4x8 aligned face-crop appearance grid (mean Y, Cb, Cr, edge energy)
-        val cols = 4
-        val rows = 8
-        val cellW = INPUT_SIZE / cols
-        val cellH = INPUT_SIZE / rows
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+        // Part 2 (dims 64..191): Illumination-normalized 4x4 grid of LBP + Sobel gradients + tone
+        val totalPx = INPUT_SIZE * INPUT_SIZE
+        val pixels = IntArray(totalPx)
         face112.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
+        val gray = FloatArray(totalPx)
+        var sumLum = 0.0
+        for (i in 0 until totalPx) {
+            val c = pixels[i]
+            val lum = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
+            gray[i] = lum
+            sumLum += lum
+        }
+        val meanLum = (sumLum / totalPx).toFloat()
+        var varLum = 0.0
+        for (i in 0 until totalPx) {
+            val d = gray[i] - meanLum
+            varLum += (d * d).toDouble()
+        }
+        val stdLum = sqrt(varLum / totalPx).toFloat().coerceAtLeast(12f)
+        for (i in 0 until totalPx) {
+            gray[i] = ((gray[i] - meanLum) / stdLum).coerceIn(-3f, 3f)
+        }
+
+        val grid = 4
+        val cellSize = INPUT_SIZE / grid
         var outIdx = 64
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                var sumY = 0f
-                var sumCb = 0f
-                var sumCr = 0f
-                var sumGrad = 0f
+        for (gr in 0 until grid) {
+            for (gc in 0 until grid) {
+                val yStart = (gr * cellSize).coerceAtLeast(2)
+                val yEnd = ((gr + 1) * cellSize).coerceAtMost(INPUT_SIZE - 2)
+                val xStart = (gc * cellSize).coerceAtLeast(2)
+                val xEnd = ((gc + 1) * cellSize).coerceAtMost(INPUT_SIZE - 2)
+
+                var lbpTop = 0f
+                var lbpRight = 0f
+                var lbpDiagA = 0f
+                var lbpDiagB = 0f
+                var sumGx = 0f
+                var sumGy = 0f
+                var sumNormLum = 0f
+                var sumChromaDiff = 0f
                 var count = 0
-                val yStart = r * cellH
-                val xStart = c * cellW
-                for (py in yStart until yStart + cellH step 2) {
-                    for (px in xStart until xStart + cellW step 2) {
-                        val color = pixels[py * INPUT_SIZE + px]
-                        val red = Color.red(color).toFloat()
-                        val green = Color.green(color).toFloat()
-                        val blue = Color.blue(color).toFloat()
-                        val lum = 0.299f * red + 0.587f * green + 0.114f * blue
-                        val cb = -0.1687f * red - 0.3313f * green + 0.5f * blue
-                        val cr = 0.5f * red - 0.4187f * green - 0.0813f * blue
-                        sumY += lum
-                        sumCb += cb
-                        sumCr += cr
-                        if (px + 2 < INPUT_SIZE) {
-                            val nextColor = pixels[py * INPUT_SIZE + (px + 2)]
-                            val nextLum = 0.299f * Color.red(nextColor) +
-                                0.587f * Color.green(nextColor) +
-                                0.114f * Color.blue(nextColor)
-                            sumGrad += abs(lum - nextLum)
-                        }
+
+                for (py in yStart until yEnd step 2) {
+                    val rowOffset = py * INPUT_SIZE
+                    val prevRow = (py - 2) * INPUT_SIZE
+                    val nextRow = (py + 2) * INPUT_SIZE
+                    for (px in xStart until xEnd step 2) {
+                        val center = gray[rowOffset + px]
+                        val top = gray[prevRow + px]
+                        val bottom = gray[nextRow + px]
+                        val left = gray[rowOffset + px - 2]
+                        val right = gray[rowOffset + px + 2]
+                        val topLeft = gray[prevRow + px - 2]
+                        val topRight = gray[prevRow + px + 2]
+                        val botLeft = gray[nextRow + px - 2]
+                        val botRight = gray[nextRow + px + 2]
+
+                        // Illumination-invariant LBP micro-structure comparisons
+                        if (top >= center) lbpTop += 1f
+                        if (bottom >= center) lbpTop -= 0.5f
+                        if (right >= center) lbpRight += 1f
+                        if (left >= center) lbpRight -= 0.5f
+                        if (topLeft >= center && botRight >= center) lbpDiagA += 1f
+                        if (topRight >= center && botLeft >= center) lbpDiagB += 1f
+
+                        // Oriented Sobel-like gradient magnitudes
+                        sumGx += abs(right - left)
+                        sumGy += abs(bottom - top)
+                        sumNormLum += center
+
+                        val color = pixels[rowOffset + px]
+                        val r = Color.red(color).toFloat()
+                        val b = Color.blue(color).toFloat()
+                        sumChromaDiff += (r - b) / 255f
                         count++
                     }
                 }
                 val inv = if (count > 0) 1f / count else 0f
-                if (outIdx + 4 <= EMBEDDING_DIM) {
-                    vec[outIdx++] = ((sumY * inv) - 128f) / 128f
-                    vec[outIdx++] = (sumCb * inv) / 128f
-                    vec[outIdx++] = (sumCr * inv) / 128f
-                    vec[outIdx++] = (sumGrad * inv) / 64f
+                if (outIdx + 8 <= EMBEDDING_DIM) {
+                    vec[outIdx++] = lbpTop * inv
+                    vec[outIdx++] = lbpRight * inv
+                    vec[outIdx++] = lbpDiagA * inv
+                    vec[outIdx++] = lbpDiagB * inv
+                    vec[outIdx++] = (sumGx * inv) * 0.7f
+                    vec[outIdx++] = (sumGy * inv) * 0.7f
+                    vec[outIdx++] = (sumNormLum * inv) * 0.5f
+                    vec[outIdx++] = (sumChromaDiff * inv) * 0.45f
                 }
             }
         }

@@ -65,8 +65,10 @@ enum class DatePreset(val label: String) {
 
 enum class FaceFilterMode(val label: String) {
     ANY_FACE("Any Face"),
-    SINGLE_PERSON("Single Person"),
-    GROUP_3_PLUS("Group (3+ Faces)"),
+    SINGLE_PERSON("Solo (1)"),
+    COUPLE_2("Couple (2)"),
+    GROUP_3_TO_5("Group (3–5)"),
+    CROWD_6_PLUS("Crowd (6+)"),
     NO_FACES("No Faces"),
     SPECIFIC_PEOPLE("Selected People")
 }
@@ -107,7 +109,12 @@ data class PhotoFilterCriteria(
     val folders: Set<String> = emptySet(),
     val faceFilterMode: FaceFilterMode? = null,
     val selectedClusterIds: Set<Long> = emptySet(),
+    val excludedClusterIds: Set<Long> = emptySet(),
     val peopleMatchAll: Boolean = true,
+    val smilingOnly: Boolean = false,
+    val eyesOpenOnly: Boolean = false,
+    val frontFacingOnly: Boolean = false,
+    val closeUpOnly: Boolean = false,
     val locationFilterMode: LocationFilterMode? = null,
     val selectedCities: Set<String> = emptySet(),
     val selectedCountries: Set<String> = emptySet(),
@@ -122,6 +129,9 @@ data class PhotoFilterCriteria(
     fun effectiveMinSizeBytes(): Long? = minSizeBytes ?: sizePreset?.minBytes
     fun effectiveMaxSizeBytes(): Long? = maxSizeBytes ?: sizePreset?.maxBytes
 
+    fun hasFaceQualityFilters(): Boolean =
+        smilingOnly || eyesOpenOnly || frontFacingOnly || closeUpOnly
+
     fun activeFilterCount(): Int {
         var count = 0
         if (categories.isNotEmpty()) count++
@@ -131,7 +141,7 @@ data class PhotoFilterCriteria(
         if (formats.isNotEmpty()) count++
         if (datePreset != null || dateFromMillis != null || dateToMillis != null) count++
         if (folders.isNotEmpty()) count++
-        if (faceFilterMode != null || selectedClusterIds.isNotEmpty()) count++
+        if (faceFilterMode != null || selectedClusterIds.isNotEmpty() || excludedClusterIds.isNotEmpty() || hasFaceQualityFilters()) count++
         if (locationFilterMode != null || selectedCities.isNotEmpty() || selectedCountries.isNotEmpty()) count++
         if (onlyLargeOrDuplicates) count++
         if (visualMatchedPhotoIds != null) count++
@@ -183,6 +193,8 @@ sealed interface UpdateCheckState {
 data class IndexingProgress(
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
+    val stageNumber: Int = 0,
+    val stageLabel: String = "",
     val indexedCount: Int = 0,
     val totalCount: Int = 0,
     val currentFileName: String = "",

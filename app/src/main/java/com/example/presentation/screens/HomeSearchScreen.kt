@@ -138,6 +138,9 @@ fun HomeSearchScreen(
     onSortChange: (PhotoSortOption) -> Unit,
     onTogglePeopleMatchMode: () -> Unit,
     onToggleSoloPerson: () -> Unit,
+    onToggleSmilingFilter: () -> Unit = {},
+    onToggleEyesOpenFilter: () -> Unit = {},
+    onToggleCloseUpFilter: () -> Unit = {},
     onClearPeopleFilter: () -> Unit,
     onClearAllFilters: () -> Unit,
     onClearVisualSearch: () -> Unit,
@@ -362,9 +365,15 @@ fun HomeSearchScreen(
                     }
                 }
 
-                // Active Selected People Banner (shows circular faces + Together/Any or Solo toggle)
-                if (criteria.selectedClusterIds.isNotEmpty()) {
+                // Active Advanced Face & People Filter Banner
+                val hasActiveFaceBanner = criteria.selectedClusterIds.isNotEmpty() ||
+                    criteria.excludedClusterIds.isNotEmpty() ||
+                    criteria.hasFaceQualityFilters() ||
+                    (criteria.faceFilterMode != null && criteria.faceFilterMode != FaceFilterMode.ANY_FACE)
+
+                if (hasActiveFaceBanner) {
                     val activePeople = faceClusters.filter { it.id in criteria.selectedClusterIds }
+                    val excludedPeople = faceClusters.filter { it.id in criteria.excludedClusterIds }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
@@ -373,66 +382,137 @@ fun HomeSearchScreen(
                             .fillMaxWidth()
                             .testTag("active_people_filter_banner")
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
-                                activePeople.take(3).forEach { person ->
-                                    val thumb = person.representativeThumbPath?.let { java.io.File(it) }?.takeIf { it.exists() }
-                                    val model: Any? = thumb ?: person.representativePhotoUri?.let { Uri.parse(it) }
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(model)
-                                            .size(96)
-                                            .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                                            .build(),
-                                        contentDescription = person.displayName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(CircleShape)
-                                            .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (activePeople.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
+                                        activePeople.take(3).forEach { person ->
+                                            val thumb = person.representativeThumbPath?.let { java.io.File(it) }?.takeIf { it.exists() }
+                                            val model: Any? = thumb ?: person.representativePhotoUri?.let { Uri.parse(it) }
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(context)
+                                                    .data(model)
+                                                    .size(96)
+                                                    .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                                    .build(),
+                                                contentDescription = person.displayName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Face,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    val titleParts = buildList {
+                                        if (activePeople.isNotEmpty()) {
+                                            add(activePeople.joinToString(" + ") { it.displayName })
+                                        }
+                                        if (excludedPeople.isNotEmpty()) {
+                                            add("Without ${excludedPeople.joinToString(", ") { it.displayName }}")
+                                        }
+                                        if (isEmpty() && criteria.faceFilterMode != null) {
+                                            add(criteria.faceFilterMode.label)
+                                        } else if (isEmpty()) {
+                                            add("Face Quality Filter")
+                                        }
+                                    }
+                                    Text(
+                                        text = titleParts.joinToString(" · "),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val subParts = buildList {
+                                        if (criteria.selectedClusterIds.size > 1) {
+                                            add(if (criteria.peopleMatchAll) "Together in frame" else "Any selected")
+                                        }
+                                        if (criteria.faceFilterMode != null &&
+                                            criteria.faceFilterMode != FaceFilterMode.SPECIFIC_PEOPLE &&
+                                            criteria.faceFilterMode != FaceFilterMode.ANY_FACE
+                                        ) {
+                                            add(criteria.faceFilterMode.label)
+                                        }
+                                        if (criteria.smilingOnly) add("Smiling")
+                                        if (criteria.eyesOpenOnly) add("Eyes Open")
+                                        if (criteria.frontFacingOnly) add("Front-Facing")
+                                        if (criteria.closeUpOnly) add("Close-Up")
+                                    }
+                                    Text(
+                                        text = subParts.joinToString(" • ").ifEmpty { "Active face filter" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onClearPeopleFilter,
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .testTag("clear_people_filter_button")
+                                ) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Clear face filter", modifier = Modifier.size(18.dp))
+                                }
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = activePeople.joinToString(" + ") { it.displayName }.ifEmpty { "Selected People" },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = when {
-                                        criteria.selectedClusterIds.size > 1 && criteria.peopleMatchAll -> "Showing photos together in same frame"
-                                        criteria.selectedClusterIds.size > 1 -> "Showing photos with any selected person"
-                                        criteria.faceFilterMode == FaceFilterMode.SINGLE_PERSON -> "Solo photos only"
-                                        else -> "All photos of this person"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                            if (criteria.selectedClusterIds.size > 1) {
-                                FilterChip(
-                                    selected = criteria.peopleMatchAll,
-                                    onClick = onTogglePeopleMatchMode,
-                                    label = { Text(if (criteria.peopleMatchAll) "Together" else "Any") }
-                                )
-                            } else {
-                                FilterChip(
-                                    selected = criteria.faceFilterMode == FaceFilterMode.SINGLE_PERSON,
-                                    onClick = onToggleSoloPerson,
-                                    label = { Text("Solo") }
-                                )
-                            }
-                            IconButton(
-                                onClick = onClearPeopleFilter,
-                                modifier = Modifier.size(32.dp)
+
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Filled.Close, contentDescription = "Clear people filter", modifier = Modifier.size(18.dp))
+                                if (criteria.selectedClusterIds.size > 1) {
+                                    item {
+                                        FilterChip(
+                                            selected = criteria.peopleMatchAll,
+                                            onClick = onTogglePeopleMatchMode,
+                                            label = { Text(if (criteria.peopleMatchAll) "Together" else "Any") }
+                                        )
+                                    }
+                                } else if (criteria.selectedClusterIds.size == 1) {
+                                    item {
+                                        FilterChip(
+                                            selected = criteria.faceFilterMode == FaceFilterMode.SINGLE_PERSON,
+                                            onClick = onToggleSoloPerson,
+                                            label = { Text("Solo") }
+                                        )
+                                    }
+                                }
+                                item {
+                                    FilterChip(
+                                        selected = criteria.smilingOnly,
+                                        onClick = onToggleSmilingFilter,
+                                        label = { Text("Smiling") }
+                                    )
+                                }
+                                item {
+                                    FilterChip(
+                                        selected = criteria.eyesOpenOnly,
+                                        onClick = onToggleEyesOpenFilter,
+                                        label = { Text("Eyes Open") }
+                                    )
+                                }
+                                item {
+                                    FilterChip(
+                                        selected = criteria.closeUpOnly,
+                                        onClick = onToggleCloseUpFilter,
+                                        label = { Text("Close-Up") }
+                                    )
+                                }
                             }
                         }
                     }

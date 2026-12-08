@@ -147,11 +147,13 @@ object FilterQueryBuilder {
             whereClauses.add("(${folderParts.joinToString(" OR ")})")
         }
 
-        // 10. Faces & Specific People/Clusters (supports "Together in Same Photo" AND vs "Any" OR)
+        // 10. Advanced Faces & People Filters (Exact Count + Include AND/OR + Exclude NOT + Expression/Quality)
         when (criteria.faceFilterMode) {
             FaceFilterMode.ANY_FACE -> whereClauses.add("p.faceCount > 0")
             FaceFilterMode.SINGLE_PERSON -> whereClauses.add("p.faceCount = 1")
-            FaceFilterMode.GROUP_3_PLUS -> whereClauses.add("p.faceCount >= 3")
+            FaceFilterMode.COUPLE_2 -> whereClauses.add("p.faceCount = 2")
+            FaceFilterMode.GROUP_3_TO_5 -> whereClauses.add("p.faceCount BETWEEN 3 AND 5")
+            FaceFilterMode.CROWD_6_PLUS -> whereClauses.add("p.faceCount >= 6")
             FaceFilterMode.NO_FACES -> whereClauses.add("p.faceCount = 0")
             FaceFilterMode.SPECIFIC_PEOPLE, null -> Unit
         }
@@ -180,6 +182,49 @@ object FilterQueryBuilder {
                 )
                 args.addAll(criteria.selectedClusterIds)
             }
+        }
+        if (criteria.excludedClusterIds.isNotEmpty()) {
+            val exPlaceholders = criteria.excludedClusterIds.joinToString(",") { "?" }
+            whereClauses.add(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM photo_faces pf_ex
+                    WHERE pf_ex.photoId = p.id AND pf_ex.clusterId IN ($exPlaceholders)
+                )
+                """.trimIndent()
+            )
+            args.addAll(criteria.excludedClusterIds)
+        }
+        if (criteria.hasFaceQualityFilters()) {
+            val qConditions = mutableListOf("pf_q.photoId = p.id")
+            val qArgs = mutableListOf<Any>()
+            if (criteria.selectedClusterIds.isNotEmpty()) {
+                val incPlaceholders = criteria.selectedClusterIds.joinToString(",") { "?" }
+                qConditions.add("pf_q.clusterId IN ($incPlaceholders)")
+                qArgs.addAll(criteria.selectedClusterIds)
+            }
+            if (criteria.smilingOnly) {
+                qConditions.add("pf_q.smilingProb >= ?")
+                qArgs.add(0.60f)
+            }
+            if (criteria.eyesOpenOnly) {
+                qConditions.add("pf_q.leftEyeOpenProb >= ? AND pf_q.rightEyeOpenProb >= ?")
+                qArgs.add(0.55f)
+                qArgs.add(0.55f)
+            }
+            if (criteria.frontFacingOnly) {
+                qConditions.add("ABS(pf_q.headYaw) <= ? AND ABS(pf_q.headRoll) <= ?")
+                qArgs.add(20f)
+                qArgs.add(20f)
+            }
+            if (criteria.closeUpOnly) {
+                qConditions.add("pf_q.faceAreaRatio >= ?")
+                qArgs.add(0.055f)
+            }
+            whereClauses.add(
+                "EXISTS (SELECT 1 FROM photo_faces pf_q WHERE ${qConditions.joinToString(" AND ")})"
+            )
+            args.addAll(qArgs)
         }
 
         // 11. Places & Geolocation

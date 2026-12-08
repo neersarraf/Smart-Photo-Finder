@@ -267,13 +267,24 @@ fun AdvancedFilterBottomSheet(
                     }
                 }
 
-                // 3. People / Faces
+                // 3. People & Faces (Pro Suite)
                 item {
+                    val hasFaceActive = draft.faceFilterMode != null ||
+                        draft.selectedClusterIds.isNotEmpty() ||
+                        draft.excludedClusterIds.isNotEmpty() ||
+                        draft.hasFaceQualityFilters()
                     ExpandableFilterSection(
-                        title = "People & Faces",
+                        title = "People, Expressions & Count",
                         icon = Icons.Filled.Face,
-                        badge = if (draft.faceFilterMode != null || draft.selectedClusterIds.isNotEmpty()) "Active" else null
+                        initiallyExpanded = hasFaceActive,
+                        badge = if (hasFaceActive) "Active" else null
                     ) {
+                        Text(
+                            text = "Face Count",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(4.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -281,7 +292,9 @@ fun AdvancedFilterBottomSheet(
                             listOf(
                                 FaceFilterMode.ANY_FACE,
                                 FaceFilterMode.SINGLE_PERSON,
-                                FaceFilterMode.GROUP_3_PLUS,
+                                FaceFilterMode.COUPLE_2,
+                                FaceFilterMode.GROUP_3_TO_5,
+                                FaceFilterMode.CROWD_6_PLUS,
                                 FaceFilterMode.NO_FACES
                             ).forEach { mode ->
                                 val selected = draft.faceFilterMode == mode
@@ -292,50 +305,136 @@ fun AdvancedFilterBottomSheet(
                                             cur.copy(faceFilterMode = if (selected) null else mode)
                                         }
                                     },
-                                    label = { Text(mode.label) }
+                                    label = { Text(mode.label) },
+                                    modifier = Modifier.testTag("filter_face_mode_${mode.name.lowercase()}")
                                 )
                             }
                         }
-                        if (faceClusters.isNotEmpty()) {
-                            Spacer(Modifier.height(8.dp))
+
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Expression & Portrait Quality",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = draft.smilingOnly,
+                                onClick = { onUpdateDraft { it.copy(smilingOnly = !it.smilingOnly) } },
+                                label = { Text("Smiling") },
+                                modifier = Modifier.testTag("filter_smiling_chip")
+                            )
+                            FilterChip(
+                                selected = draft.eyesOpenOnly,
+                                onClick = { onUpdateDraft { it.copy(eyesOpenOnly = !it.eyesOpenOnly) } },
+                                label = { Text("Eyes Open (No Blinks)") },
+                                modifier = Modifier.testTag("filter_eyes_open_chip")
+                            )
+                            FilterChip(
+                                selected = draft.frontFacingOnly,
+                                onClick = { onUpdateDraft { it.copy(frontFacingOnly = !it.frontFacingOnly) } },
+                                label = { Text("Front-Facing") },
+                                modifier = Modifier.testTag("filter_front_facing_chip")
+                            )
+                            FilterChip(
+                                selected = draft.closeUpOnly,
+                                onClick = { onUpdateDraft { it.copy(closeUpOnly = !it.closeUpOnly) } },
+                                label = { Text("Close-Up Portrait") },
+                                modifier = Modifier.testTag("filter_close_up_chip")
+                            )
+                        }
+
+                        val selectablePeople = remember(faceClusters, draft.selectedClusterIds, draft.excludedClusterIds) {
+                            faceClusters.filter {
+                                !it.isHidden || it.id in draft.selectedClusterIds || it.id in draft.excludedClusterIds
+                            }.take(28)
+                        }
+                        if (selectablePeople.isNotEmpty()) {
+                            var excludePickMode by remember { mutableStateOf(false) }
+                            Spacer(Modifier.height(12.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Recognized People / Contacts",
+                                    text = if (excludePickMode) "Tap Person to Exclude (WITHOUT)" else "Tap Person to Include (WITH)",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (excludePickMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                 )
-                                if (draft.selectedClusterIds.size > 1) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     FilterChip(
-                                        selected = draft.peopleMatchAll,
-                                        onClick = {
-                                            onUpdateDraft { it.copy(peopleMatchAll = !it.peopleMatchAll) }
-                                        },
-                                        label = {
-                                            Text(if (draft.peopleMatchAll) "Together (Same Photo)" else "Any Selected")
-                                        }
+                                        selected = !excludePickMode,
+                                        onClick = { excludePickMode = false },
+                                        label = { Text("+ Include") }
+                                    )
+                                    FilterChip(
+                                        selected = excludePickMode,
+                                        onClick = { excludePickMode = true },
+                                        label = { Text("− Exclude") }
                                     )
                                 }
+                            }
+                            if (draft.selectedClusterIds.size > 1) {
+                                Spacer(Modifier.height(4.dp))
+                                FilterChip(
+                                    selected = draft.peopleMatchAll,
+                                    onClick = {
+                                        onUpdateDraft { it.copy(peopleMatchAll = !it.peopleMatchAll) }
+                                    },
+                                    label = {
+                                        Text(if (draft.peopleMatchAll) "Match: Together (Same Photo)" else "Match: Any Selected Person")
+                                    }
+                                )
                             }
                             Spacer(Modifier.height(6.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                faceClusters.take(24).forEach { cluster ->
-                                    val selected = cluster.id in draft.selectedClusterIds
+                                selectablePeople.forEach { cluster ->
+                                    val isIncluded = cluster.id in draft.selectedClusterIds
+                                    val isExcluded = cluster.id in draft.excludedClusterIds
                                     FilterChip(
-                                        selected = selected,
+                                        selected = isIncluded || isExcluded,
                                         onClick = {
                                             onUpdateDraft { cur ->
-                                                val next = if (selected) cur.selectedClusterIds - cluster.id else cur.selectedClusterIds + cluster.id
-                                                cur.copy(selectedClusterIds = next)
+                                                if (excludePickMode) {
+                                                    if (isExcluded) {
+                                                        cur.copy(excludedClusterIds = cur.excludedClusterIds - cluster.id)
+                                                    } else {
+                                                        cur.copy(
+                                                            excludedClusterIds = cur.excludedClusterIds + cluster.id,
+                                                            selectedClusterIds = cur.selectedClusterIds - cluster.id
+                                                        )
+                                                    }
+                                                } else {
+                                                    if (isIncluded) {
+                                                        cur.copy(selectedClusterIds = cur.selectedClusterIds - cluster.id)
+                                                    } else {
+                                                        cur.copy(
+                                                            selectedClusterIds = cur.selectedClusterIds + cluster.id,
+                                                            excludedClusterIds = cur.excludedClusterIds - cluster.id
+                                                        )
+                                                    }
+                                                }
                                             }
                                         },
-                                        label = { Text("${cluster.displayName} (${cluster.photoCount})") }
+                                        label = {
+                                            val prefix = when {
+                                                isIncluded -> "+ "
+                                                isExcluded -> "− "
+                                                else -> ""
+                                            }
+                                            Text(
+                                                text = "$prefix${cluster.displayName} (${cluster.photoCount})",
+                                                color = if (isExcluded) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
                                     )
                                 }
                             }
