@@ -471,6 +471,25 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
+                        if (settings.githubRepoSlug.isNotBlank()) {
+                            val releasesUrl = "https://github.com/${settings.githubRepoSlug}/releases/latest"
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    val opened = MediaActionHelper.openVerifiedGitHubUrl(context, releasesUrl)
+                                    if (!opened) {
+                                        onShowMessage("No browser found to open GitHub Releases")
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_error_open_releases_button")
+                            ) {
+                                Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open Latest Release on GitHub")
+                            }
+                        }
                     }
                     else -> {
                         Text(
