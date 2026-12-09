@@ -54,6 +54,9 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     val isUsingTfliteMobileFaceNet: Boolean
         get() = repository.faceRecognition.isUsingMobileFaceNetTflite
 
+    val installedSigningCertSha256: String?
+        get() = repository.installedSigningCertSha256
+
     private val _permissions = MutableStateFlow(PermissionManager.snapshot(application))
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
 

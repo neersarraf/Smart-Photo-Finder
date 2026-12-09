@@ -40,7 +40,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Compute next version series (v1.0.1, v1.0.2, ...)
+      - name: Compute next monotonic version across all tags
         id: version
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -48,6 +48,26 @@ jobs:
           REF_NAME: ${{ github.ref }}
         run: |
           git fetch --tags --force || true
+
+          # Scan ALL semantic version tags (vMAJOR.MINOR.PATCH) so versionCode NEVER downgrades
+          BEST_CODE=0
+          BEST_MAJOR=1
+          BEST_MINOR=0
+          BEST_PATCH=0
+          while IFS= read -r existing_tag; do
+            if [[ "$existing_tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              M=$((10#${BASH_REMATCH[1]}))
+              N=$((10#${BASH_REMATCH[2]}))
+              P=$((10#${BASH_REMATCH[3]}))
+              CAND_CODE=$((M * 10000 + N * 100 + P))
+              if (( CAND_CODE > BEST_CODE )); then
+                BEST_CODE=$CAND_CODE
+                BEST_MAJOR=$M
+                BEST_MINOR=$N
+                BEST_PATCH=$P
+              fi
+            fi
+          done < <(git tag -l 'v*')
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$RELEASE_TAG_INPUT" ]; then
             if ! [[ "$RELEASE_TAG_INPUT" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -64,61 +84,45 @@ jobs:
               exit 1
             fi
           else
-            # Auto-increment v1.0.X series based on existing repository tags
-            MAX_PATCH=0
-            while IFS= read -r existing_tag; do
-              if [[ "$existing_tag" =~ ^v1\.0\.([0-9]+)$ ]]; then
-                num="${BASH_REMATCH[1]}"
-                if (( num > MAX_PATCH )); then
-                  MAX_PATCH=$num
-                fi
-              fi
-            done < <(git tag -l 'v1.0.*')
-
-            NEXT_PATCH=$((MAX_PATCH + 1))
-            CLEAN_VER="1.0.${NEXT_PATCH}"
+            if (( BEST_CODE == 0 )); then
+              NEXT_MAJOR=1
+              NEXT_MINOR=0
+              NEXT_PATCH=1
+            elif (( BEST_PATCH >= 99 )); then
+              NEXT_MAJOR=$BEST_MAJOR
+              NEXT_MINOR=$((BEST_MINOR + 1))
+              NEXT_PATCH=0
+            else
+              NEXT_MAJOR=$BEST_MAJOR
+              NEXT_MINOR=$BEST_MINOR
+              NEXT_PATCH=$((BEST_PATCH + 1))
+            fi
+            CLEAN_VER="${NEXT_MAJOR}.${NEXT_MINOR}.${NEXT_PATCH}"
             TAG="v${CLEAN_VER}"
           fi
 
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
-          MAJOR="${MAJOR:-1}"
-          MINOR="${MINOR:-0}"
-          PATCH="${PATCH:-0}"
+          IFS='.' read -r RAW_MAJOR RAW_MINOR RAW_PATCH <<< "$CLEAN_VER"
+          MAJOR=$((10#${RAW_MAJOR:-1}))
+          MINOR=$((10#${RAW_MINOR:-0}))
+          PATCH=$((10#${RAW_PATCH:-0}))
           VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
           if (( VERSION_CODE < 1 )); then
             VERSION_CODE=1
+          fi
+
+          # Guard against accidental versionCode downgrade on push/dispatch
+          if [ "$EVENT_NAME" != "push" ] || [[ "$REF_NAME" != refs/tags/v* ]]; then
+            if (( BEST_CODE > 0 && VERSION_CODE <= BEST_CODE )); then
+              echo "ERROR: Computed versionCode (${VERSION_CODE}) is not greater than existing highest tag versionCode (${BEST_CODE})."
+              echo "Android rejects APK downgrades with 'App not installed'. Choose a higher tag."
+              exit 1
+            fi
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version_name=$CLEAN_VER" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${TAG} (versionName=${CLEAN_VER}, versionCode=${VERSION_CODE})"
-
-      - name: Restore consistent debug signing keystore for seamless phone upgrades
-        uses: actions/cache@v4
-        with:
-          path: debug.keystore
-          key: smartphoto-debug-keystore-v1-${{ github.repository }}
-          restore-keys: |
-            smartphoto-debug-keystore-v1-
-
-      - name: Ensure consistent Android debug keystore exists
-        run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
-          fi
-          if [ ! -f debug.keystore ]; then
-            keytool -genkey -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=SmartPhoto Finder,O=Android,C=US"
-          fi
-          chmod +x gradlew || true
 
       - name: Check optional custom release keystore secrets
         id: signing
@@ -130,9 +134,28 @@ jobs:
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
             echo "signed_release=true" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=custom-release-secret" >> "$GITHUB_OUTPUT"
           else
             echo "signed_release=false" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=unified-repo-keystore" >> "$GITHUB_OUTPUT"
           fi
+          chmod +x gradlew || true
+
+      - name: Decode permanent unified keystore (matches AI Studio forever)
+        if: steps.signing.outputs.signed_release != 'true'
+        run: |
+          if [ ! -f debug.keystore.base64 ]; then
+            echo "ERROR: debug.keystore.base64 is missing from repository root."
+            echo "Refusing to generate a random temporary key because random keys break phone upgrades ('App not installed')."
+            exit 1
+          fi
+          rm -f debug.keystore
+          base64 --decode debug.keystore.base64 > debug.keystore
+          if [ ! -s debug.keystore ]; then
+            echo "ERROR: Decoded debug.keystore is empty."
+            exit 1
+          fi
+          echo "Successfully decoded permanent unified debug.keystore matching AI Studio."
 
       - name: Build signed Release APK with version series & auto-update repo
         if: steps.signing.outputs.signed_release == 'true'
@@ -149,7 +172,7 @@ jobs:
             -PappVersionName="$APP_VERSION_NAME" \
             -PgithubRepoSlug="$REPO_SLUG"
 
-      - name: Build ready-to-install APK with version series & auto-update repo
+      - name: Build unified-key APK with version series & auto-update repo
         if: steps.signing.outputs.signed_release != 'true'
         env:
           APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
@@ -161,10 +184,11 @@ jobs:
             -PappVersionName="$APP_VERSION_NAME" \
             -PgithubRepoSlug="$REPO_SLUG"
 
-      - name: Package versioned APK & compute download URLs
+      - name: Verify APK signature, package versioned APK & write manifest
         id: package
         env:
           SIGNED_RELEASE: ${{ steps.signing.outputs.signed_release }}
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
           APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
           APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
@@ -177,9 +201,38 @@ jobs:
             SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
           fi
 
+          if [ ! -s "$SRC_APK" ]; then
+            echo "ERROR: Built APK not found at $SRC_APK"
+            exit 1
+          fi
+
           APK_FILENAME="SmartPhotoFinder-${RELEASE_TAG}.apk"
           OUT_APK="dist/${APK_FILENAME}"
           cp "$SRC_APK" "$OUT_APK"
+
+          # Verify APK v2/v3 signing integrity and extract signing certificate SHA-256
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "${SDK_DIR}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          SIGNING_CERT_SHA256=""
+
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying APK with $APKSIGNER ..."
+            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
+            echo "$VERIFY_OUT"
+            SIGNING_CERT_SHA256="$(echo "$VERIFY_OUT" | awk -F'SHA-256 digest:' '/Signer #1 certificate SHA-256 digest:/ {gsub(/[^0-9a-fA-F]/, "", $2); print toupper($2); exit}')"
+          else
+            echo "apksigner not found in SDK_DIR=$SDK_DIR; falling back to keytool certificate inspection."
+            CERT_OUT="$(keytool -printcert -jarfile "$OUT_APK")"
+            echo "$CERT_OUT"
+            SIGNING_CERT_SHA256="$(echo "$CERT_OUT" | awk -F'SHA256:' '/SHA256:/ {gsub(/[^0-9a-fA-F]/, "", $2); print toupper($2); exit}')"
+          fi
+
+          if [ -z "$SIGNING_CERT_SHA256" ]; then
+            echo "ERROR: Could not extract signing certificate SHA-256 from $OUT_APK"
+            exit 1
+          fi
+          SHORT_CERT_FINGERPRINT="${SIGNING_CERT_SHA256:0:8}…${SIGNING_CERT_SHA256: -8}"
+          echo "Verified APK signing certificate SHA-256: $SIGNING_CERT_SHA256 ($SHORT_CERT_FINGERPRINT)"
 
           APK_SIZE_BYTES=$(stat -c%s "$OUT_APK")
           APK_SIZE_MB=$(awk -v bytes="$APK_SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / 1048576 }')
@@ -199,6 +252,7 @@ jobs:
             "apkFileName": "${APK_FILENAME}",
             "apkSizeBytes": ${APK_SIZE_BYTES},
             "apkSha256": "${APK_SHA256}",
+            "signingCertSha256": "${SIGNING_CERT_SHA256}",
             "apkDownloadUrl": "${APK_DOWNLOAD_URL}",
             "releasePageUrl": "${RELEASE_PAGE_URL}",
             "allReleasesUrl": "${ALL_RELEASES_URL}",
@@ -210,6 +264,8 @@ jobs:
           echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
           echo "apk_size=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "signing_cert_sha256=$SIGNING_CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "signing_cert_short=$SHORT_CERT_FINGERPRINT" >> "$GITHUB_OUTPUT"
           echo "apk_download_url=$APK_DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
           echo "release_page_url=$RELEASE_PAGE_URL" >> "$GITHUB_OUTPUT"
 
@@ -232,8 +288,11 @@ jobs:
 
             - **Direct APK Download:** ${{ steps.package.outputs.apk_download_url }}
             - **APK File:** `${{ steps.package.outputs.apk_filename }}` (${{ steps.package.outputs.apk_size }})
-            - **SHA-256:** `${{ steps.package.outputs.apk_sha256 }}`
+            - **APK SHA-256:** `${{ steps.package.outputs.apk_sha256 }}`
+            - **Signing Key Fingerprint (SHA-256):** `${{ steps.package.outputs.signing_cert_short }}` (Unified AI Studio + GitHub key)
             - **Auto-Update Pre-Configured:** This APK automatically checks `${{ github.repository }}` for future releases on launch.
+
+            > **Upgrading from an older temporary-key GitHub build?** If Android shows "App not installed" once, uninstall the old app once and install this unified-key APK. Every future update from GitHub or AI Studio will install directly over it without uninstalling.
           files: |
             ${{ steps.package.outputs.apk_path }}
             dist/latest-release.json
@@ -244,17 +303,20 @@ jobs:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
           APK_FILENAME: ${{ steps.package.outputs.apk_filename }}
           APK_SIZE: ${{ steps.package.outputs.apk_size }}
+          SIGNING_CERT_SHORT: ${{ steps.package.outputs.signing_cert_short }}
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
           APK_DOWNLOAD_URL: ${{ steps.package.outputs.apk_download_url }}
           RELEASE_PAGE_URL: ${{ steps.package.outputs.release_page_url }}
           REPO_SLUG: ${{ github.repository }}
         run: |
           {
-            echo "## SmartPhoto Finder ${RELEASE_TAG} Built & Published"
+            echo "## SmartPhoto Finder ${RELEASE_TAG} Built & Verified"
             echo ""
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| **Version Series** | \`${RELEASE_TAG}\` (Build \`${VERSION_CODE}\`) |"
             echo "| **APK File** | \`${APK_FILENAME}\` (${APK_SIZE}) |"
+            echo "| **Signing Key** | \`${SIGNING_CERT_SHORT}\` (\`${SIGNING_MODE}\`) |"
             echo "| **Direct APK Download URL** | ${APK_DOWNLOAD_URL} |"
             echo "| **GitHub Release Page** | ${RELEASE_PAGE_URL} |"
             echo "| **Mobile Auto-Update Repo** | \`${REPO_SLUG}\` (pre-configured inside APK) |"

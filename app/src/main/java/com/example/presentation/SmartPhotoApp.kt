@@ -408,6 +408,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     totalPhotoCount = totalPhotoCount,
                                     indexedPhotoCount = indexedPhotoCount,
                                     isUsingTfliteMobileFaceNet = viewModel.isUsingTfliteMobileFaceNet,
+                                    installedSigningCertSha256 = viewModel.installedSigningCertSha256,
                                     updateState = updateState,
                                     onBack = { navController.popBackStack() },
                                     onSyncNow = {

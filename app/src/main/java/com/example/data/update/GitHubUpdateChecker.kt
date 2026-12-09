@@ -2,6 +2,7 @@ package com.example.data.update
 
 import com.example.BuildConfig
 import com.example.domain.model.GitHubReleaseInfo
+import com.example.domain.model.SigningCompatibility
 import com.example.domain.model.UpdateCheckState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,6 +22,7 @@ private data class LatestReleaseManifestDto(
     val releaseNotes: String = "",
     val apkFileName: String = "",
     val apkSizeBytes: Long = 0L,
+    val signingCertSha256: String = "",
     val apkDownloadUrl: String = "",
     val releasePageUrl: String = "",
     val allReleasesUrl: String = "",
@@ -49,7 +51,8 @@ class GitHubUpdateChecker {
     suspend fun checkLatestRelease(
         rawRepoSlug: String,
         currentVersionName: String = BuildConfig.VERSION_NAME,
-        currentVersionCode: Int = BuildConfig.VERSION_CODE
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+        installedSigningCertSha256: String? = null
     ): UpdateCheckState = withContext(Dispatchers.IO) {
         val normalizedSlug = normalizeRepoSlug(rawRepoSlug)
             ?: return@withContext UpdateCheckState.Error(
@@ -57,7 +60,12 @@ class GitHubUpdateChecker {
             )
 
         // Tier 1: Direct CDN manifest attached to the latest GitHub Release (fastest, richest metadata, zero rate limit)
-        val manifestState = checkViaReleaseManifest(normalizedSlug, currentVersionName, currentVersionCode)
+        val manifestState = checkViaReleaseManifest(
+            normalizedSlug = normalizedSlug,
+            currentVersionName = currentVersionName,
+            currentVersionCode = currentVersionCode,
+            installedSigningCertSha256 = installedSigningCertSha256
+        )
         if (manifestState != null) {
             return@withContext manifestState
         }
@@ -82,7 +90,8 @@ class GitHubUpdateChecker {
     private fun checkViaReleaseManifest(
         normalizedSlug: String,
         currentVersionName: String,
-        currentVersionCode: Int
+        currentVersionCode: Int,
+        installedSigningCertSha256: String?
     ): UpdateCheckState? {
         val manifestUrl = "https://github.com/$normalizedSlug/releases/latest/download/latest-release.json"
         val body = fetchVerifiedGitHubText(manifestUrl, maxBytes = 16_384) ?: return null
@@ -100,6 +109,14 @@ class GitHubUpdateChecker {
         val verifiedApkUrl = verifyGitHubWebUrl(dto.apkDownloadUrl)
             ?: verifyGitHubWebUrl("https://github.com/$normalizedSlug/releases/download/$tag/SmartPhotoFinder-$tag.apk")
 
+        val remoteCert = AppSigningInfoHelper.normalizeSha256(dto.signingCertSha256)
+        val localCert = AppSigningInfoHelper.normalizeSha256(installedSigningCertSha256)
+        val compatibility = when {
+            remoteCert.isEmpty() || localCert.isEmpty() -> SigningCompatibility.UNKNOWN
+            remoteCert == localCert -> SigningCompatibility.COMPATIBLE
+            else -> SigningCompatibility.MISMATCH
+        }
+
         val releaseInfo = GitHubReleaseInfo(
             tagName = tag,
             releaseName = dto.releaseName.trim().ifEmpty { "SmartPhoto Finder $tag" },
@@ -109,7 +126,9 @@ class GitHubUpdateChecker {
             apkFileName = dto.apkFileName.trim().ifEmpty { "SmartPhotoFinder-$tag.apk" },
             apkSizeBytes = dto.apkSizeBytes.coerceAtLeast(0L),
             apkDownloadUrl = verifiedApkUrl,
-            publishedAt = dto.publishedAt.trim().take(10)
+            publishedAt = dto.publishedAt.trim().take(10),
+            signingCertSha256 = remoteCert,
+            signingCompatibility = compatibility
         )
 
         val hasNewerCode = dto.versionCode > 0 && dto.versionCode > currentVersionCode

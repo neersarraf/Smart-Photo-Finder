@@ -163,6 +163,12 @@ data class AppSettings(
     val dismissedUpdateTag: String = ""
 )
 
+enum class SigningCompatibility {
+    COMPATIBLE,
+    MISMATCH,
+    UNKNOWN
+}
+
 data class GitHubReleaseInfo(
     val tagName: String,
     val releaseName: String,
@@ -172,7 +178,9 @@ data class GitHubReleaseInfo(
     val apkFileName: String? = null,
     val apkSizeBytes: Long = 0L,
     val apkDownloadUrl: String? = null,
-    val publishedAt: String = ""
+    val publishedAt: String = "",
+    val signingCertSha256: String = "",
+    val signingCompatibility: SigningCompatibility = SigningCompatibility.UNKNOWN
 ) {
     val preferredDownloadUrl: String
         get() = apkDownloadUrl ?: releasePageUrl

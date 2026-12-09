@@ -337,18 +337,34 @@ fun UpdateAvailableBanner(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val subtitle = if (!release.apkFileName.isNullOrBlank() && release.apkSizeBytes > 0L) {
-                    "${release.apkFileName} • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
-                } else if (!release.apkFileName.isNullOrBlank()) {
-                    release.apkFileName
-                } else {
-                    stringResource(R.string.update_banner_subtitle)
+                val subtitle = when (release.signingCompatibility) {
+                    com.example.domain.model.SigningCompatibility.MISMATCH ->
+                        "Legacy key switch: uninstall old build once before installing"
+                    com.example.domain.model.SigningCompatibility.COMPATIBLE -> {
+                        val sizePart = if (release.apkSizeBytes > 0L) {
+                            " • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
+                        } else ""
+                        "Direct upgrade verified$sizePart"
+                    }
+                    com.example.domain.model.SigningCompatibility.UNKNOWN -> {
+                        if (!release.apkFileName.isNullOrBlank() && release.apkSizeBytes > 0L) {
+                            "${release.apkFileName} • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
+                        } else if (!release.apkFileName.isNullOrBlank()) {
+                            release.apkFileName
+                        } else {
+                            stringResource(R.string.update_banner_subtitle)
+                        }
+                    }
                 }
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                    maxLines = 1,
+                    color = if (release.signingCompatibility == com.example.domain.model.SigningCompatibility.MISMATCH) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    },
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }

@@ -312,8 +312,15 @@ class SmartPhotoRepository(
     suspend fun setAutoCheckUpdates(enabled: Boolean) = preferences.setAutoCheckUpdates(enabled)
     suspend fun setDismissedUpdateTag(tag: String) = preferences.setDismissedUpdateTag(tag)
 
+    val installedSigningCertSha256: String? by lazy {
+        com.example.data.update.AppSigningInfoHelper.getInstalledSigningCertSha256(context)
+    }
+
     suspend fun checkForGitHubUpdate(repoSlug: String): UpdateCheckState =
-        updateChecker.checkLatestRelease(repoSlug)
+        updateChecker.checkLatestRelease(
+            rawRepoSlug = repoSlug,
+            installedSigningCertSha256 = installedSigningCertSha256
+        )
 
     companion object {
         @Volatile

@@ -4,7 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,13 +28,18 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdateAlt
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,7 +75,9 @@ import com.example.R
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.permissions.PhotoAccessLevel
+import com.example.data.update.AppSigningInfoHelper
 import com.example.domain.model.AppSettings
+import com.example.domain.model.SigningCompatibility
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.UpdateCheckState
 import com.example.presentation.components.MediaActionHelper
@@ -84,6 +94,7 @@ fun SettingsScreen(
     totalPhotoCount: Int,
     indexedPhotoCount: Int,
     isUsingTfliteMobileFaceNet: Boolean,
+    installedSigningCertSha256: String?,
     updateState: UpdateCheckState,
     onBack: () -> Unit,
     onSyncNow: () -> Unit,
@@ -101,6 +112,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     var repoInput by remember { mutableStateOf(settings.githubRepoSlug) }
+    var installHelpExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(settings.githubRepoSlug) {
         repoInput = settings.githubRepoSlug
     }
@@ -222,6 +234,19 @@ fun SettingsScreen(
                         text = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
                         style = MonoMetricStyle,
                         color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Installed Signing Key", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = AppSigningInfoHelper.formatShortFingerprint(installedSigningCertSha256),
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 if (BuildConfig.DEFAULT_GITHUB_REPO.isNotBlank()) {
@@ -347,6 +372,90 @@ fun SettingsScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                if (rel.signingCompatibility == SigningCompatibility.COMPATIBLE) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("settings_signing_compatible_badge")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.VerifiedUser,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.tertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = stringResource(R.string.signing_compatible_badge),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                                )
+                                                if (rel.signingCertSha256.isNotBlank()) {
+                                                    Text(
+                                                        text = "Release Key: ${AppSigningInfoHelper.formatShortFingerprint(rel.signingCertSha256)}",
+                                                        style = MonoMetricStyle,
+                                                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (rel.signingCompatibility == SigningCompatibility.MISMATCH) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("settings_signing_mismatch_banner")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.WarningAmber,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier
+                                                    .padding(top = 2.dp)
+                                                    .size(18.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = stringResource(R.string.signing_mismatch_title),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(
+                                                    text = stringResource(R.string.signing_mismatch_body),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                                if (rel.signingCertSha256.isNotBlank()) {
+                                                    Spacer(Modifier.height(4.dp))
+                                                    Text(
+                                                        text = "New Unified Key: ${AppSigningInfoHelper.formatShortFingerprint(rel.signingCertSha256)}",
+                                                        style = MonoMetricStyle,
+                                                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 Spacer(Modifier.height(10.dp))
                                 Button(
                                     onClick = {
@@ -418,6 +527,25 @@ fun SettingsScreen(
                         )
                         val rel = updateState.release
                         if (rel != null) {
+                            if (rel.signingCompatibility == SigningCompatibility.COMPATIBLE) {
+                                Spacer(Modifier.height(4.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.VerifiedUser,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = "Unified signing key matched (${AppSigningInfoHelper.formatShortFingerprint(rel.signingCertSha256)})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            }
                             Spacer(Modifier.height(6.dp))
                             Text(
                                 text = "APK Location: ${rel.preferredDownloadUrl}",
@@ -515,6 +643,69 @@ fun SettingsScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("Open GitHub Releases Page")
                             }
+                        }
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outline)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { installHelpExpanded = !installHelpExpanded }
+                        .testTag("settings_install_help_toggle"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.HelpOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.install_help_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                    Icon(
+                        imageVector = if (installHelpExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = if (installHelpExpanded) "Hide install help" else "Show install help",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                AnimatedVisibility(visible = installHelpExpanded) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "1. Upgrading from an older temporary-key GitHub build (one-time): Uninstall the old app once, then install the new APK. All future GitHub Releases and AI Studio APKs use one locked signing key and will update directly without uninstalling.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "2. Google Play Protect warning: Tap \"More details\" → \"Install anyway\" when installing self-distributed GitHub APKs.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "3. Storage & version check: Keep at least 150 MB free and confirm the downloaded release is newer than v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

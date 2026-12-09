@@ -39,4 +39,8 @@
     <string name="action_save_and_check">Save &amp; Check</string>
     <string name="update_banner_title">Update %1$s Available</string>
     <string name="update_banner_subtitle">New GitHub release ready to download</string>
+    <string name="signing_compatible_badge">Direct in-place upgrade verified (same signing key)</string>
+    <string name="signing_mismatch_title">One-time signing key switch required</string>
+    <string name="signing_mismatch_body">Your installed app uses an older temporary signing key. Uninstall this old build once, then install the new APK. Every future GitHub or AI Studio update will install directly without uninstalling.</string>
+    <string name="install_help_title">Install help / &quot;App not installed&quot; fix</string>
 </resources>
