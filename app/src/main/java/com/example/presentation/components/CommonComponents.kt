@@ -57,6 +57,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -306,10 +307,24 @@ fun PartialAccessBanner(
 @Composable
 fun UpdateAvailableBanner(
     release: GitHubReleaseInfo,
+    downloadState: com.example.domain.model.UpdateDownloadState = com.example.domain.model.UpdateDownloadState.Idle,
     onDownloadClick: () -> Unit,
+    onCancelDownloadClick: () -> Unit = {},
+    onInstallReadyClick: () -> Unit = {},
     onDismissClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isThisDownloading = downloadState is com.example.domain.model.UpdateDownloadState.Downloading &&
+        downloadState.tagName == release.tagName
+    val isThisVerifying = downloadState is com.example.domain.model.UpdateDownloadState.Verifying &&
+        downloadState.tagName == release.tagName
+    val isThisPermRequired = downloadState is com.example.domain.model.UpdateDownloadState.PermissionRequired &&
+        downloadState.tagName == release.tagName
+    val isThisReady = downloadState is com.example.domain.model.UpdateDownloadState.ReadyToInstall &&
+        downloadState.tagName == release.tagName
+    val thisError = (downloadState as? com.example.domain.model.UpdateDownloadState.Error)
+        ?.takeIf { it.tagName == release.tagName }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -318,70 +333,156 @@ fun UpdateAvailableBanner(
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
     ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.SystemUpdateAlt,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.update_banner_title, release.tagName),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SystemUpdateAlt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
                 )
-                val subtitle = when (release.signingCompatibility) {
-                    com.example.domain.model.SigningCompatibility.MISMATCH ->
-                        "Legacy key switch: uninstall old build once before installing"
-                    com.example.domain.model.SigningCompatibility.COMPATIBLE -> {
-                        val sizePart = if (release.apkSizeBytes > 0L) {
-                            " • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
-                        } else ""
-                        "Direct upgrade verified$sizePart"
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            isThisDownloading -> "Downloading ${release.tagName}…"
+                            isThisVerifying -> "Verifying ${release.tagName} APK…"
+                            isThisReady -> "${release.tagName} ready to install"
+                            isThisPermRequired -> "Allow app installs to update"
+                            else -> stringResource(R.string.update_banner_title, release.tagName)
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val subtitle = when {
+                        isThisDownloading -> {
+                            val d = downloadState as com.example.domain.model.UpdateDownloadState.Downloading
+                            val dlText = com.example.presentation.util.FormatUtils.formatBytes(d.downloadedBytes)
+                            if (d.totalBytes > 0L) {
+                                val pct = (d.progress * 100f).toInt().coerceIn(0, 100)
+                                val totText = com.example.presentation.util.FormatUtils.formatBytes(d.totalBytes)
+                                "$pct% • $dlText / $totText"
+                            } else {
+                                "$dlText downloaded…"
+                            }
+                        }
+                        isThisVerifying -> "Checking package integrity before install…"
+                        isThisPermRequired -> "Grant 'Install unknown apps' once — update resumes automatically"
+                        isThisReady -> "Tap Install to open Android's system update dialog"
+                        thisError != null -> thisError.message
+                        release.signingCompatibility == com.example.domain.model.SigningCompatibility.MISMATCH ->
+                            "Legacy key switch: uninstall old build once before installing"
+                        release.signingCompatibility == com.example.domain.model.SigningCompatibility.COMPATIBLE -> {
+                            val sizePart = if (release.apkSizeBytes > 0L) {
+                                " • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
+                            } else ""
+                            "Direct in-app update ready$sizePart"
+                        }
+                        else -> {
+                            if (!release.apkFileName.isNullOrBlank() && release.apkSizeBytes > 0L) {
+                                "${release.apkFileName} • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
+                            } else if (!release.apkFileName.isNullOrBlank()) {
+                                release.apkFileName
+                            } else {
+                                stringResource(R.string.update_banner_subtitle)
+                            }
+                        }
                     }
-                    com.example.domain.model.SigningCompatibility.UNKNOWN -> {
-                        if (!release.apkFileName.isNullOrBlank() && release.apkSizeBytes > 0L) {
-                            "${release.apkFileName} • ${com.example.presentation.util.FormatUtils.formatBytes(release.apkSizeBytes)}"
-                        } else if (!release.apkFileName.isNullOrBlank()) {
-                            release.apkFileName
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (thisError != null || release.signingCompatibility == com.example.domain.model.SigningCompatibility.MISMATCH) {
+                            MaterialTheme.colorScheme.error
                         } else {
-                            stringResource(R.string.update_banner_subtitle)
+                            MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                when {
+                    isThisDownloading -> {
+                        TextButton(
+                            onClick = onCancelDownloadClick,
+                            modifier = Modifier.testTag("home_cancel_update_button")
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                    isThisVerifying -> Unit
+                    isThisPermRequired -> {
+                        FilledTonalButton(
+                            onClick = onInstallReadyClick,
+                            modifier = Modifier.testTag("home_allow_install_button")
+                        ) {
+                            Text("Allow")
+                        }
+                    }
+                    isThisReady -> {
+                        FilledTonalButton(
+                            onClick = onInstallReadyClick,
+                            modifier = Modifier.testTag("home_install_update_button")
+                        ) {
+                            Text("Install")
+                        }
+                    }
+                    else -> {
+                        FilledTonalButton(
+                            onClick = onDownloadClick,
+                            modifier = Modifier.testTag("home_download_update_button")
+                        ) {
+                            Text(if (thisError != null) "Retry" else "Update")
                         }
                     }
                 }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (release.signingCompatibility == com.example.domain.model.SigningCompatibility.MISMATCH) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+
+                if (!isThisDownloading && !isThisVerifying) {
+                    IconButton(
+                        onClick = onDismissClick,
+                        modifier = Modifier.testTag("home_dismiss_update_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.cd_dismiss_update),
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
             }
-            FilledTonalButton(
-                onClick = onDownloadClick,
-                modifier = Modifier.testTag("home_download_update_button")
-            ) {
-                Text("Download")
-            }
-            IconButton(
-                onClick = onDismissClick,
-                modifier = Modifier.testTag("home_dismiss_update_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = stringResource(R.string.cd_dismiss_update),
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+
+            if (isThisDownloading) {
+                val d = downloadState as com.example.domain.model.UpdateDownloadState.Downloading
+                if (d.progress >= 0f) {
+                    LinearProgressIndicator(
+                        progress = { d.progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                }
+            } else if (isThisVerifying) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp))
                 )
             }
         }

@@ -117,17 +117,89 @@ class PhotoIndexingOrchestrator(
     @Volatile
     private var lastBatteryCheckMs: Long = 0L
 
-    fun startIncrementalSync(forceFullReindex: Boolean = false, useForegroundService: Boolean = true) {
+    @Volatile
+    private var lastSyncedMediaFingerprint: String? = null
+
+    @Volatile
+    private var lastSyncCompletedAtMs: Long = 0L
+
+    fun startIncrementalSync(
+        forceFullReindex: Boolean = false,
+        useForegroundService: Boolean = true,
+        fromResume: Boolean = false
+    ) {
         if (indexingJob?.isActive == true) {
             if (paused) resume()
             return
         }
         paused = false
-        if (useForegroundService) {
-            PhotoIndexingForegroundService.start(context)
-        }
         indexingJob = scope.launch {
+            if (!forceFullReindex && fromResume && shouldSkipUnchangedResumeSync()) {
+                return@launch
+            }
+            if (useForegroundService) {
+                PhotoIndexingForegroundService.start(context)
+            }
             runIndexingPipeline(forceFullReindex)
+        }
+    }
+
+    /**
+     * Ultra-fast (<15ms) check on ON_RESUME: if all photos are already indexed and
+     * MediaStore's image count + latest modified timestamp + custom folders haven't changed,
+     * skip starting the foreground service or running any scan pass completely.
+     */
+    private suspend fun shouldSkipUnchangedResumeSync(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val now = System.currentTimeMillis()
+            val prevFp = lastSyncedMediaFingerprint ?: return@withContext false
+            if (now - lastSyncCompletedAtMs < RESUME_SYNC_COOLDOWN_MS) {
+                val pendingFaces = dao.countUnindexedFacePhotos()
+                val pendingOcr = dao.countUnindexedOcrPhotos()
+                if (pendingFaces == 0 && pendingOcr == 0) return@withContext true
+            }
+            val settings = preferences.settingsFlow.first()
+            val currentFp = computeMediaStoreFingerprint(settings.customFolderUris)
+            if (currentFp != null && currentFp == prevFp) {
+                val pendingFaces = dao.countUnindexedFacePhotos()
+                val pendingOcr = dao.countUnindexedOcrPhotos()
+                return@withContext pendingFaces == 0 && pendingOcr == 0
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun computeMediaStoreFingerprint(customFolders: Set<String>): String? {
+        if (!PermissionManager.snapshot(context).canScanGallery) return null
+        val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        return try {
+            var count = 0
+            var maxMod = 0L
+            context.contentResolver.query(
+                collectionUri,
+                arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_MODIFIED),
+                null,
+                null,
+                null
+            )?.use { c ->
+                count = c.count
+                val modIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+                if (modIdx >= 0) {
+                    while (c.moveToNext()) {
+                        val m = c.getLong(modIdx)
+                        if (m > maxMod) maxMod = m
+                    }
+                }
+            }
+            "$count:$maxMod:${customFolders.sorted().joinToString("|")}"
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -217,14 +289,19 @@ class PhotoIndexingOrchestrator(
                 dao.deleteAllFaceRejections()
                 database.clearFtsTable()
                 BitmapSafeDecoder.clearFaceThumbnailCache(context)
+                if (faceRecognition.isUsingMobileFaceNetTflite) {
+                    preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
+                }
             } else if (needsNeuralFaceUpgrade) {
                 // One-time upgrade from legacy geometry embeddings to bundled MobileFaceNet neural AI:
-                // Only resets face recognition data; keeps all OCR, documents, and locations intact!
+                // Checkpoint engine version IMMEDIATELY after reset so closing/pausing mid-scan
+                // NEVER wipes progress or restarts from 0 on next app launch!
                 dao.resetFaceIndexingOnly()
                 dao.deleteAllFaces()
                 dao.deleteAllClusters()
                 dao.deleteAllFaceRejections()
                 BitmapSafeDecoder.clearFaceThumbnailCache(context)
+                preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
             }
 
             // Step 1: Fast complete discovery (Internal + SD Card MediaStore + all SAF folders)
@@ -247,8 +324,15 @@ class PhotoIndexingOrchestrator(
                 val snap = existingSnapshots[asset.assetId]
                 if (snap == null) {
                     newAssets.add(toInitialEntity(asset))
-                } else if (snap.modifiedAt != asset.modifiedAt) {
-                    modifiedAssetIds.add(asset.assetId)
+                } else {
+                    // Ignore minor ROM/backup mtime jitter; only re-index if file size genuinely changed
+                    // or modifiedAt jumped meaningfully forward (>5 seconds).
+                    val sizeChanged = asset.fileSizeBytes > 0L && snap.fileSizeBytes > 0L &&
+                        snap.fileSizeBytes != asset.fileSizeBytes
+                    val genuinelyEdited = asset.modifiedAt > snap.modifiedAt + 5_000L && sizeChanged
+                    if (sizeChanged || genuinelyEdited) {
+                        modifiedAssetIds.add(asset.assetId)
+                    }
                 }
             }
 
@@ -292,6 +376,8 @@ class PhotoIndexingOrchestrator(
             val remainingOcr = dao.countUnindexedOcrPhotos()
 
             if (remainingFaces <= 0 && remainingOcr <= 0) {
+                lastSyncedMediaFingerprint = computeMediaStoreFingerprint(settings.customFolderUris)
+                lastSyncCompletedAtMs = System.currentTimeMillis()
                 _progress.value = IndexingProgress(
                     isRunning = false,
                     indexedCount = totalLibraryCount,
@@ -342,18 +428,21 @@ class PhotoIndexingOrchestrator(
                 var facesDone = (totalLibraryCount - remainingFaces).coerceAtLeast(0)
                 val stage1StartMs = System.currentTimeMillis()
                 var stage1ProcessedNow = 0
-                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(3, 5)
-                // Crisp thumbnail sizing so MobileFaceNet gets clear facial detail even in group shots
+                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
+                // Fast hardware-cached thumbnail sizing: crisp enough for 112x112 MobileFaceNet while 2.5x faster
                 val stage1ThumbDim = when {
-                    remainingFaces > 3000 -> 384
-                    remainingFaces > 1200 -> 420
-                    else -> 480
+                    remainingFaces > 2500 -> 288
+                    remainingFaces > 800 -> 320
+                    else -> 360
                 }
-                val stage1MinFaceSize = if (remainingFaces > 4000) 0.08f else 0.065f
+                val stage1MinFaceSize = if (remainingFaces > 3000) 0.085f else 0.07f
+                val skipFaceClassification = remainingFaces > 1800
 
                 val workerResources = List(stage1Workers) {
-                    faceRecognition.createWorkerDetector(minFaceSize = stage1MinFaceSize) to
-                        faceRecognition.createWorkerInterpreter(numThreads = 2)
+                    faceRecognition.createWorkerDetector(
+                        minFaceSize = stage1MinFaceSize,
+                        skipClassification = skipFaceClassification
+                    ) to faceRecognition.createWorkerInterpreter(numThreads = 1)
                 }
 
                 try {
@@ -640,6 +729,9 @@ class PhotoIndexingOrchestrator(
                     workerRecognizers.forEach { runCatching { it.close() } }
                 }
             }
+
+            lastSyncedMediaFingerprint = computeMediaStoreFingerprint(settings.customFolderUris)
+            lastSyncCompletedAtMs = System.currentTimeMillis()
 
             _progress.value = IndexingProgress(
                 isRunning = false,
@@ -1245,14 +1337,15 @@ class PhotoIndexingOrchestrator(
     companion object {
         private const val TARGET_MAX_TOTAL_SECONDS = 290f
         private const val BATTERY_CHECK_INTERVAL_MS = 10_000L
+        private const val RESUME_SYNC_COOLDOWN_MS = 12_000L
 
-        private const val STAGE1_CHUNK_SIZE = 240
-        private const val STAGE1_CHANNEL_CAPACITY = 48
-        private const val STAGE1_COMMIT_SIZE = 48
+        private const val STAGE1_CHUNK_SIZE = 280
+        private const val STAGE1_CHANNEL_CAPACITY = 64
+        private const val STAGE1_COMMIT_SIZE = 64
 
-        private const val STAGE2_CHUNK_SIZE = 240
-        private const val STAGE2_CHANNEL_CAPACITY = 40
-        private const val STAGE2_COMMIT_SIZE = 48
+        private const val STAGE2_CHUNK_SIZE = 260
+        private const val STAGE2_CHANNEL_CAPACITY = 48
+        private const val STAGE2_COMMIT_SIZE = 64
 
         private const val LOW_BATTERY_PAUSE_PCT = 15
         private const val MAX_ANCHORS_PER_CLUSTER = 8

@@ -56,6 +56,7 @@ import com.example.presentation.navigation.HomeSearchRoute
 import com.example.presentation.navigation.OnboardingRoute
 import com.example.presentation.navigation.PeopleRoute
 import com.example.presentation.navigation.PhotoDetailRoute
+import com.example.presentation.navigation.PhotoStudioRoute
 import com.example.presentation.navigation.PlacesRoute
 import com.example.presentation.navigation.SettingsRoute
 import com.example.presentation.screens.AdvancedFilterBottomSheet
@@ -65,6 +66,7 @@ import com.example.presentation.screens.HomeSearchScreen
 import com.example.presentation.screens.OnboardingScreen
 import com.example.presentation.screens.PeopleScreen
 import com.example.presentation.screens.PhotoDetailScreen
+import com.example.presentation.screens.PhotoStudioScreen
 import com.example.presentation.screens.PlacesHubScreen
 import com.example.presentation.screens.SettingsScreen
 import com.example.presentation.viewmodel.SmartPhotoViewModel
@@ -111,6 +113,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val visualSearchBusy by viewModel.visualSearchBusy.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -128,6 +131,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshPermissions(autoSyncIfGranted = settings.onboardingCompleted)
+        viewModel.resumePendingUpdateInstallIfPermitted()
     }
 
     SmartPhotoFinderTheme(themeMode = settings.themeMode) {
@@ -326,6 +330,10 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onRejectFaceMatch = viewModel::rejectFaceMatch,
                                     onSkipFaceCandidate = viewModel::skipFaceCandidate,
                                     availableUpdate = availableUpdate,
+                                    updateDownloadState = updateDownloadState,
+                                    onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
+                                    onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                                    onInstallReadyUpdate = viewModel::installReadyUpdate,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                     onShowMessage = viewModel::showMessage
                                 )
@@ -419,6 +427,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     isUsingTfliteMobileFaceNet = viewModel.isUsingTfliteMobileFaceNet,
                                     installedSigningCertSha256 = viewModel.installedSigningCertSha256,
                                     updateState = updateState,
+                                    updateDownloadState = updateDownloadState,
                                     onBack = { navController.popBackStack() },
                                     onSyncNow = {
                                         viewModel.startIncrementalSync(forceFullReindex = false)
@@ -436,6 +445,9 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onRemoveCustomFolder = viewModel::removeCustomFolder,
                                     onSaveGitHubRepoAndCheck = viewModel::saveGitHubRepoAndCheck,
                                     onCheckForUpdatesNow = viewModel::checkForUpdatesNow,
+                                    onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
+                                    onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                                    onInstallReadyUpdate = viewModel::installReadyUpdate,
                                     onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
                                     onShowMessage = viewModel::showMessage
                                 )
@@ -476,7 +488,22 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onSplitFaceToNewCluster = viewModel::splitFaceToNewCluster,
                                     onLoadContacts = viewModel::loadContacts,
                                     onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
+                                    onOpenPhotoStudio = { id -> navController.navigate(PhotoStudioRoute(id)) },
                                     onDeletePhoto = { id -> viewModel.deletePhotosFromIndex(listOf(id)) },
+                                    onShowMessage = viewModel::showMessage
+                                )
+                            }
+
+                            composable<PhotoStudioRoute> { entry ->
+                                val route = entry.toRoute<PhotoStudioRoute>()
+                                val photo by viewModel.observePhoto(route.photoId).collectAsStateWithLifecycle(initialValue = null)
+                                PhotoStudioScreen(
+                                    photo = photo,
+                                    onBack = { navController.popBackStack() },
+                                    onSavedHdCopy = { saved ->
+                                        viewModel.registerSavedStudioCopy(saved)
+                                        navController.popBackStack()
+                                    },
                                     onShowMessage = viewModel::showMessage
                                 )
                             }

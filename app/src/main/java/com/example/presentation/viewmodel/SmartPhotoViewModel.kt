@@ -15,10 +15,13 @@ import com.example.data.permissions.PermissionSnapshot
 import com.example.data.repository.FaceMatchCandidate
 import com.example.data.repository.SimilarClusterSuggestion
 import com.example.data.repository.SmartPhotoRepository
+import com.example.data.studio.SavedStudioPhoto
 import com.example.data.update.GitHubUpdateChecker
+import com.example.data.update.InAppApkUpdater
 import com.example.domain.model.AppSettings
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.FaceFilterMode
+import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.LocationFilterMode
 import com.example.domain.model.PhotoCategory
@@ -26,8 +29,11 @@ import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.UpdateCheckState
+import com.example.domain.model.UpdateDownloadState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import java.io.File
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,6 +41,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -169,14 +176,26 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
     val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
 
+    private val apkUpdater = InAppApkUpdater()
+    private var updateDownloadJob: Job? = null
+    private val _updateDownloadState = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
+    val updateDownloadState: StateFlow<UpdateDownloadState> = _updateDownloadState.asStateFlow()
+
     private var hasCheckedUpdatesOnLaunch: Boolean = false
 
     init {
         viewModelScope.launch {
-            repository.faceClusters
-                .debounce(450L)
-                .collect {
-                    _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            combine(
+                repository.faceClusters,
+                repository.indexingProgress.map { it.isRunning }.distinctUntilChanged()
+            ) { _, isRunning -> isRunning }
+                .debounce(550L)
+                .collect { isRunning ->
+                    // Never compete with active scanning for CPU/SQLite bandwidth
+                    if (!isRunning) {
+                        repository.autoMergeHighConfidenceMatches()
+                        _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+                    }
                 }
         }
     }
@@ -185,7 +204,10 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         val snap = PermissionManager.snapshot(getApplication())
         _permissions.value = snap
         if (autoSyncIfGranted && snap.canScanGallery) {
-            repository.indexer.startIncrementalSync(forceFullReindex = false)
+            repository.indexer.startIncrementalSync(
+                forceFullReindex = false,
+                fromResume = true
+            )
         }
     }
 
@@ -212,6 +234,14 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         if (uris.isEmpty()) return
         repository.indexer.importPickedUris(uris)
         showMessage("Importing ${uris.size} photo(s) for offline indexing…")
+    }
+
+    fun registerSavedStudioCopy(saved: SavedStudioPhoto) {
+        val uri = runCatching { Uri.parse(saved.uriString) }.getOrNull()
+        if (uri != null) {
+            repository.indexer.importPickedUris(listOf(uri))
+        }
+        showMessage("Saved HD copy to Pictures/SmartPhoto Studio (Original safe)")
     }
 
     fun addCustomFolder(treeUri: Uri) {
@@ -545,17 +575,19 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun renameCluster(clusterId: Long, newName: String) {
         viewModelScope.launch {
-            repository.renameCluster(clusterId, newName)
+            val autoMerged = repository.renameCluster(clusterId, newName)
             _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
-            showMessage("Saved name: $newName")
+            val suffix = if (autoMerged > 0) " · Auto-matched +$autoMerged clear photos" else ""
+            showMessage("Saved name: $newName$suffix")
         }
     }
 
     fun linkClusterToContact(clusterId: Long, contact: DeviceContact) {
         viewModelScope.launch {
-            repository.linkClusterToContact(clusterId, contact)
+            val autoMerged = repository.linkClusterToContact(clusterId, contact)
             _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
-            showMessage("Linked to ${contact.name}")
+            val suffix = if (autoMerged > 0) " · Auto-matched +$autoMerged photos" else ""
+            showMessage("Linked to ${contact.name}$suffix")
         }
     }
 
@@ -735,6 +767,118 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun dismissUpdateBanner(tagName: String) {
         viewModelScope.launch { repository.setDismissedUpdateTag(tagName) }
+    }
+
+    fun downloadAndInstallUpdate(release: GitHubReleaseInfo) {
+        val existing = _updateDownloadState.value
+        if (existing is UpdateDownloadState.Downloading && existing.tagName == release.tagName) {
+            return
+        }
+        if (existing is UpdateDownloadState.ReadyToInstall && existing.tagName == release.tagName) {
+            val file = File(existing.apkFilePath)
+            if (file.exists() && file.length() > 100_000L) {
+                installReadyUpdate()
+                return
+            }
+        }
+        if (existing is UpdateDownloadState.PermissionRequired && existing.tagName == release.tagName) {
+            val file = File(existing.apkFilePath)
+            if (file.exists() && file.length() > 100_000L) {
+                installReadyUpdate()
+                return
+            }
+        }
+
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _updateDownloadState.value = UpdateDownloadState.Downloading(
+                tagName = release.tagName,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes
+            )
+            val outcome = apkUpdater.downloadReleaseApk(
+                context = getApplication(),
+                release = release,
+                onProgress = { state -> _updateDownloadState.value = state }
+            )
+            when (outcome) {
+                is InAppApkUpdater.DownloadOutcome.Ready -> {
+                    val app = getApplication<Application>()
+                    if (InAppApkUpdater.canRequestPackageInstalls(app)) {
+                        _updateDownloadState.value = UpdateDownloadState.ReadyToInstall(
+                            tagName = release.tagName,
+                            apkFilePath = outcome.apkFile.absolutePath
+                        )
+                        val launched = InAppApkUpdater.launchSystemApkInstaller(app, outcome.apkFile)
+                        if (!launched) {
+                            showMessage("APK downloaded — tap Install Now to start updating")
+                        }
+                    } else {
+                        _updateDownloadState.value = UpdateDownloadState.PermissionRequired(
+                            tagName = release.tagName,
+                            apkFilePath = outcome.apkFile.absolutePath
+                        )
+                        showMessage("Enable 'Install unknown apps' once to install ${release.tagName}")
+                        InAppApkUpdater.openUnknownSourcesSettings(app)
+                    }
+                }
+                is InAppApkUpdater.DownloadOutcome.Failed -> {
+                    _updateDownloadState.value = UpdateDownloadState.Error(
+                        tagName = release.tagName,
+                        message = outcome.message
+                    )
+                    showMessage(outcome.message)
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _updateDownloadState.value = UpdateDownloadState.Idle
+        showMessage("Update download cancelled")
+    }
+
+    fun installReadyUpdate() {
+        val state = _updateDownloadState.value
+        val (tagName, apkPath) = when (state) {
+            is UpdateDownloadState.ReadyToInstall -> state.tagName to state.apkFilePath
+            is UpdateDownloadState.PermissionRequired -> state.tagName to state.apkFilePath
+            else -> return
+        }
+        val app = getApplication<Application>()
+        val apkFile = File(apkPath)
+        if (!apkFile.exists()) {
+            _updateDownloadState.value = UpdateDownloadState.Idle
+            showMessage("Downloaded update file expired — please download again")
+            return
+        }
+        if (!InAppApkUpdater.canRequestPackageInstalls(app)) {
+            _updateDownloadState.value = UpdateDownloadState.PermissionRequired(tagName, apkPath)
+            showMessage("Enable 'Install unknown apps' for SmartPhoto Finder")
+            InAppApkUpdater.openUnknownSourcesSettings(app)
+            return
+        }
+        _updateDownloadState.value = UpdateDownloadState.ReadyToInstall(tagName, apkPath)
+        val launched = InAppApkUpdater.launchSystemApkInstaller(app, apkFile)
+        if (!launched) {
+            showMessage("Unable to open system installer. Try installing from Settings.")
+        }
+    }
+
+    fun resumePendingUpdateInstallIfPermitted() {
+        val state = _updateDownloadState.value
+        if (state !is UpdateDownloadState.PermissionRequired) return
+        val app = getApplication<Application>()
+        if (!InAppApkUpdater.canRequestPackageInstalls(app)) return
+        val apkFile = File(state.apkFilePath)
+        if (!apkFile.exists()) {
+            _updateDownloadState.value = UpdateDownloadState.Idle
+            return
+        }
+        _updateDownloadState.value = UpdateDownloadState.ReadyToInstall(state.tagName, state.apkFilePath)
+        InAppApkUpdater.launchSystemApkInstaller(app, apkFile)
     }
 
     fun showMessage(msg: String) {

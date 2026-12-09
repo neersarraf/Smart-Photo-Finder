@@ -36,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -108,6 +109,7 @@ fun PhotoDetailScreen(
     onSplitFaceToNewCluster: (Long, String, String) -> Unit = { _, _, _ -> },
     onLoadContacts: (String) -> Unit,
     onRefreshPermissions: () -> Unit,
+    onOpenPhotoStudio: (Long) -> Unit = {},
     onDeletePhoto: (Long) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -365,6 +367,33 @@ fun PhotoDetailScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .heightIn(min = 40.dp)
+                    .clickable { onOpenPhotoStudio(photo.id) }
+                    .testTag("detail_open_studio_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = stringResource(R.string.cd_enhance_photo),
+                        tint = MaterialTheme.colorScheme.onSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Studio",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondary
+                    )
+                }
+            }
             IconButton(
                 onClick = { MediaActionHelper.sharePhoto(context, Uri.parse(photo.contentUri)) },
                 modifier = Modifier.testTag("detail_share_button")

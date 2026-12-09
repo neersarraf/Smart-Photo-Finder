@@ -43,6 +43,7 @@ googleid = "1.1.1"
 mlkitFaceDetection = "16.1.7"
 mlkitTextRecognition = "16.0.1"
 mlkitImageLabeling = "17.0.9"
+mlkitSegmentationSelfie = "16.0.0-beta6"
 exifinterface = "1.3.7"
 documentfile = "1.0.1"
 tensorflowLite = "2.16.1"
@@ -105,6 +106,7 @@ googleid = { group = "com.google.android.libraries.identity.googleid", name = "g
 mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-image-labeling = { group = "com.google.mlkit", name = "image-labeling", version.ref = "mlkitImageLabeling" }
+mlkit-segmentation-selfie = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlkitSegmentationSelfie" }
 androidx-exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifinterface" }
 androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "documentfile" }
 tensorflow-lite = { group = "org.tensorflow", name = "tensorflow-lite", version.ref = "tensorflowLite" }

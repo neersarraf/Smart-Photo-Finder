@@ -57,6 +57,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,9 +78,11 @@ import com.example.data.permissions.PermissionSnapshot
 import com.example.data.permissions.PhotoAccessLevel
 import com.example.data.update.AppSigningInfoHelper
 import com.example.domain.model.AppSettings
+import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.SigningCompatibility
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.UpdateCheckState
+import com.example.domain.model.UpdateDownloadState
 import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.PrivacyAssuranceChip
 import com.example.presentation.util.FormatUtils
@@ -96,6 +99,7 @@ fun SettingsScreen(
     isUsingTfliteMobileFaceNet: Boolean,
     installedSigningCertSha256: String?,
     updateState: UpdateCheckState,
+    updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
     onBack: () -> Unit,
     onSyncNow: () -> Unit,
     onFullReindex: () -> Unit,
@@ -107,6 +111,9 @@ fun SettingsScreen(
     onRemoveCustomFolder: (String) -> Unit,
     onSaveGitHubRepoAndCheck: (String) -> Unit,
     onCheckForUpdatesNow: () -> Unit,
+    onDownloadAndInstallUpdate: (GitHubReleaseInfo) -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallReadyUpdate: () -> Unit = {},
     onAutoCheckUpdatesChange: (Boolean) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -457,23 +464,117 @@ fun SettingsScreen(
                                     }
                                 }
                                 Spacer(Modifier.height(10.dp))
-                                Button(
-                                    onClick = {
-                                        val opened = MediaActionHelper.openVerifiedGitHubUrl(
-                                            context,
-                                            rel.preferredDownloadUrl
-                                        )
-                                        if (!opened) {
-                                            onShowMessage("No browser found to open GitHub Releases")
+                                val dlState = updateDownloadState
+                                val isDownloadingThis = dlState is UpdateDownloadState.Downloading && dlState.tagName == rel.tagName
+                                val isVerifyingThis = dlState is UpdateDownloadState.Verifying && dlState.tagName == rel.tagName
+                                val isPermReqThis = dlState is UpdateDownloadState.PermissionRequired && dlState.tagName == rel.tagName
+                                val isReadyThis = dlState is UpdateDownloadState.ReadyToInstall && dlState.tagName == rel.tagName
+                                val errThis = (dlState as? UpdateDownloadState.Error)?.takeIf { it.tagName == rel.tagName }
+
+                                when {
+                                    isDownloadingThis -> {
+                                        val d = dlState as UpdateDownloadState.Downloading
+                                        val pct = if (d.progress >= 0f) (d.progress * 100f).toInt().coerceIn(0, 100) else -1
+                                        val dlText = FormatUtils.formatBytes(d.downloadedBytes)
+                                        val totalText = if (d.totalBytes > 0L) FormatUtils.formatBytes(d.totalBytes) else ""
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (pct >= 0) "Downloading $pct% ($dlText / $totalText)" else "Downloading $dlText…",
+                                                style = MonoMetricStyle,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                            TextButton(
+                                                onClick = onCancelUpdateDownload,
+                                                modifier = Modifier.testTag("settings_cancel_download_button")
+                                            ) {
+                                                Text("Cancel")
+                                            }
                                         }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_download_update_button")
-                                ) {
-                                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Download APK (${rel.tagName})")
+                                        if (d.progress >= 0f) {
+                                            androidx.compose.material3.LinearProgressIndicator(
+                                                progress = { d.progress },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                            )
+                                        } else {
+                                            androidx.compose.material3.LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                            )
+                                        }
+                                    }
+                                    isVerifyingThis -> {
+                                        Text(
+                                            text = "Verifying APK package integrity…",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        androidx.compose.material3.LinearProgressIndicator(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                        )
+                                    }
+                                    isPermReqThis -> {
+                                        Text(
+                                            text = "APK downloaded! Allow 'Install unknown apps' once to finish updating.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        Button(
+                                            onClick = onInstallReadyUpdate,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_allow_install_button")
+                                        ) {
+                                            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Allow Unknown Apps & Install")
+                                        }
+                                    }
+                                    isReadyThis -> {
+                                        Button(
+                                            onClick = onInstallReadyUpdate,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_install_update_button")
+                                        ) {
+                                            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Install Update (${rel.tagName})")
+                                        }
+                                    }
+                                    else -> {
+                                        if (errThis != null) {
+                                            Text(
+                                                text = errThis.message,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                        }
+                                        Button(
+                                            onClick = { onDownloadAndInstallUpdate(rel) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_download_update_button")
+                                        ) {
+                                            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                if (errThis != null) "Retry In-App Download (${rel.tagName})"
+                                                else "Download & Install (${rel.tagName})"
+                                            )
+                                        }
+                                    }
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Row(

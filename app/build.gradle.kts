@@ -145,6 +145,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   implementation(libs.mlkit.face.detection)
   implementation(libs.mlkit.image.labeling)
+  implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.text.recognition)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

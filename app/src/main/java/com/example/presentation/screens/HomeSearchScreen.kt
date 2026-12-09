@@ -172,6 +172,10 @@ fun HomeSearchScreen(
     onRejectFaceMatch: (FaceMatchCandidate) -> Unit = {},
     onSkipFaceCandidate: (FaceMatchCandidate) -> Unit = {},
     availableUpdate: GitHubReleaseInfo? = null,
+    updateDownloadState: com.example.domain.model.UpdateDownloadState = com.example.domain.model.UpdateDownloadState.Idle,
+    onDownloadAndInstallUpdate: (GitHubReleaseInfo) -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallReadyUpdate: () -> Unit = {},
     onDismissUpdateBanner: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
 ) {
@@ -739,16 +743,14 @@ fun HomeSearchScreen(
             }
         }
 
-        // Optional GitHub Release Update Banner
+        // Optional GitHub Release Update Banner (In-App Download & Install)
         if (availableUpdate != null) {
             UpdateAvailableBanner(
                 release = availableUpdate,
-                onDownloadClick = {
-                    val opened = MediaActionHelper.openVerifiedGitHubUrl(context, availableUpdate.preferredDownloadUrl)
-                    if (!opened) {
-                        onShowMessage("No browser found to open GitHub Releases")
-                    }
-                },
+                downloadState = updateDownloadState,
+                onDownloadClick = { onDownloadAndInstallUpdate(availableUpdate) },
+                onCancelDownloadClick = onCancelUpdateDownload,
+                onInstallReadyClick = onInstallReadyUpdate,
                 onDismissClick = { onDismissUpdateBanner(availableUpdate.tagName) },
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )

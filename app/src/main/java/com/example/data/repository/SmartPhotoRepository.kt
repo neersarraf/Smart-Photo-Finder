@@ -118,15 +118,16 @@ class SmartPhotoRepository(
         dao.pruneEmptyClusters()
     }
 
-    suspend fun renameCluster(clusterId: Long, newName: String) {
+    suspend fun renameCluster(clusterId: Long, newName: String): Int {
         val trimmed = newName.trim()
-        if (trimmed.isNotEmpty()) {
-            dao.renameCluster(clusterId, trimmed)
-        }
+        if (trimmed.isEmpty()) return 0
+        dao.renameCluster(clusterId, trimmed)
+        return autoMergeHighConfidenceMatches(targetClusterId = clusterId)
     }
 
-    suspend fun linkClusterToContact(clusterId: Long, contact: DeviceContact) {
+    suspend fun linkClusterToContact(clusterId: Long, contact: DeviceContact): Int {
         dao.linkClusterToContact(clusterId, contact.id, contact.name)
+        return autoMergeHighConfidenceMatches(targetClusterId = clusterId)
     }
 
     suspend fun setClusterPinned(clusterId: Long, pinned: Boolean) {
@@ -207,15 +208,149 @@ class SmartPhotoRepository(
     }
 
     /**
-     * Computes borderline face match candidates for named people (or a specific person) using
-     * multi-prototype neural similarity against unnamed clusters, filtering out user rejections.
+     * Silently auto-merges high-confidence (>=85%) matches without asking the user:
+     * 1) Pulls unnamed faces whose multi-prototype similarity to a named person is >= 0.85f
+     * 2) Merges duplicate unnamed clusters whose centroid similarity is >= 0.85f
+     * Always respects user rejections and never merges two differently named people.
+     */
+    suspend fun autoMergeHighConfidenceMatches(
+        targetClusterId: Long? = null,
+        autoMergeThreshold: Float = AUTO_MERGE_HIGH_CONFIDENCE
+    ): Int = withContext(Dispatchers.Default) {
+        val allClusters = dao.getAllFaceClusters().filter { !it.isHidden && it.photoCount > 0 }
+        if (allClusters.size < 2) return@withContext 0
+        val clusterById = allClusters.associateBy { it.id }
+
+        val namedTargets = if (targetClusterId != null) {
+            listOfNotNull(clusterById[targetClusterId])
+        } else {
+            allClusters.filter { !it.displayName.startsWith("Person ") || !it.contactName.isNullOrBlank() }
+        }
+
+        val allFaces = dao.getAllFacesWithPhotoMeta()
+        val rejectedPairs = dao.getAllFaceRejections()
+            .map { "${it.faceId}_${it.clusterId}" }
+            .toHashSet()
+
+        val affectedClusterIds = mutableSetOf<Long>()
+        var mergedFacesCount = 0
+
+        // Pass 1: Silently pull >=85% matching unnamed faces into named people
+        if (namedTargets.isNotEmpty() && allFaces.isNotEmpty()) {
+            val facesByCluster = allFaces.groupBy { it.clusterId }
+            val targetPrototypes = namedTargets.associate { cluster ->
+                val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
+                val anchors = mutableListOf(centroid)
+                val clusterFaces = facesByCluster[cluster.id].orEmpty()
+                    .sortedByDescending { if (it.userConfirmed) 2 else 1 }
+                for (f in clusterFaces) {
+                    if (anchors.size >= 9) break
+                    val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
+                    if (f.userConfirmed || anchors.none { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f }) {
+                        anchors.add(vec)
+                    }
+                }
+                cluster.id to anchors
+            }
+
+            val unnamedFacePool = allFaces.filter { face ->
+                val owner = face.clusterId?.let { clusterById[it] }
+                val ownerIsNamed = owner != null && (!owner.displayName.startsWith("Person ") || !owner.contactName.isNullOrBlank())
+                !ownerIsNamed
+            }
+
+            for (face in unnamedFacePool) {
+                val faceVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
+                var bestTargetId: Long? = null
+                var bestSim = -1f
+                for (target in namedTargets) {
+                    if (face.clusterId == target.id) continue
+                    if ("${face.faceId}_${target.id}" in rejectedPairs) continue
+                    val prototypes = targetPrototypes[target.id] ?: continue
+                    var maxSim = -1f
+                    for (proto in prototypes) {
+                        val s = FaceRecognitionService.cosineSimilarity(faceVec, proto)
+                        if (s > maxSim) maxSim = s
+                    }
+                    if (maxSim >= autoMergeThreshold && maxSim > bestSim) {
+                        bestSim = maxSim
+                        bestTargetId = target.id
+                    }
+                }
+                if (bestTargetId != null) {
+                    dao.reassignSingleFace(face.faceId, bestTargetId)
+                    affectedClusterIds.add(bestTargetId)
+                    face.clusterId?.let { affectedClusterIds.add(it) }
+                    mergedFacesCount++
+                }
+            }
+        }
+
+        // Pass 2: Silently merge duplicate cluster centroids at >=85% (never two differently named people)
+        if (targetClusterId == null) {
+            val freshClusters = dao.getAllFaceClusters()
+                .filter { !it.isHidden && it.photoCount > 0 }
+                .sortedByDescending { it.photoCount }
+            val vectors = freshClusters.associate { it.id to FaceRecognitionService.fromByteArray(it.centroidBlob) }
+            val mergedInto = mutableMapOf<Long, Long>()
+
+            fun resolveRoot(id: Long): Long {
+                var cur = id
+                while (mergedInto.containsKey(cur)) cur = mergedInto[cur] ?: break
+                return cur
+            }
+
+            for (i in freshClusters.indices) {
+                val a = freshClusters[i]
+                val rootA = resolveRoot(a.id)
+                val vecA = vectors[rootA] ?: continue
+                val aNamed = !a.displayName.startsWith("Person ") || !a.contactName.isNullOrBlank()
+                for (j in i + 1 until freshClusters.size) {
+                    val b = freshClusters[j]
+                    val rootB = resolveRoot(b.id)
+                    if (rootA == rootB) continue
+                    val bNamed = !b.displayName.startsWith("Person ") || !b.contactName.isNullOrBlank()
+                    if (aNamed && bNamed) continue
+                    val vecB = vectors[rootB] ?: continue
+                    val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
+                    if (sim >= autoMergeThreshold) {
+                        val (keepId, dropId) = when {
+                            aNamed && !bNamed -> rootA to rootB
+                            bNamed && !aNamed -> rootB to rootA
+                            else -> rootA to rootB
+                        }
+                        dao.reassignFacesToCluster(dropId, keepId)
+                        dao.deleteClusterById(dropId)
+                        mergedInto[dropId] = keepId
+                        affectedClusterIds.add(keepId)
+                        mergedFacesCount++
+                    }
+                }
+            }
+        }
+
+        if (mergedFacesCount > 0) {
+            for (cid in affectedClusterIds) {
+                recomputeClusterCentroid(cid)
+            }
+            dao.refreshAllClusterCounts()
+            dao.pruneEmptyClusters()
+        }
+        mergedFacesCount
+    }
+
+    /**
+     * Computes strictly borderline face match candidates (below 85% auto-merge ceiling)
+     * for named people using multi-prototype neural similarity against unnamed clusters.
+     * High-confidence matches (>=85%) are silently auto-merged instead of prompting.
      */
     suspend fun computeBorderlineMatchCandidates(
         targetClusterId: Long? = null,
         maxCandidates: Int = 30
     ): List<FaceMatchCandidate> = withContext(Dispatchers.Default) {
         val threshold = preferences.settingsFlow.first().faceMatchThreshold
-        val minBorderline = (threshold - 0.16f).coerceAtLeast(0.42f)
+        val minBorderline = (threshold - 0.14f).coerceIn(0.46f, 0.72f)
+        val maxBorderlineExclusive = AUTO_MERGE_HIGH_CONFIDENCE
 
         val allClusters = dao.getAllFaceClusters().filter { !it.isHidden && it.photoCount > 0 }
         if (allClusters.isEmpty()) return@withContext emptyList()
@@ -236,7 +371,6 @@ class SmartPhotoRepository(
             .map { "${it.faceId}_${it.clusterId}" }
             .toHashSet()
 
-        // Build multi-prototype anchor pool (centroid + up to 8 confirmed/best faces) per target person
         val targetPrototypes = namedTargets.associate { cluster ->
             val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
             val anchors = mutableListOf(centroid)
@@ -252,7 +386,6 @@ class SmartPhotoRepository(
             cluster.id to anchors
         }
 
-        // Only propose faces from UNNAMED clusters (never steal faces already assigned to another named person)
         val candidatePool = allFaces.filter { face ->
             val owner = face.clusterId?.let { clusterById[it] }
             val ownerIsNamed = owner != null && (!owner.displayName.startsWith("Person ") || !owner.contactName.isNullOrBlank())
@@ -274,7 +407,7 @@ class SmartPhotoRepository(
                     val s = FaceRecognitionService.cosineSimilarity(faceVec, proto)
                     if (s > maxProtoSim) maxProtoSim = s
                 }
-                if (maxProtoSim >= minBorderline && maxProtoSim > bestSim) {
+                if (maxProtoSim >= minBorderline && maxProtoSim < maxBorderlineExclusive && maxProtoSim > bestSim) {
                     bestSim = maxProtoSim
                     bestTarget = target
                 }
@@ -387,8 +520,8 @@ class SmartPhotoRepository(
                 val vecA = vectors[a.id] ?: continue
                 val vecB = vectors[b.id] ?: continue
                 val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
-                if (sim >= minSimilarity) {
-                    // Suggest merging the smaller/unnamed cluster into the larger/named cluster
+                // Strictly below 85% auto-merge ceiling; >=85% clusters merge silently without asking
+                if (sim >= minSimilarity && sim < AUTO_MERGE_HIGH_CONFIDENCE) {
                     val aNamed = !a.displayName.startsWith("Person ")
                     val bNamed = !b.displayName.startsWith("Person ")
                     val (target, source) = when {
@@ -506,6 +639,8 @@ class SmartPhotoRepository(
         )
 
     companion object {
+        const val AUTO_MERGE_HIGH_CONFIDENCE = 0.85f
+
         @Volatile
         private var INSTANCE: SmartPhotoRepository? = null
 

@@ -25,3 +25,6 @@ data object CameraSearchRoute
 
 @Serializable
 data class PhotoDetailRoute(val photoId: Long)
+
+@Serializable
+data class PhotoStudioRoute(val photoId: Long)

@@ -43,4 +43,5 @@
     <string name="signing_mismatch_title">One-time signing key switch required</string>
     <string name="signing_mismatch_body">Your installed app uses an older temporary signing key. Uninstall this old build once, then install the new APK. Every future GitHub or AI Studio update will install directly without uninstalling.</string>
     <string name="install_help_title">Install help / &quot;App not installed&quot; fix</string>
+    <string name="cd_enhance_photo">Open Pro Photo Studio</string>
 </resources>

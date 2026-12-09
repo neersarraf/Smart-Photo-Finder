@@ -27,7 +27,7 @@ interface SmartPhotoDao {
     @Query("SELECT * FROM indexed_photos WHERE assetId = :assetId LIMIT 1")
     suspend fun getPhotoByAssetId(assetId: String): IndexedPhotoEntity?
 
-    @Query("SELECT assetId, modifiedAt, isIndexed FROM indexed_photos")
+    @Query("SELECT assetId, modifiedAt, fileSizeBytes, isIndexed FROM indexed_photos")
     suspend fun getAllAssetTimestamps(): List<AssetSyncSnapshot>
 
     @Query("SELECT * FROM indexed_photos WHERE isIndexed = 0 ORDER BY createdAt DESC LIMIT :limit")
@@ -314,5 +314,6 @@ interface SmartPhotoDao {
 data class AssetSyncSnapshot(
     val assetId: String,
     val modifiedAt: Long,
+    val fileSizeBytes: Long,
     val isIndexed: Boolean
 )

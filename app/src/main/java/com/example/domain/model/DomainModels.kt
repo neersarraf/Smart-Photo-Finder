@@ -193,6 +193,31 @@ sealed interface UpdateCheckState {
     data class Error(val message: String) : UpdateCheckState
 }
 
+sealed interface UpdateDownloadState {
+    data object Idle : UpdateDownloadState
+    data class Downloading(
+        val tagName: String,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : UpdateDownloadState {
+        val progress: Float
+            get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+    }
+    data class Verifying(val tagName: String) : UpdateDownloadState
+    data class PermissionRequired(
+        val tagName: String,
+        val apkFilePath: String
+    ) : UpdateDownloadState
+    data class ReadyToInstall(
+        val tagName: String,
+        val apkFilePath: String
+    ) : UpdateDownloadState
+    data class Error(
+        val tagName: String,
+        val message: String
+    ) : UpdateDownloadState
+}
+
 data class IndexingProgress(
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
