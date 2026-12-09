@@ -279,54 +279,26 @@ fun AdvancedFilterBottomSheet(
                         draft.excludedClusterIds.isNotEmpty() ||
                         draft.hasFaceQualityFilters()
                     ExpandableFilterSection(
-                        title = "People, Expressions & Count",
+                        title = "People (Recognized Faces)",
                         icon = Icons.Filled.Face,
-                        initiallyExpanded = hasFaceActive,
+                        initiallyExpanded = true,
                         badge = if (hasFaceActive) "Active" else null
                     ) {
-                        Text(
-                            text = "Face Count",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(4.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(
-                                FaceFilterMode.ANY_FACE,
-                                FaceFilterMode.SINGLE_PERSON,
-                                FaceFilterMode.COUPLE_2,
-                                FaceFilterMode.GROUP_3_TO_5,
-                                FaceFilterMode.CROWD_6_PLUS,
-                                FaceFilterMode.NO_FACES
-                            ).forEach { mode ->
-                                val selected = draft.faceFilterMode == mode
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = {
-                                        onUpdateDraft { cur ->
-                                            cur.copy(faceFilterMode = if (selected) null else mode)
-                                        }
-                                    },
-                                    label = { Text(mode.label) },
-                                    modifier = Modifier.testTag("filter_face_mode_${mode.name.lowercase()}")
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = "Expression & Portrait Quality",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                            val anySelected = draft.faceFilterMode == FaceFilterMode.ANY_FACE
+                            FilterChip(
+                                selected = anySelected,
+                                onClick = {
+                                    onUpdateDraft { cur ->
+                                        cur.copy(faceFilterMode = if (anySelected) null else FaceFilterMode.ANY_FACE)
+                                    }
+                                },
+                                label = { Text("Any Recognized Person") },
+                                modifier = Modifier.testTag("filter_face_mode_any_face")
+                            )
                             FilterChip(
                                 selected = draft.smilingOnly,
                                 onClick = { onUpdateDraft { it.copy(smilingOnly = !it.smilingOnly) } },
@@ -336,19 +308,13 @@ fun AdvancedFilterBottomSheet(
                             FilterChip(
                                 selected = draft.eyesOpenOnly,
                                 onClick = { onUpdateDraft { it.copy(eyesOpenOnly = !it.eyesOpenOnly) } },
-                                label = { Text("Eyes Open (No Blinks)") },
+                                label = { Text("Eyes Open") },
                                 modifier = Modifier.testTag("filter_eyes_open_chip")
-                            )
-                            FilterChip(
-                                selected = draft.frontFacingOnly,
-                                onClick = { onUpdateDraft { it.copy(frontFacingOnly = !it.frontFacingOnly) } },
-                                label = { Text("Front-Facing") },
-                                modifier = Modifier.testTag("filter_front_facing_chip")
                             )
                             FilterChip(
                                 selected = draft.closeUpOnly,
                                 onClick = { onUpdateDraft { it.copy(closeUpOnly = !it.closeUpOnly) } },
-                                label = { Text("Close-Up Portrait") },
+                                label = { Text("Clear Portrait") },
                                 modifier = Modifier.testTag("filter_close_up_chip")
                             )
                         }

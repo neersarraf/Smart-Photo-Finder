@@ -2,7 +2,10 @@ package com.example.data.ai
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Rect
 import com.example.SmartPhotoApplication
 import com.google.mlkit.vision.common.InputImage
@@ -20,7 +23,10 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 data class DetectedFaceEmbedding(
@@ -34,28 +40,42 @@ data class DetectedFaceEmbedding(
     val rightEyeOpenProb: Float = -1f,
     val headYaw: Float = 0f,
     val headRoll: Float = 0f,
-    val faceAreaRatio: Float = 0f
+    val faceAreaRatio: Float = 0f,
+    val isNeuralEmbedding: Boolean = false
 )
 
 /**
- * Offline face detection, facial attribute extraction & 192-D embedding engine:
- * - Step A: Google ML Kit Face Detection (FAST + LANDMARK_MODE_ALL + CLASSIFICATION_MODE_ALL)
- *           for smiling, eyes open, head pose angles, and face scale ratio.
- * - Step B: Uses MobileFaceNet (`assets/models/mobilefacenet.tflite`) via TensorFlow Lite when bundled;
- *           automatically falls back to an illumination-normalized 192-D facial landmark geometry +
- *           4x4 LBP/Sobel gradient appearance descriptor so clustering resists lighting changes.
- * - Step C: Cosine similarity matching & normalized embedding serialization.
+ * Offline Deep-Learning Face Recognition Engine:
+ * - Step A: Google ML Kit Face Detection (LANDMARK_MODE_ALL + CLASSIFICATION_MODE_ALL)
+ *           for eyes, nose, mouth landmarks, head pose angles, smiling, and eyes-open cues.
+ * - Step B: Affine Eye-Line Alignment — rotates tilted faces upright around the eye midpoint
+ *           before cropping to the neural model's exact input dimensions (112x112 RGB).
+ * - Step C: Bundled MobileFaceNet TensorFlow Lite neural network (`assets/models/mobilefacenet.tflite`)
+ *           with a per-worker Interpreter pool sharing one read-only memory-mapped model buffer
+ *           so parallel indexing cores run lock-free and fast with true 192-D identity embeddings.
  */
 class FaceRecognitionService(private val context: Context) {
 
     private val detectorDelegate = lazy { createWorkerDetector() }
     private val detector by detectorDelegate
 
+    private val modelLock = Any()
+    @Volatile
+    private var modelBufferLoaded: Boolean = false
+    private var mappedModelBuffer: MappedByteBuffer? = null
+
+    private val defaultInterpreterLock = Any()
+    @Volatile
+    private var defaultInterpreterLoaded: Boolean = false
+    private var defaultInterpreter: Interpreter? = null
+
+    val isUsingMobileFaceNetTflite: Boolean
+        get() = getOrLoadModelBuffer() != null
+
     /**
-     * Creates an independent ML Kit FaceDetector instance so parallel indexing worker
-     * coroutines run across multiple CPU cores without contending on one native queue.
+     * Creates an independent ML Kit FaceDetector instance per parallel worker coroutine.
      */
-    fun createWorkerDetector(minFaceSize: Float = 0.08f): FaceDetector {
+    fun createWorkerDetector(minFaceSize: Float = 0.07f): FaceDetector {
         SmartPhotoApplication.ensureMlKitAccelerationStore(context)
         return FaceDetection.getClient(
             FaceDetectorOptions.Builder()
@@ -68,33 +88,53 @@ class FaceRecognitionService(private val context: Context) {
         )
     }
 
-    private val tfliteLock = Any()
-    @Volatile
-    private var tfliteLoaded: Boolean = false
-    private var tfliteInterpreter: Interpreter? = null
-
-    val isUsingMobileFaceNetTflite: Boolean
-        get() = getOrLoadTfliteInterpreter() != null
-
-    private fun getOrLoadTfliteInterpreter(): Interpreter? {
-        if (tfliteLoaded) return tfliteInterpreter
-        return synchronized(tfliteLock) {
-            if (!tfliteLoaded) {
-                tfliteInterpreter = loadMobileFaceNetIfPresent()
-                tfliteLoaded = true
-            }
-            tfliteInterpreter
+    /**
+     * Creates an independent TFLite Interpreter backed by the shared read-only model MappedByteBuffer
+     * so parallel indexing workers run true multi-core neural inference without lock contention.
+     */
+    fun createWorkerInterpreter(numThreads: Int = 2): Interpreter? {
+        val buffer = getOrLoadModelBuffer() ?: return null
+        return try {
+            Interpreter(
+                buffer.duplicate(),
+                Interpreter.Options().apply {
+                    setNumThreads(numThreads.coerceIn(1, 4))
+                }
+            )
+        } catch (_: Throwable) {
+            null
         }
     }
 
-    private fun loadMobileFaceNetIfPresent(): Interpreter? {
-        return try {
-            val afd = context.assets.openFd(MODEL_ASSET_PATH)
-            val buffer: MappedByteBuffer = FileInputStream(afd.fileDescriptor).use { fis ->
-                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+    private fun getOrLoadModelBuffer(): MappedByteBuffer? {
+        if (modelBufferLoaded) return mappedModelBuffer
+        return synchronized(modelLock) {
+            if (!modelBufferLoaded) {
+                mappedModelBuffer = loadModelAssetBuffer()
+                modelBufferLoaded = true
             }
-            afd.close()
-            Interpreter(buffer, Interpreter.Options().apply { setNumThreads(2) })
+            mappedModelBuffer
+        }
+    }
+
+    private fun getOrLoadDefaultInterpreter(): Interpreter? {
+        if (defaultInterpreterLoaded) return defaultInterpreter
+        return synchronized(defaultInterpreterLock) {
+            if (!defaultInterpreterLoaded) {
+                defaultInterpreter = createWorkerInterpreter(numThreads = 2)
+                defaultInterpreterLoaded = true
+            }
+            defaultInterpreter
+        }
+    }
+
+    private fun loadModelAssetBuffer(): MappedByteBuffer? {
+        return try {
+            context.assets.openFd(MODEL_ASSET_PATH).use { afd ->
+                FileInputStream(afd.fileDescriptor).use { fis ->
+                    fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+                }
+            }
         } catch (_: Throwable) {
             null
         }
@@ -102,7 +142,8 @@ class FaceRecognitionService(private val context: Context) {
 
     suspend fun detectAndEmbed(
         bitmap: Bitmap,
-        workerDetector: FaceDetector? = null
+        workerDetector: FaceDetector? = null,
+        workerInterpreter: Interpreter? = null
     ): List<DetectedFaceEmbedding> {
         val activeDetector = workerDetector ?: detector
         val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -115,18 +156,44 @@ class FaceRecognitionService(private val context: Context) {
 
         val imgW = bitmap.width.toFloat().coerceAtLeast(1f)
         val imgH = bitmap.height.toFloat().coerceAtLeast(1f)
+        val activeInterpreter = workerInterpreter ?: getOrLoadDefaultInterpreter()
+        val useDedicatedLock = workerInterpreter == null
+
+        val inputDims = resolveInputDimensions(activeInterpreter)
 
         return faces.mapNotNull { face ->
             val box = face.boundingBox
-            // Keep group-photo faces while filtering extreme profile angles
-            if (box.width() < 20 || box.height() < 20) return@mapNotNull null
-            if (abs(face.headEulerAngleY) > 54f || abs(face.headEulerAngleZ) > 54f) return@mapNotNull null
+            if (box.width() < 18 || box.height() < 18) return@mapNotNull null
+            if (abs(face.headEulerAngleY) > 56f || abs(face.headEulerAngleZ) > 56f) return@mapNotNull null
 
-            val cropped = cropFaceSafe(bitmap, box) ?: return@mapNotNull null
-            val embedding = try {
-                runTfliteEmbedding(cropped) ?: computeLandmarkAppearanceEmbedding(face, cropped)
+            val alignedFace = cropAndAlignFace(
+                source = bitmap,
+                face = face,
+                targetW = inputDims.first,
+                targetH = inputDims.second
+            ) ?: return@mapNotNull null
+
+            var isNeural = false
+            val rawEmbedding = try {
+                val neural = if (activeInterpreter != null) {
+                    runTfliteEmbedding(
+                        interpreter = activeInterpreter,
+                        alignedFace = alignedFace,
+                        inW = inputDims.first,
+                        inH = inputDims.second,
+                        synchronizeOnDefault = useDedicatedLock
+                    )
+                } else {
+                    null
+                }
+                if (neural != null) {
+                    isNeural = true
+                    neural
+                } else {
+                    computeLandmarkAppearanceEmbedding(face, alignedFace)
+                }
             } finally {
-                if (cropped !== bitmap) cropped.recycle()
+                if (alignedFace !== bitmap) alignedFace.recycle()
             }
 
             val normW = (box.width() / imgW).coerceIn(0.01f, 1f)
@@ -137,18 +204,105 @@ class FaceRecognitionService(private val context: Context) {
                 boxTop = (box.top / imgH).coerceIn(0f, 1f),
                 boxWidth = normW,
                 boxHeight = normH,
-                embedding = normalizeL2(embedding),
+                embedding = normalizeL2(rawEmbedding),
                 smilingProb = face.smilingProbability ?: -1f,
                 leftEyeOpenProb = face.leftEyeOpenProbability ?: -1f,
                 rightEyeOpenProb = face.rightEyeOpenProbability ?: -1f,
                 headYaw = face.headEulerAngleY,
                 headRoll = face.headEulerAngleZ,
-                faceAreaRatio = (normW * normH).coerceIn(0f, 1f)
+                faceAreaRatio = (normW * normH).coerceIn(0f, 1f),
+                isNeuralEmbedding = isNeural
             )
         }
     }
 
-    private fun cropFaceSafe(source: Bitmap, box: Rect): Bitmap? {
+    private fun resolveInputDimensions(interpreter: Interpreter?): Pair<Int, Int> {
+        if (interpreter == null) return INPUT_SIZE to INPUT_SIZE
+        return try {
+            val shape = interpreter.getInputTensor(0).shape()
+            // Expected NHWC: [1, height, width, 3]
+            if (shape.size >= 4 && shape[1] > 0 && shape[2] > 0) {
+                shape[2] to shape[1]
+            } else {
+                INPUT_SIZE to INPUT_SIZE
+            }
+        } catch (_: Throwable) {
+            INPUT_SIZE to INPUT_SIZE
+        }
+    }
+
+    /**
+     * Affine eye-line alignment & square face cropping:
+     * Uses ML Kit eye landmarks (or headEulerAngleZ fallback) to rotate tilted heads horizontal
+     * and frame the face with consistent forehead/chin padding matching MobileFaceNet training crops.
+     */
+    private fun cropAndAlignFace(
+        source: Bitmap,
+        face: Face,
+        targetW: Int,
+        targetH: Int
+    ): Bitmap? {
+        val box = face.boundingBox
+        if (box.width() < 8 || box.height() < 8) return null
+
+        val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
+        val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+
+        // Compute eye-line roll angle in image space (ensure leftPt.x < rightPt.x)
+        val rollDegrees: Float = if (leftEye != null && rightEye != null) {
+            val (p1, p2) = if (leftEye.x <= rightEye.x) leftEye to rightEye else rightEye to leftEye
+            val dx = (p2.x - p1.x).toDouble()
+            val dy = (p2.y - p1.y).toDouble()
+            if (hypot(dx, dy) >= 4.0) {
+                Math.toDegrees(atan2(dy, dx)).toFloat().coerceIn(-45f, 45f)
+            } else {
+                (-face.headEulerAngleZ).coerceIn(-45f, 45f)
+            }
+        } else {
+            (-face.headEulerAngleZ).coerceIn(-45f, 45f)
+        }
+
+        // Standard MobileFaceNet crop: slightly expanded square centered on the face
+        val cx = box.exactCenterX()
+        val cy = box.exactCenterY()
+        val cropSide = max(box.width(), box.height()) * 1.18f
+        if (cropSide < 8f) return null
+
+        return try {
+            if (abs(rollDegrees) < 2.5f) {
+                val half = cropSide * 0.5f
+                val left = (cx - half).roundToInt().coerceIn(0, source.width - 1)
+                val top = (cy - half).roundToInt().coerceIn(0, source.height - 1)
+                val right = (cx + half).roundToInt().coerceIn(left + 1, source.width)
+                val bottom = (cy + half).roundToInt().coerceIn(top + 1, source.height)
+                val w = right - left
+                val h = bottom - top
+                if (w < 8 || h < 8) return null
+                val crop = Bitmap.createBitmap(source, left, top, w, h)
+                val resized = Bitmap.createScaledBitmap(crop, targetW, targetH, true)
+                if (resized !== crop) crop.recycle()
+                resized
+            } else {
+                val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(out)
+                val scaleX = targetW.toFloat() / cropSide
+                val scaleY = targetH.toFloat() / cropSide
+                val matrix = Matrix().apply {
+                    postTranslate(-cx, -cy)
+                    postRotate(-rollDegrees)
+                    postScale(scaleX, scaleY)
+                    postTranslate(targetW * 0.5f, targetH * 0.5f)
+                }
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+                canvas.drawBitmap(source, matrix, paint)
+                out
+            }
+        } catch (_: Throwable) {
+            cropFaceFallback(source, box, targetW, targetH)
+        }
+    }
+
+    private fun cropFaceFallback(source: Bitmap, box: Rect, targetW: Int, targetH: Int): Bitmap? {
         val left = box.left.coerceIn(0, source.width - 1)
         val top = box.top.coerceIn(0, source.height - 1)
         val right = box.right.coerceIn(left + 1, source.width)
@@ -158,7 +312,7 @@ class FaceRecognitionService(private val context: Context) {
         if (w < 8 || h < 8) return null
         return try {
             val crop = Bitmap.createBitmap(source, left, top, w, h)
-            val resized = Bitmap.createScaledBitmap(crop, INPUT_SIZE, INPUT_SIZE, true)
+            val resized = Bitmap.createScaledBitmap(crop, targetW, targetH, true)
             if (resized !== crop) crop.recycle()
             resized
         } catch (_: Throwable) {
@@ -166,27 +320,42 @@ class FaceRecognitionService(private val context: Context) {
         }
     }
 
-    private fun runTfliteEmbedding(face112: Bitmap): FloatArray? {
-        val interpreter = getOrLoadTfliteInterpreter() ?: return null
+    private fun runTfliteEmbedding(
+        interpreter: Interpreter,
+        alignedFace: Bitmap,
+        inW: Int,
+        inH: Int,
+        synchronizeOnDefault: Boolean
+    ): FloatArray? {
         return try {
-            val inputBuffer = ByteBuffer.allocateDirect(4 * INPUT_SIZE * INPUT_SIZE * 3)
+            val pixelCount = inW * inH
+            val inputBuffer = ByteBuffer.allocateDirect(4 * pixelCount * 3)
                 .order(ByteOrder.nativeOrder())
-            val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-            face112.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+            val pixels = IntArray(pixelCount)
+            alignedFace.getPixels(pixels, 0, inW, 0, 0, inW, inH)
             for (pixel in pixels) {
                 val r = ((pixel shr 16) and 0xFF)
                 val g = ((pixel shr 8) and 0xFF)
                 val b = (pixel and 0xFF)
+                // Standard MobileFaceNet / ArcFace [-1, 1] pixel normalization
                 inputBuffer.putFloat((r - 127.5f) / 128.0f)
                 inputBuffer.putFloat((g - 127.5f) / 128.0f)
                 inputBuffer.putFloat((b - 127.5f) / 128.0f)
             }
+            inputBuffer.rewind()
+
             val outputShape = interpreter.getOutputTensor(0).shape()
             val dim = outputShape.lastOrNull()?.takeIf { it > 0 } ?: EMBEDDING_DIM
             val output = Array(1) { FloatArray(dim) }
-            synchronized(tfliteLock) {
+
+            if (synchronizeOnDefault) {
+                synchronized(defaultInterpreterLock) {
+                    interpreter.run(inputBuffer, output)
+                }
+            } else {
                 interpreter.run(inputBuffer, output)
             }
+
             val raw = output[0]
             if (raw.size == EMBEDDING_DIM) {
                 raw
@@ -199,13 +368,9 @@ class FaceRecognitionService(private val context: Context) {
     }
 
     /**
-     * Deterministic 192-D on-device facial descriptor built from:
-     * - Part 1 (dims 0..63): Pose-normalized ML Kit landmark positions & pairwise geometric ratios.
-     * - Part 2 (dims 64..191): Illumination-normalized (zero-mean/unit-std) 4x4 grid of
-     *   Local Binary Pattern (LBP) micro-texture responses + oriented Sobel gradients + relative contrast,
-     *   providing stronger stability across indoor/outdoor lighting shifts.
+     * Emergency fallback descriptor used only if the bundled TFLite model cannot be initialized.
      */
-    private fun computeLandmarkAppearanceEmbedding(face: Face, face112: Bitmap): FloatArray {
+    private fun computeLandmarkAppearanceEmbedding(face: Face, faceBitmap: Bitmap): FloatArray {
         val vec = FloatArray(EMBEDDING_DIM)
         val box = face.boundingBox
         val bw = box.width().toFloat().coerceAtLeast(1f)
@@ -213,7 +378,6 @@ class FaceRecognitionService(private val context: Context) {
         val cx = box.exactCenterX()
         val cy = box.exactCenterY()
 
-        // Part 1 (dims 0..63): Pose-normalized landmark positions & pairwise geometric ratios
         val landmarkTypes = intArrayOf(
             FaceLandmark.LEFT_EYE,
             FaceLandmark.RIGHT_EYE,
@@ -242,7 +406,6 @@ class FaceRecognitionService(private val context: Context) {
                 vec[cursor++] = if (pt != null) ((pt.y - cy) / eyeDist) * 1.15f else 0f
             }
         }
-        // Pairwise normalized landmark distances (strongest identity geometry cues)
         val keyIndices = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7)
         for (i in keyIndices.indices) {
             for (j in i + 1 until keyIndices.size) {
@@ -268,10 +431,12 @@ class FaceRecognitionService(private val context: Context) {
             vec[59] = (botY - cy) / bh
         }
 
-        // Part 2 (dims 64..191): Illumination-normalized 4x4 grid of LBP + Sobel gradients + tone
-        val totalPx = INPUT_SIZE * INPUT_SIZE
+        val w = faceBitmap.width
+        val h = faceBitmap.height
+        val totalPx = w * h
+        if (totalPx <= 0) return vec
         val pixels = IntArray(totalPx)
-        face112.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+        faceBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val gray = FloatArray(totalPx)
         var sumLum = 0.0
@@ -293,14 +458,15 @@ class FaceRecognitionService(private val context: Context) {
         }
 
         val grid = 4
-        val cellSize = INPUT_SIZE / grid
+        val cellW = (w / grid).coerceAtLeast(4)
+        val cellH = (h / grid).coerceAtLeast(4)
         var outIdx = 64
         for (gr in 0 until grid) {
             for (gc in 0 until grid) {
-                val yStart = (gr * cellSize).coerceAtLeast(2)
-                val yEnd = ((gr + 1) * cellSize).coerceAtMost(INPUT_SIZE - 2)
-                val xStart = (gc * cellSize).coerceAtLeast(2)
-                val xEnd = ((gc + 1) * cellSize).coerceAtMost(INPUT_SIZE - 2)
+                val yStart = (gr * cellH).coerceAtLeast(2)
+                val yEnd = ((gr + 1) * cellH).coerceAtMost(h - 2)
+                val xStart = (gc * cellW).coerceAtLeast(2)
+                val xEnd = ((gc + 1) * cellW).coerceAtMost(w - 2)
 
                 var lbpTop = 0f
                 var lbpRight = 0f
@@ -313,9 +479,9 @@ class FaceRecognitionService(private val context: Context) {
                 var count = 0
 
                 for (py in yStart until yEnd step 2) {
-                    val rowOffset = py * INPUT_SIZE
-                    val prevRow = (py - 2) * INPUT_SIZE
-                    val nextRow = (py + 2) * INPUT_SIZE
+                    val rowOffset = py * w
+                    val prevRow = (py - 2) * w
+                    val nextRow = (py + 2) * w
                     for (px in xStart until xEnd step 2) {
                         val center = gray[rowOffset + px]
                         val top = gray[prevRow + px]
@@ -327,7 +493,6 @@ class FaceRecognitionService(private val context: Context) {
                         val botLeft = gray[nextRow + px - 2]
                         val botRight = gray[nextRow + px + 2]
 
-                        // Illumination-invariant LBP micro-structure comparisons
                         if (top >= center) lbpTop += 1f
                         if (bottom >= center) lbpTop -= 0.5f
                         if (right >= center) lbpRight += 1f
@@ -335,15 +500,12 @@ class FaceRecognitionService(private val context: Context) {
                         if (topLeft >= center && botRight >= center) lbpDiagA += 1f
                         if (topRight >= center && botLeft >= center) lbpDiagB += 1f
 
-                        // Oriented Sobel-like gradient magnitudes
                         sumGx += abs(right - left)
                         sumGy += abs(bottom - top)
                         sumNormLum += center
 
                         val color = pixels[rowOffset + px]
-                        val r = Color.red(color).toFloat()
-                        val b = Color.blue(color).toFloat()
-                        sumChromaDiff += (r - b) / 255f
+                        sumChromaDiff += (Color.red(color) - Color.blue(color)) / 255f
                         count++
                     }
                 }
@@ -367,10 +529,10 @@ class FaceRecognitionService(private val context: Context) {
         if (detectorDelegate.isInitialized()) {
             detector.close()
         }
-        synchronized(tfliteLock) {
-            tfliteInterpreter?.close()
-            tfliteInterpreter = null
-            tfliteLoaded = false
+        synchronized(defaultInterpreterLock) {
+            defaultInterpreter?.close()
+            defaultInterpreter = null
+            defaultInterpreterLoaded = false
         }
     }
 
@@ -378,6 +540,7 @@ class FaceRecognitionService(private val context: Context) {
         const val MODEL_ASSET_PATH = "models/mobilefacenet.tflite"
         const val INPUT_SIZE = 112
         const val EMBEDDING_DIM = 192
+        const val NEURAL_ENGINE_VERSION = 2
 
         fun normalizeL2(vector: FloatArray): FloatArray {
             var sumSq = 0.0
@@ -423,6 +586,29 @@ class FaceRecognitionService(private val context: Context) {
                 (existing[i] * w + incoming[i]) / (w + 1f)
             }
             return normalizeL2(blended)
+        }
+
+        /**
+         * Computes a weighted L2-normalized centroid from a cluster's faces, giving
+         * user-confirmed faces double weight so confirmed identities stay rock-solid.
+         */
+        fun computeWeightedCentroid(vectorsWithWeights: List<Pair<FloatArray, Float>>): FloatArray? {
+            if (vectorsWithWeights.isEmpty()) return null
+            val dim = vectorsWithWeights.first().first.size
+            if (dim == 0) return null
+            val acc = DoubleArray(dim)
+            var totalW = 0.0
+            for ((vec, weight) in vectorsWithWeights) {
+                val w = weight.coerceAtLeast(0.1f).toDouble()
+                val limit = minOf(dim, vec.size)
+                for (i in 0 until limit) {
+                    acc[i] += vec[i] * w
+                }
+                totalW += w
+            }
+            if (totalW <= 0.0) return null
+            val avg = FloatArray(dim) { i -> (acc[i] / totalW).toFloat() }
+            return normalizeL2(avg)
         }
     }
 }

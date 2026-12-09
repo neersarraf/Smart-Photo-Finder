@@ -151,14 +151,9 @@ object FilterQueryBuilder {
             whereClauses.add("(${folderParts.joinToString(" OR ")})")
         }
 
-        // 10. Advanced Faces & People Filters (Exact Count + Include AND/OR + Exclude NOT + Expression/Quality)
+        // 10. People Identity Filters (Recognized People Include AND/OR + Exclude NOT + Expression)
         when (criteria.faceFilterMode) {
             FaceFilterMode.ANY_FACE -> whereClauses.add("p.faceCount > 0")
-            FaceFilterMode.SINGLE_PERSON -> whereClauses.add("p.faceCount = 1")
-            FaceFilterMode.COUPLE_2 -> whereClauses.add("p.faceCount = 2")
-            FaceFilterMode.GROUP_3_TO_5 -> whereClauses.add("p.faceCount BETWEEN 3 AND 5")
-            FaceFilterMode.CROWD_6_PLUS -> whereClauses.add("p.faceCount >= 6")
-            FaceFilterMode.NO_FACES -> whereClauses.add("p.faceCount = 0")
             FaceFilterMode.SPECIFIC_PEOPLE, null -> Unit
         }
         if (criteria.selectedClusterIds.isNotEmpty()) {
@@ -377,18 +372,6 @@ object FilterQueryBuilder {
         when (rawToken.lowercase()) {
             "smiling", "smile", "happy" -> {
                 outParts.add("EXISTS (SELECT 1 FROM photo_faces pf_s WHERE pf_s.photoId = p.id AND pf_s.smilingProb >= 0.60)")
-            }
-            "solo", "selfie", "portrait" -> {
-                outParts.add("p.faceCount = 1")
-            }
-            "couple", "pair" -> {
-                outParts.add("p.faceCount = 2")
-            }
-            "group", "family", "friends" -> {
-                outParts.add("p.faceCount >= 3")
-            }
-            "crowd" -> {
-                outParts.add("p.faceCount >= 6")
             }
         }
     }

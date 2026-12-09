@@ -21,9 +21,10 @@ data class FtsRecord(
         IndexedPhotoEntity::class,
         PhotoFaceEntity::class,
         FaceClusterEntity::class,
+        FaceRejectionEntity::class,
         LocationCacheEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -142,6 +143,24 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photo_faces ADD COLUMN userConfirmed INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS face_rejections (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        faceId INTEGER NOT NULL,
+                        clusterId INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_face_rejections_faceId_clusterId ON face_rejections(faceId, clusterId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_face_rejections_clusterId ON face_rejections(clusterId)")
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -149,7 +168,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                     SmartPhotoDatabase::class.java,
                     "smart_photo_finder.db"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)

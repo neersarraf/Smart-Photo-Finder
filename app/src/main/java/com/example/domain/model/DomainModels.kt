@@ -64,12 +64,7 @@ enum class DatePreset(val label: String) {
 }
 
 enum class FaceFilterMode(val label: String) {
-    ANY_FACE("Any Face"),
-    SINGLE_PERSON("Solo (1)"),
-    COUPLE_2("Couple (2)"),
-    GROUP_3_TO_5("Group (3–5)"),
-    CROWD_6_PLUS("Crowd (6+)"),
-    NO_FACES("No Faces"),
+    ANY_FACE("Any Recognized Person"),
     SPECIFIC_PEOPLE("Selected People")
 }
 
@@ -153,7 +148,7 @@ data class PhotoFilterCriteria(
 }
 
 data class AppSettings(
-    val faceMatchThreshold: Float = 0.65f,
+    val faceMatchThreshold: Float = 0.62f,
     val chargingOnlyIndexing: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val onboardingCompleted: Boolean = false,

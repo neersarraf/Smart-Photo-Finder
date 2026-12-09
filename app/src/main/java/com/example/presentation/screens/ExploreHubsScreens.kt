@@ -98,10 +98,13 @@ import com.example.data.local.FaceClusterEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
+import com.example.data.repository.FaceMatchCandidate
 import com.example.data.repository.SimilarClusterSuggestion
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.PhotoCategory
+import com.example.presentation.components.ConfirmFaceMatchBanner
 import com.example.presentation.components.ContactPickerDialog
+import com.example.presentation.components.FaceMatchReviewDialog
 import com.example.presentation.components.NamePersonDialog
 import com.example.presentation.components.isUnnamedPerson
 import com.example.presentation.components.categoryAccentColor
@@ -119,6 +122,8 @@ fun PeopleScreen(
     totalPhotoCount: Int = 0,
     faceIndexedCount: Int = 0,
     isScanningFaces: Boolean = false,
+    isUsingNeuralFaceAi: Boolean = true,
+    borderlineCandidates: List<FaceMatchCandidate> = emptyList(),
     similarSuggestions: List<SimilarClusterSuggestion> = emptyList(),
     showHiddenClusters: Boolean = false,
     visualSearchBusy: Boolean = false,
@@ -133,6 +138,9 @@ fun PeopleScreen(
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
     onMergeClusters: (Long, Long) -> Unit,
     onDismissMergeSuggestion: (String) -> Unit = {},
+    onConfirmFaceMatch: (FaceMatchCandidate) -> Unit = {},
+    onRejectFaceMatch: (FaceMatchCandidate) -> Unit = {},
+    onSkipFaceCandidate: (FaceMatchCandidate) -> Unit = {},
     onTogglePinned: (Long, Boolean) -> Unit = { _, _ -> },
     onToggleHidden: (Long, Boolean) -> Unit = { _, _ -> },
     onToggleShowHidden: () -> Unit = {},
@@ -152,6 +160,7 @@ fun PeopleScreen(
     var renameTarget by remember { mutableStateOf<FaceClusterEntity?>(null) }
     var linkTarget by remember { mutableStateOf<FaceClusterEntity?>(null) }
     var mergeSource by remember { mutableStateOf<FaceClusterEntity?>(null) }
+    var showMatchReviewDialog by remember { mutableStateOf(false) }
 
     val contactsPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -205,6 +214,16 @@ fun PeopleScreen(
                 linkTarget = cluster
             },
             onDismiss = { renameTarget = null }
+        )
+    }
+
+    if (showMatchReviewDialog) {
+        FaceMatchReviewDialog(
+            candidates = borderlineCandidates,
+            onConfirmYes = onConfirmFaceMatch,
+            onRejectNo = onRejectFaceMatch,
+            onSkip = onSkipFaceCandidate,
+            onDismiss = { showMatchReviewDialog = false }
         )
     }
 
@@ -301,6 +320,22 @@ fun PeopleScreen(
                             }
                         }
                     }
+                    if (!showHiddenClusters && isUsingNeuralFaceAi) {
+                        Spacer(Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+                            modifier = Modifier.testTag("people_neural_ai_badge")
+                        ) {
+                            Text(
+                                text = "MobileFaceNet AI • Offline",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = when {
                             multiSelectMode || hasSelection -> if (pickExcludeMode) {
@@ -309,9 +344,9 @@ fun PeopleScreen(
                                 "Tap faces to INCLUDE (+ together in photo)"
                             }
                             showHiddenClusters -> "Tap 3-dots on any face to restore it"
-                            isScanningFaces -> "Scanning faces ($faceIndexedCount/$totalPhotoCount photos) · ${activeClusters.size} people found"
+                            isScanningFaces -> "Recognizing faces ($faceIndexedCount/$totalPhotoCount photos) · ${activeClusters.size} people found"
                             activeClusters.isNotEmpty() -> "$namedCount named · $unnamedCount unnamed across $totalPhotoCount photos · Tap a face or + Add Name"
-                            else -> "Automatically finds every distinct person across your gallery"
+                            else -> "Automatically identifies every distinct person across your gallery"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (pickExcludeMode && (multiSelectMode || hasSelection)) {
@@ -480,6 +515,15 @@ fun PeopleScreen(
                         }
                     }
                 }
+            }
+
+            // Google Photos-style Active Learning: Yes/No Borderline Match Confirmation Banner
+            if (!showHiddenClusters && borderlineCandidates.isNotEmpty() && !hasSelection) {
+                ConfirmFaceMatchBanner(
+                    candidates = borderlineCandidates,
+                    onStartReview = { showMatchReviewDialog = true },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
             }
 
             // Smart Duplicate Merge Suggestion Banner

@@ -118,6 +118,9 @@ interface SmartPhotoDao {
     @Query("UPDATE indexed_photos SET isIndexed = 0, faceIndexed = 0, ocrIndexed = 0, ocrText = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0")
     suspend fun resetAllIndexingFlags()
 
+    @Query("UPDATE indexed_photos SET faceIndexed = 0, faceCount = 0")
+    suspend fun resetFaceIndexingOnly()
+
     @Query("DELETE FROM indexed_photos")
     suspend fun deleteAllPhotos()
 
@@ -180,8 +183,29 @@ interface SmartPhotoDao {
     @Query("SELECT * FROM photo_faces WHERE id = :faceId LIMIT 1")
     suspend fun getFaceById(faceId: Long): PhotoFaceEntity?
 
+    @Query("SELECT * FROM photo_faces WHERE clusterId = :clusterId ORDER BY userConfirmed DESC, faceAreaRatio DESC")
+    suspend fun getFacesForCluster(clusterId: Long): List<PhotoFaceEntity>
+
+    @Query(
+        """
+        SELECT f.id AS faceId, f.photoId AS photoId, p.contentUri AS photoUri,
+               f.clusterId AS clusterId, f.faceThumbPath AS faceThumbPath,
+               f.embeddingBlob AS embeddingBlob, f.headYaw AS headYaw,
+               f.userConfirmed AS userConfirmed
+        FROM photo_faces f
+        INNER JOIN indexed_photos p ON f.photoId = p.id
+        """
+    )
+    suspend fun getAllFacesWithPhotoMeta(): List<FaceWithPhotoMetaRow>
+
     @Query("UPDATE photo_faces SET clusterId = :targetClusterId WHERE id = :faceId")
     suspend fun reassignSingleFace(faceId: Long, targetClusterId: Long)
+
+    @Query("UPDATE photo_faces SET clusterId = :targetClusterId, userConfirmed = :confirmed WHERE id = :faceId")
+    suspend fun reassignAndConfirmFace(faceId: Long, targetClusterId: Long, confirmed: Boolean = true)
+
+    @Query("UPDATE photo_faces SET userConfirmed = :confirmed WHERE id = :faceId")
+    suspend fun setFaceUserConfirmed(faceId: Long, confirmed: Boolean)
 
     @Query(
         """
@@ -262,6 +286,19 @@ interface SmartPhotoDao {
 
     @Query("DELETE FROM face_clusters WHERE photoCount <= 0")
     suspend fun pruneEmptyClusters()
+
+    // Face match negative rejections (active Yes/No learning)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFaceRejection(rejection: FaceRejectionEntity)
+
+    @Query("SELECT * FROM face_rejections")
+    suspend fun getAllFaceRejections(): List<FaceRejectionEntity>
+
+    @Query("DELETE FROM face_rejections WHERE faceId = :faceId AND clusterId = :clusterId")
+    suspend fun deleteFaceRejection(faceId: Long, clusterId: Long)
+
+    @Query("DELETE FROM face_rejections")
+    suspend fun deleteAllFaceRejections()
 
     // Location cache
     @Query("SELECT * FROM location_cache WHERE gridKey = :gridKey LIMIT 1")

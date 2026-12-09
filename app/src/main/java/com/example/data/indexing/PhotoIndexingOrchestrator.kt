@@ -27,6 +27,7 @@ import com.example.domain.model.OrientationFilter
 import com.example.domain.model.PhotoCategory
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.text.TextRecognizer
+import org.tensorflow.lite.Interpreter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +48,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 
 data class DiscoveredMediaAsset(
     val assetId: String,
@@ -66,6 +68,7 @@ private data class InMemoryCluster(
     val id: Long,
     var entity: FaceClusterEntity,
     var centroid: FloatArray,
+    val anchors: MutableList<FloatArray> = mutableListOf(),
     var photoCount: Int,
     var representativeThumbPath: String?,
     var dirty: Boolean = false
@@ -204,11 +207,23 @@ class PhotoIndexingOrchestrator(
                 statusMessage = "Scanning all device photos…"
             )
 
+            val needsNeuralFaceUpgrade = faceRecognition.isUsingMobileFaceNetTflite &&
+                preferences.getFaceEngineVersion() < FaceRecognitionService.NEURAL_ENGINE_VERSION
+
             if (forceFullReindex) {
                 dao.resetAllIndexingFlags()
                 dao.deleteAllFaces()
                 dao.deleteAllClusters()
+                dao.deleteAllFaceRejections()
                 database.clearFtsTable()
+                BitmapSafeDecoder.clearFaceThumbnailCache(context)
+            } else if (needsNeuralFaceUpgrade) {
+                // One-time upgrade from legacy geometry embeddings to bundled MobileFaceNet neural AI:
+                // Only resets face recognition data; keeps all OCR, documents, and locations intact!
+                dao.resetFaceIndexingOnly()
+                dao.deleteAllFaces()
+                dao.deleteAllClusters()
+                dao.deleteAllFaceRejections()
                 BitmapSafeDecoder.clearFaceThumbnailCache(context)
             }
 
@@ -294,16 +309,31 @@ class PhotoIndexingOrchestrator(
             val pipelineStartMs = System.currentTimeMillis()
 
             // =========================================================================
-            // STAGE 1: MULTI-CORE TURBO FACE + SMART EXIF STREAM
-            // Dedicated per-worker ML Kit FaceDetector pool + hardware micro-thumbnails
+            // STAGE 1: MULTI-CORE NEURAL FACE RECOGNITION + SMART EXIF STREAM
+            // Per-worker ML Kit FaceDetector + per-worker MobileFaceNet TFLite Interpreter
             // =========================================================================
             if (remainingFaces > 0 && scope.isActive) {
                 val clusterMutex = Mutex()
                 val inMemoryClusters = dao.getAllFaceClusters().map { entity ->
+                    val centroid = FaceRecognitionService.fromByteArray(entity.centroidBlob)
+                    val existingFaces = dao.getFacesForCluster(entity.id)
+                    val preloadedAnchors = mutableListOf<FloatArray>()
+                    for (f in existingFaces) {
+                        if (preloadedAnchors.size >= MAX_ANCHORS_PER_CLUSTER) break
+                        val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
+                        val distinctEnough = preloadedAnchors.none {
+                            FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f
+                        }
+                        if (distinctEnough || f.userConfirmed) {
+                            preloadedAnchors.add(vec)
+                        }
+                    }
+                    if (preloadedAnchors.isEmpty()) preloadedAnchors.add(centroid)
                     InMemoryCluster(
                         id = entity.id,
                         entity = entity,
-                        centroid = FaceRecognitionService.fromByteArray(entity.centroidBlob),
+                        centroid = centroid,
+                        anchors = preloadedAnchors,
                         photoCount = entity.photoCount,
                         representativeThumbPath = entity.representativeThumbPath
                     )
@@ -312,16 +342,18 @@ class PhotoIndexingOrchestrator(
                 var facesDone = (totalLibraryCount - remainingFaces).coerceAtLeast(0)
                 val stage1StartMs = System.currentTimeMillis()
                 var stage1ProcessedNow = 0
-                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(3, 6)
+                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(3, 5)
+                // Crisp thumbnail sizing so MobileFaceNet gets clear facial detail even in group shots
                 val stage1ThumbDim = when {
-                    remainingFaces > 4000 -> 224
-                    remainingFaces > 1500 -> 256
-                    else -> 320
+                    remainingFaces > 3000 -> 384
+                    remainingFaces > 1200 -> 420
+                    else -> 480
                 }
-                val stage1MinFaceSize = if (remainingFaces > 4000) 0.09f else 0.08f
+                val stage1MinFaceSize = if (remainingFaces > 4000) 0.08f else 0.065f
 
-                val workerDetectors = List(stage1Workers) {
-                    faceRecognition.createWorkerDetector(minFaceSize = stage1MinFaceSize)
+                val workerResources = List(stage1Workers) {
+                    faceRecognition.createWorkerDetector(minFaceSize = stage1MinFaceSize) to
+                        faceRecognition.createWorkerInterpreter(numThreads = 2)
                 }
 
                 try {
@@ -342,7 +374,7 @@ class PhotoIndexingOrchestrator(
                                 inputChannel.close()
                             }
 
-                            val workers = workerDetectors.map { detector ->
+                            val workers = workerResources.map { (detector, interpreter) ->
                                 launch(Dispatchers.Default) {
                                     for (photo in inputChannel) {
                                         waitIfPausedOrLowBattery()
@@ -350,6 +382,7 @@ class PhotoIndexingOrchestrator(
                                             photo = photo,
                                             thumbDim = stage1ThumbDim,
                                             workerDetector = detector,
+                                            workerInterpreter = interpreter,
                                             faceThreshold = faceThreshold,
                                             clusterMutex = clusterMutex,
                                             inMemoryClusters = inMemoryClusters
@@ -458,11 +491,19 @@ class PhotoIndexingOrchestrator(
                         }
                     }
                 } finally {
-                    workerDetectors.forEach { runCatching { it.close() } }
+                    workerResources.forEach { (detector, interpreter) ->
+                        runCatching { detector.close() }
+                        runCatching { interpreter?.close() }
+                    }
                 }
 
+                // Post-scan high-precision auto-consolidation of duplicate unnamed clusters
+                consolidateDuplicateClusters(mergeThreshold = maxOf(faceThreshold + 0.04f, 0.66f))
                 dao.refreshAllClusterCounts()
                 dao.pruneEmptyClusters()
+                if (faceRecognition.isUsingMobileFaceNetTflite) {
+                    preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
+                }
             }
 
             // =========================================================================
@@ -627,6 +668,7 @@ class PhotoIndexingOrchestrator(
         photo: IndexedPhotoEntity,
         thumbDim: Int,
         workerDetector: FaceDetector,
+        workerInterpreter: Interpreter?,
         faceThreshold: Float,
         clusterMutex: Mutex,
         inMemoryClusters: MutableList<InMemoryCluster>
@@ -653,7 +695,11 @@ class PhotoIndexingOrchestrator(
         val savedFaces = mutableListOf<PhotoFaceEntity>()
         if (bitmap != null) {
             try {
-                val detectedFaces = faceRecognition.detectAndEmbed(bitmap, workerDetector = workerDetector)
+                val detectedFaces = faceRecognition.detectAndEmbed(
+                    bitmap = bitmap,
+                    workerDetector = workerDetector,
+                    workerInterpreter = workerInterpreter
+                )
                 detectedFaces.forEachIndexed { faceIndex, face ->
                     val thumbPath = BitmapSafeDecoder.saveCroppedFaceThumbnail(
                         context = context,
@@ -667,6 +713,7 @@ class PhotoIndexingOrchestrator(
 
                     val clusterId = matchOrCreateClusterInMemory(
                         embedding = face.embedding,
+                        headYaw = face.headYaw,
                         photoId = photo.id,
                         photoUri = photo.contentUri,
                         thumbPath = thumbPath,
@@ -805,6 +852,7 @@ class PhotoIndexingOrchestrator(
 
     private suspend fun matchOrCreateClusterInMemory(
         embedding: FloatArray,
+        headYaw: Float,
         photoId: Long,
         photoUri: String,
         thumbPath: String?,
@@ -819,18 +867,45 @@ class PhotoIndexingOrchestrator(
         var best: InMemoryCluster? = null
         var bestScore = -1f
         for (cluster in inMemoryClusters) {
-            val sim = FaceRecognitionService.cosineSimilarity(embedding, cluster.centroid)
-            if (sim >= threshold && sim > bestScore) {
-                bestScore = sim
+            val centroidSim = FaceRecognitionService.cosineSimilarity(embedding, cluster.centroid)
+            val bestAnchorSim = if (cluster.anchors.isNotEmpty()) {
+                var maxA = -1f
+                for (anchor in cluster.anchors) {
+                    val s = FaceRecognitionService.cosineSimilarity(embedding, anchor)
+                    if (s > maxA) maxA = s
+                }
+                maxA
+            } else {
+                centroidSim
+            }
+            // Multi-prototype identity score: combines cluster average + best verified pose anchor
+            val score = if (cluster.anchors.size >= 2) {
+                maxOf(centroidSim, bestAnchorSim * 0.97f)
+            } else {
+                centroidSim
+            }
+            if (score >= threshold && score > bestScore) {
+                bestScore = score
                 best = cluster
             }
         }
         if (best != null) {
-            best.centroid = FaceRecognitionService.blendCentroid(
-                existing = best.centroid,
-                incoming = embedding,
-                existingWeight = best.photoCount
-            )
+            // Only blend clean/near-frontal faces strongly into the centroid to avoid pose drift
+            if (abs(headYaw) <= 34f || best.photoCount < 3) {
+                best.centroid = FaceRecognitionService.blendCentroid(
+                    existing = best.centroid,
+                    incoming = embedding,
+                    existingWeight = best.photoCount.coerceAtMost(40)
+                )
+            }
+            if (best.anchors.size < MAX_ANCHORS_PER_CLUSTER && abs(headYaw) <= 32f) {
+                val isDiverse = best.anchors.none {
+                    FaceRecognitionService.cosineSimilarity(it, embedding) >= 0.88f
+                }
+                if (isDiverse) {
+                    best.anchors.add(embedding)
+                }
+            }
             best.photoCount += 1
             if (best.representativeThumbPath == null && thumbPath != null) {
                 best.representativeThumbPath = thumbPath
@@ -857,12 +932,64 @@ class PhotoIndexingOrchestrator(
                     id = newId,
                     entity = baseEntity.copy(id = newId),
                     centroid = embedding,
+                    anchors = mutableListOf(embedding),
                     photoCount = 1,
                     representativeThumbPath = thumbPath,
                     dirty = false
                 )
             )
             newId
+        }
+    }
+
+    /**
+     * Post-scan high-precision consolidation: automatically merges duplicate unnamed clusters
+     * that clearly belong to the same neural identity (never merges two differently named people).
+     */
+    private suspend fun consolidateDuplicateClusters(mergeThreshold: Float) {
+        val clusters = dao.getAllFaceClusters()
+            .filter { !it.isHidden && it.photoCount > 0 }
+            .sortedByDescending { it.photoCount }
+        if (clusters.size < 2) return
+
+        val vectors = clusters.associate { it.id to FaceRecognitionService.fromByteArray(it.centroidBlob) }
+        val mergedInto = mutableMapOf<Long, Long>()
+
+        fun resolveRoot(id: Long): Long {
+            var cur = id
+            while (mergedInto.containsKey(cur)) {
+                cur = mergedInto[cur] ?: break
+            }
+            return cur
+        }
+
+        for (i in clusters.indices) {
+            val a = clusters[i]
+            val rootA = resolveRoot(a.id)
+            val vecA = vectors[rootA] ?: continue
+            val aNamed = !a.displayName.startsWith("Person ")
+
+            for (j in i + 1 until clusters.size) {
+                val b = clusters[j]
+                val rootB = resolveRoot(b.id)
+                if (rootA == rootB) continue
+                val bNamed = !b.displayName.startsWith("Person ")
+                // Never auto-merge two differently named people
+                if (aNamed && bNamed) continue
+
+                val vecB = vectors[rootB] ?: continue
+                val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
+                if (sim >= mergeThreshold) {
+                    val (targetId, sourceId) = when {
+                        aNamed && !bNamed -> rootA to rootB
+                        bNamed && !aNamed -> rootB to rootA
+                        else -> rootA to rootB
+                    }
+                    dao.reassignFacesToCluster(sourceId, targetId)
+                    dao.deleteClusterById(sourceId)
+                    mergedInto[sourceId] = targetId
+                }
+            }
         }
     }
 
@@ -1128,5 +1255,6 @@ class PhotoIndexingOrchestrator(
         private const val STAGE2_COMMIT_SIZE = 48
 
         private const val LOW_BATTERY_PAUSE_PCT = 15
+        private const val MAX_ANCHORS_PER_CLUSTER = 8
     }
 }

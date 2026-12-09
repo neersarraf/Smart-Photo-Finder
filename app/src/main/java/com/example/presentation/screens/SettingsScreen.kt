@@ -170,9 +170,9 @@ fun SettingsScreen(
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
-                        Text("Face Embedding Engine", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Face Recognition Engine", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            text = if (isUsingTfliteMobileFaceNet) "MobileFaceNet TFLite" else "ML Kit 192-D Fallback",
+                            text = if (isUsingTfliteMobileFaceNet) "MobileFaceNet Neural AI" else "ML Kit Fallback",
                             style = MonoMetricStyle,
                             color = MaterialTheme.colorScheme.tertiary
                         )
@@ -181,7 +181,7 @@ fun SettingsScreen(
                 if (!isUsingTfliteMobileFaceNet) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Optional: Place mobilefacenet.tflite in app/src/main/assets/models/ to automatically switch to TFLite inference.",
+                        text = "Offline MobileFaceNet model not found; using fallback detector.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -749,13 +749,13 @@ fun SettingsScreen(
                     )
                 }
                 Slider(
-                    value = settings.faceMatchThreshold,
+                    value = settings.faceMatchThreshold.coerceIn(0.45f, 0.85f),
                     onValueChange = onFaceThresholdChange,
-                    valueRange = 0.45f..0.90f,
+                    valueRange = 0.45f..0.85f,
                     modifier = Modifier.testTag("face_threshold_slider")
                 )
                 Text(
-                    text = "Higher values require stricter facial similarity; lower values group more angles together.",
+                    text = "Higher = stricter face identity match; lower = find more angles and lighting variations. Default 0.62 works best for MobileFaceNet.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

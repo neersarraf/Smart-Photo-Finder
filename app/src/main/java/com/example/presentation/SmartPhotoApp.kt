@@ -104,6 +104,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val faceClusters by viewModel.faceClusters.collectAsStateWithLifecycle()
     val visiblePeopleCount = remember(faceClusters) { faceClusters.count { !it.isHidden } }
     val showHiddenClusters by viewModel.showHiddenClusters.collectAsStateWithLifecycle()
+    val borderlineCandidates by viewModel.borderlineCandidates.collectAsStateWithLifecycle()
     val similarClusterSuggestions by viewModel.similarClusterSuggestions.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedPhotoIds.collectAsStateWithLifecycle()
     val deviceContacts by viewModel.deviceContacts.collectAsStateWithLifecycle()
@@ -286,6 +287,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     photos = filteredPhotos,
                                     totalPhotoCount = totalPhotoCount,
                                     faceClusters = faceClusters,
+                                    borderlineCandidates = borderlineCandidates,
                                     criteria = criteria,
                                     indexingProgress = indexingProgress,
                                     permissions = permissions,
@@ -294,7 +296,6 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onToggleQuickFilter = viewModel::toggleQuickFilter,
                                     onSortChange = viewModel::updateSort,
                                     onTogglePeopleMatchMode = viewModel::togglePeopleMatchMode,
-                                    onToggleSoloPerson = viewModel::toggleSoloForSelectedPerson,
                                     onToggleSmilingFilter = viewModel::toggleSmilingFilter,
                                     onToggleEyesOpenFilter = viewModel::toggleEyesOpenFilter,
                                     onToggleCloseUpFilter = viewModel::toggleCloseUpFilter,
@@ -321,6 +322,9 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onOpenPeopleTab = { navigateToTab(PeopleRoute) },
                                     onRenameCluster = viewModel::renameCluster,
                                     onMergeClusters = viewModel::mergeClusters,
+                                    onConfirmFaceMatch = viewModel::confirmFaceMatch,
+                                    onRejectFaceMatch = viewModel::rejectFaceMatch,
+                                    onSkipFaceCandidate = viewModel::skipFaceCandidate,
                                     availableUpdate = availableUpdate,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                     onShowMessage = viewModel::showMessage
@@ -333,6 +337,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     totalPhotoCount = totalPhotoCount,
                                     faceIndexedCount = faceIndexedPhotoCount,
                                     isScanningFaces = indexingProgress.isRunning && faceIndexedPhotoCount < totalPhotoCount,
+                                    isUsingNeuralFaceAi = viewModel.isUsingTfliteMobileFaceNet,
+                                    borderlineCandidates = borderlineCandidates,
                                     similarSuggestions = similarClusterSuggestions,
                                     showHiddenClusters = showHiddenClusters,
                                     visualSearchBusy = visualSearchBusy,
@@ -362,6 +368,9 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
                                     onMergeClusters = viewModel::mergeClusters,
                                     onDismissMergeSuggestion = viewModel::dismissMergeSuggestion,
+                                    onConfirmFaceMatch = viewModel::confirmFaceMatch,
+                                    onRejectFaceMatch = viewModel::rejectFaceMatch,
+                                    onSkipFaceCandidate = viewModel::skipFaceCandidate,
                                     onTogglePinned = viewModel::toggleClusterPinned,
                                     onToggleHidden = viewModel::toggleClusterHidden,
                                     onToggleShowHidden = viewModel::toggleShowHiddenClusters,

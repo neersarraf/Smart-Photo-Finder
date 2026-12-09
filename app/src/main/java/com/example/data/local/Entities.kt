@@ -93,7 +93,8 @@ data class PhotoFaceEntity(
     val rightEyeOpenProb: Float = -1f,
     val headYaw: Float = 0f,
     val headRoll: Float = 0f,
-    val faceAreaRatio: Float = 0f
+    val faceAreaRatio: Float = 0f,
+    val userConfirmed: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -144,6 +145,24 @@ data class FaceClusterEntity(
     override fun hashCode(): Int = id.hashCode()
 }
 
+/**
+ * Persistent negative feedback pairs recorded when the user taps "No, Different" during
+ * Yes/No face match confirmation or splits a face out of a person cluster.
+ */
+@Entity(
+    tableName = "face_rejections",
+    indices = [
+        Index(value = ["faceId", "clusterId"], unique = true),
+        Index(value = ["clusterId"])
+    ]
+)
+data class FaceRejectionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val faceId: Long,
+    val clusterId: Long,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "location_cache")
 data class LocationCacheEntity(
     @PrimaryKey val gridKey: String,
@@ -187,4 +206,16 @@ data class FaceWithClusterRow(
     val leftEyeOpenProb: Float = -1f,
     val rightEyeOpenProb: Float = -1f,
     val faceAreaRatio: Float = 0f
+)
+
+data class FaceWithPhotoMetaRow(
+    val faceId: Long,
+    val photoId: Long,
+    val photoUri: String,
+    val clusterId: Long?,
+    val faceThumbPath: String?,
+    @ColumnInfo(typeAffinity = ColumnInfo.BLOB)
+    val embeddingBlob: ByteArray,
+    val headYaw: Float = 0f,
+    val userConfirmed: Boolean = false
 )

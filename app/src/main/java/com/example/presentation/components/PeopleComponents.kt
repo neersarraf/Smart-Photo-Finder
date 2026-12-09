@@ -29,13 +29,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,8 +72,10 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.local.FaceClusterEntity
+import com.example.data.repository.FaceMatchCandidate
 import com.example.ui.theme.MonoMetricStyle
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * Returns true if this cluster still has an auto-generated placeholder label ("Person 1", etc.).
@@ -505,3 +514,314 @@ fun PeopleSearchStrip(
         }
     }
 }
+
+/**
+ * Compact high-contrast banner alerting the user to borderline neural face matches
+ * that can be confirmed with a single Yes / No tap to improve recognition accuracy.
+ */
+@Composable
+fun ConfirmFaceMatchBanner(
+    candidates: List<FaceMatchCandidate>,
+    onStartReview: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (candidates.isEmpty()) return
+    val distinctTargetPeople = remember(candidates) {
+        candidates.map { it.targetCluster }.distinctBy { it.id }.take(3)
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("confirm_face_match_banner"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
+                distinctTargetPeople.forEach { cluster ->
+                    PersonFaceAvatar(
+                        thumbPath = cluster.representativeThumbPath,
+                        fallbackPhotoUri = cluster.representativePhotoUri,
+                        contentDescription = cluster.displayName,
+                        size = 38.dp,
+                        borderColor = MaterialTheme.colorScheme.primary,
+                        borderWidth = 2.dp
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Confirm ${candidates.size} possible match${if (candidates.size == 1) "" else "es"}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = "Tap Yes/No to train offline face recognition",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FilledTonalButton(
+                onClick = onStartReview,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("confirm_face_match_review_button"),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text("Review", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+/**
+ * Rapid-fire Google Photos-style Yes / No match confirmation dialog.
+ * Shows the known person's portrait side-by-side with a borderline candidate face
+ * and a cropped preview of the candidate's full photo for context.
+ */
+@Composable
+fun FaceMatchReviewDialog(
+    candidates: List<FaceMatchCandidate>,
+    onConfirmYes: (FaceMatchCandidate) -> Unit,
+    onRejectNo: (FaceMatchCandidate) -> Unit,
+    onSkip: (FaceMatchCandidate) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val current = candidates.firstOrNull()
+    LaunchedEffect(current == null) {
+        if (current == null) {
+            onDismiss()
+        }
+    }
+    if (current == null) return
+
+    val context = LocalContext.current
+    val matchPercent = (current.similarity * 100f).roundToInt().coerceIn(45, 99)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Is this also ${current.targetCluster.displayName}?",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Confirming trains MobileFaceNet for better accuracy",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = "1 of ${candidates.size}",
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("face_match_review_dialog"),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Side-by-side circular portraits: Known Face <-> Candidate Face
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PersonFaceAvatar(
+                            thumbPath = current.targetCluster.representativeThumbPath,
+                            fallbackPhotoUri = current.targetCluster.representativePhotoUri,
+                            contentDescription = current.targetCluster.displayName,
+                            size = 86.dp,
+                            borderColor = MaterialTheme.colorScheme.primary,
+                            borderWidth = 2.5.dp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = current.targetCluster.displayName,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${current.targetCluster.photoCount} photos",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SwapHoriz,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Text(
+                                text = "$matchPercent%",
+                                style = MonoMetricStyle,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PersonFaceAvatar(
+                            thumbPath = current.faceThumbPath,
+                            fallbackPhotoUri = current.photoUri,
+                            contentDescription = "Candidate face",
+                            size = 86.dp,
+                            borderColor = MaterialTheme.colorScheme.secondary,
+                            borderWidth = 2.5.dp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Possible Match",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "New angle / light",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Small full-photo context preview so user can recognize clothes/setting
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(132.dp)
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(Uri.parse(current.photoUri))
+                            .size(480)
+                            .bitmapConfig(Bitmap.Config.RGB_565)
+                            .crossfade(false)
+                            .build(),
+                        contentDescription = "Candidate photo preview",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                // Tactile Yes / No primary buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onRejectNo(current) },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("face_match_reject_button")
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("No, Different", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = { onConfirmYes(current) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("face_match_confirm_button")
+                    ) {
+                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Yes, Same", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSkip(current) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("face_match_skip_button")
+            ) {
+                Text("Skip")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("face_match_done_button")
+            ) {
+                Text("Done")
+            }
+        }
+    )
+}
+

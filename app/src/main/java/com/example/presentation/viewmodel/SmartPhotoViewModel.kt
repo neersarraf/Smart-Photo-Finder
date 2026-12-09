@@ -12,6 +12,7 @@ import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
+import com.example.data.repository.FaceMatchCandidate
 import com.example.data.repository.SimilarClusterSuggestion
 import com.example.data.repository.SmartPhotoRepository
 import com.example.data.update.GitHubUpdateChecker
@@ -137,6 +138,15 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _dismissedMergePairs = MutableStateFlow<Set<String>>(emptySet())
 
+    private val _skippedCandidateKeys = MutableStateFlow<Set<String>>(emptySet())
+    private val _borderlineCandidates = MutableStateFlow<List<FaceMatchCandidate>>(emptyList())
+    val borderlineCandidates: StateFlow<List<FaceMatchCandidate>> = combine(
+        _borderlineCandidates,
+        _skippedCandidateKeys
+    ) { list, skipped ->
+        list.filter { "${it.faceId}_${it.targetCluster.id}" !in skipped }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val similarClusterSuggestions: StateFlow<List<SimilarClusterSuggestion>> = combine(
         faceClusters,
         _dismissedMergePairs
@@ -160,6 +170,16 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
 
     private var hasCheckedUpdatesOnLaunch: Boolean = false
+
+    init {
+        viewModelScope.launch {
+            repository.faceClusters
+                .debounce(450L)
+                .collect {
+                    _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+                }
+        }
+    }
 
     fun refreshPermissions(autoSyncIfGranted: Boolean = false) {
         val snap = PermissionManager.snapshot(getApplication())
@@ -338,15 +358,10 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         includedIds: Set<Long>,
         excludedIds: Set<Long> = emptySet(),
         matchAllTogether: Boolean = true,
-        soloOnly: Boolean = false,
         smilingOnly: Boolean = false
     ) {
         if (includedIds.isEmpty() && excludedIds.isEmpty()) return
-        val mode = when {
-            soloOnly && includedIds.size == 1 -> FaceFilterMode.SINGLE_PERSON
-            includedIds.isNotEmpty() -> FaceFilterMode.SPECIFIC_PEOPLE
-            else -> null
-        }
+        val mode = if (includedIds.isNotEmpty()) FaceFilterMode.SPECIFIC_PEOPLE else null
         _filterCriteria.value = PhotoFilterCriteria(
             faceFilterMode = mode,
             selectedClusterIds = includedIds,
@@ -358,17 +373,6 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun togglePeopleMatchMode() {
         _filterCriteria.update { it.copy(peopleMatchAll = !it.peopleMatchAll) }
-    }
-
-    fun toggleSoloForSelectedPerson() {
-        _filterCriteria.update { cur ->
-            val nextMode = if (cur.faceFilterMode == FaceFilterMode.SINGLE_PERSON) {
-                if (cur.selectedClusterIds.isNotEmpty()) FaceFilterMode.SPECIFIC_PEOPLE else null
-            } else {
-                FaceFilterMode.SINGLE_PERSON
-            }
-            cur.copy(faceFilterMode = nextMode)
-        }
     }
 
     fun toggleSmilingFilter() {
@@ -542,13 +546,15 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun renameCluster(clusterId: Long, newName: String) {
         viewModelScope.launch {
             repository.renameCluster(clusterId, newName)
-            showMessage("Renamed to $newName")
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            showMessage("Saved name: $newName")
         }
     }
 
     fun linkClusterToContact(clusterId: Long, contact: DeviceContact) {
         viewModelScope.launch {
             repository.linkClusterToContact(clusterId, contact)
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
             showMessage("Linked to ${contact.name}")
         }
     }
@@ -556,7 +562,41 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun mergeClusters(sourceId: Long, targetId: Long) {
         viewModelScope.launch {
             repository.mergeClusters(sourceId, targetId)
-            showMessage("Merged face clusters")
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            showMessage("Merged matching faces together")
+        }
+    }
+
+    fun confirmFaceMatch(candidate: FaceMatchCandidate) {
+        viewModelScope.launch {
+            val added = repository.confirmFaceMatch(candidate.faceId, candidate.targetCluster.id)
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            if (added > 1) {
+                showMessage("Added $added matching photos to ${candidate.targetCluster.displayName}")
+            } else if (added == 1) {
+                showMessage("Confirmed as ${candidate.targetCluster.displayName}")
+            }
+        }
+    }
+
+    fun rejectFaceMatch(candidate: FaceMatchCandidate) {
+        viewModelScope.launch {
+            repository.rejectFaceMatch(candidate.faceId, candidate.targetCluster.id)
+            _borderlineCandidates.update { list ->
+                list.filterNot { it.faceId == candidate.faceId && it.targetCluster.id == candidate.targetCluster.id }
+            }
+        }
+    }
+
+    fun skipFaceCandidate(candidate: FaceMatchCandidate) {
+        val key = "${candidate.faceId}_${candidate.targetCluster.id}"
+        _skippedCandidateKeys.update { it + key }
+    }
+
+    fun refreshBorderlineCandidates() {
+        viewModelScope.launch {
+            _skippedCandidateKeys.value = emptySet()
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
         }
     }
 
@@ -585,6 +625,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun reassignFaceToCluster(faceId: Long, targetClusterId: Long, targetName: String) {
         viewModelScope.launch {
             repository.reassignFaceToCluster(faceId, targetClusterId)
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
             showMessage("Moved face to $targetName")
         }
     }
@@ -592,7 +633,8 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun splitFaceToNewCluster(faceId: Long, photoUri: String, newName: String) {
         viewModelScope.launch {
             repository.splitFaceToNewCluster(faceId, photoUri, newName)
-            showMessage("Split face into ${newName.ifBlank { "new person" }}")
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            showMessage("Separated face into ${newName.ifBlank { "new person" }}")
         }
     }
 

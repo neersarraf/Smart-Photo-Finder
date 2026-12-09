@@ -157,6 +157,16 @@ jobs:
           fi
           echo "Successfully decoded permanent unified debug.keystore matching AI Studio."
 
+      - name: Verify bundled offline MobileFaceNet AI model
+        run: |
+          MODEL_FILE="app/src/main/assets/models/mobilefacenet.tflite"
+          if [ ! -s "$MODEL_FILE" ]; then
+            echo "ERROR: Bundled offline MobileFaceNet model missing at $MODEL_FILE"
+            exit 1
+          fi
+          MODEL_BYTES=$(stat -c%s "$MODEL_FILE")
+          echo "Verified bundled offline MobileFaceNet model ($MODEL_BYTES bytes)."
+
       - name: Build signed Release APK with version series & auto-update repo
         if: steps.signing.outputs.signed_release == 'true'
         env:

@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -92,6 +93,7 @@ import com.example.data.local.IndexedPhotoEntity
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.permissions.PhotoAccessLevel
+import com.example.data.repository.FaceMatchCandidate
 import com.example.domain.model.FaceFilterMode
 import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
@@ -99,6 +101,7 @@ import com.example.domain.model.LocationFilterMode
 import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
+import com.example.presentation.components.FaceMatchReviewDialog
 import com.example.presentation.components.IndexingProgressBanner
 import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.NamePersonDialog
@@ -118,7 +121,7 @@ private data class QuickChipItem(
 
 private val QuickChips = listOf(
     QuickChipItem("ALL", "All"),
-    QuickChipItem("FACES", "Faces"),
+    QuickChipItem("FACES", "People"),
     QuickChipItem("HANDWRITTEN", "Handwritten"),
     QuickChipItem("TYPED", "Typed Docs"),
     QuickChipItem("SCREENSHOTS", "Screenshots"),
@@ -133,6 +136,7 @@ fun HomeSearchScreen(
     photos: List<IndexedPhotoEntity>,
     totalPhotoCount: Int,
     faceClusters: List<com.example.data.local.FaceClusterEntity>,
+    borderlineCandidates: List<FaceMatchCandidate> = emptyList(),
     criteria: PhotoFilterCriteria,
     indexingProgress: IndexingProgress,
     permissions: PermissionSnapshot,
@@ -141,7 +145,6 @@ fun HomeSearchScreen(
     onToggleQuickFilter: (String) -> Unit,
     onSortChange: (PhotoSortOption) -> Unit,
     onTogglePeopleMatchMode: () -> Unit,
-    onToggleSoloPerson: () -> Unit,
     onToggleSmilingFilter: () -> Unit = {},
     onToggleEyesOpenFilter: () -> Unit = {},
     onToggleCloseUpFilter: () -> Unit = {},
@@ -165,6 +168,9 @@ fun HomeSearchScreen(
     onOpenPeopleTab: () -> Unit = {},
     onRenameCluster: (Long, String) -> Unit = { _, _ -> },
     onMergeClusters: (Long, Long) -> Unit = { _, _ -> },
+    onConfirmFaceMatch: (FaceMatchCandidate) -> Unit = {},
+    onRejectFaceMatch: (FaceMatchCandidate) -> Unit = {},
+    onSkipFaceCandidate: (FaceMatchCandidate) -> Unit = {},
     availableUpdate: GitHubReleaseInfo? = null,
     onDismissUpdateBanner: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
@@ -173,6 +179,7 @@ fun HomeSearchScreen(
     val haptic = LocalHapticFeedback.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<com.example.data.local.FaceClusterEntity?>(null) }
+    var reviewClusterId by remember { mutableStateOf<Long?>(null) }
 
     val activeVisibleClusters = remember(faceClusters) {
         faceClusters.filter { !it.isHidden }
@@ -200,6 +207,19 @@ fun HomeSearchScreen(
             onSaveName = { newName -> onRenameCluster(target.id, newName) },
             onMergeIntoExisting = { targetId -> onMergeClusters(target.id, targetId) },
             onDismiss = { renameTarget = null }
+        )
+    }
+
+    reviewClusterId?.let { targetClusterId ->
+        val scopedCandidates = remember(borderlineCandidates, targetClusterId) {
+            borderlineCandidates.filter { it.targetCluster.id == targetClusterId }
+        }
+        FaceMatchReviewDialog(
+            candidates = scopedCandidates,
+            onConfirmYes = onConfirmFaceMatch,
+            onRejectNo = onRejectFaceMatch,
+            onSkip = onSkipFaceCandidate,
+            onDismiss = { reviewClusterId = null }
         )
     }
 
@@ -403,15 +423,19 @@ fun HomeSearchScreen(
                     }
                 }
 
-                // Active Advanced Face & People Filter Banner
+                // Active Recognized People Filter Banner
                 val hasActiveFaceBanner = criteria.selectedClusterIds.isNotEmpty() ||
                     criteria.excludedClusterIds.isNotEmpty() ||
-                    criteria.hasFaceQualityFilters() ||
-                    (criteria.faceFilterMode != null && criteria.faceFilterMode != FaceFilterMode.ANY_FACE)
+                    criteria.hasFaceQualityFilters()
 
                 if (hasActiveFaceBanner) {
                     val activePeople = faceClusters.filter { it.id in criteria.selectedClusterIds }
                     val excludedPeople = faceClusters.filter { it.id in criteria.excludedClusterIds }
+                    val singlePerson = if (activePeople.size == 1 && excludedPeople.isEmpty()) activePeople.first() else null
+                    val singlePersonCandidates = remember(borderlineCandidates, singlePerson?.id) {
+                        if (singlePerson == null) emptyList()
+                        else borderlineCandidates.filter { it.targetCluster.id == singlePerson.id }
+                    }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
@@ -480,19 +504,13 @@ fun HomeSearchScreen(
                                         if (criteria.selectedClusterIds.size > 1) {
                                             add(if (criteria.peopleMatchAll) "Together in frame" else "Any selected")
                                         }
-                                        if (criteria.faceFilterMode != null &&
-                                            criteria.faceFilterMode != FaceFilterMode.SPECIFIC_PEOPLE &&
-                                            criteria.faceFilterMode != FaceFilterMode.ANY_FACE
-                                        ) {
-                                            add(criteria.faceFilterMode.label)
-                                        }
                                         if (criteria.smilingOnly) add("Smiling")
                                         if (criteria.eyesOpenOnly) add("Eyes Open")
                                         if (criteria.frontFacingOnly) add("Front-Facing")
                                         if (criteria.closeUpOnly) add("Close-Up")
                                     }
                                     Text(
-                                        text = subParts.joinToString(" • ").ifEmpty { "Active face filter" },
+                                        text = subParts.joinToString(" • ").ifEmpty { "Matching face photos" },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                                         maxLines = 1,
@@ -549,12 +567,20 @@ fun HomeSearchScreen(
                                             label = { Text(if (criteria.peopleMatchAll) "Together" else "Any") }
                                         )
                                     }
-                                } else if (criteria.selectedClusterIds.size == 1) {
+                                } else if (singlePerson != null && singlePersonCandidates.isNotEmpty()) {
                                     item {
                                         FilterChip(
-                                            selected = criteria.faceFilterMode == FaceFilterMode.SINGLE_PERSON,
-                                            onClick = onToggleSoloPerson,
-                                            label = { Text("Solo") }
+                                            selected = true,
+                                            onClick = { reviewClusterId = singlePerson.id },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Filled.AutoAwesome,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            },
+                                            label = { Text("Confirm +${singlePersonCandidates.size} more") },
+                                            modifier = Modifier.testTag("active_person_confirm_matches_chip")
                                         )
                                     }
                                 }

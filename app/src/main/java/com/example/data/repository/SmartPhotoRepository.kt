@@ -11,6 +11,7 @@ import com.example.data.contacts.ContactsService
 import com.example.data.indexing.PhotoIndexingOrchestrator
 import com.example.data.local.CategoryCountRow
 import com.example.data.local.FaceClusterEntity
+import com.example.data.local.FaceRejectionEntity
 import com.example.data.local.FaceWithClusterRow
 import com.example.data.local.FilterQueryBuilder
 import com.example.data.local.FolderCountRow
@@ -46,6 +47,19 @@ data class SimilarClusterSuggestion(
     val pairKey: String
         get() = "${minOf(source.id, target.id)}_${maxOf(source.id, target.id)}"
 }
+
+/**
+ * A borderline face match candidate surfaced for rapid Google Photos-style Yes / No confirmation.
+ */
+data class FaceMatchCandidate(
+    val faceId: Long,
+    val photoId: Long,
+    val photoUri: String,
+    val faceThumbPath: String?,
+    val currentClusterId: Long?,
+    val targetCluster: FaceClusterEntity,
+    val similarity: Float
+)
 
 class SmartPhotoRepository(
     private val context: Context,
@@ -167,6 +181,7 @@ class SmartPhotoRepository(
 
     suspend fun splitFaceToNewCluster(faceId: Long, photoUri: String, newName: String) {
         val face = dao.getFaceById(faceId) ?: return
+        val oldClusterId = face.clusterId
         val cleanName = newName.trim().ifEmpty { "Person ${dao.getAllFaceClusters().size + 1}" }
         val newClusterId = dao.insertCluster(
             FaceClusterEntity(
@@ -182,9 +197,176 @@ class SmartPhotoRepository(
                 photoCount = 1
             )
         )
-        dao.reassignSingleFace(faceId, newClusterId)
+        dao.reassignAndConfirmFace(faceId, newClusterId, confirmed = true)
+        if (oldClusterId != null && oldClusterId != newClusterId) {
+            dao.insertFaceRejection(FaceRejectionEntity(faceId = faceId, clusterId = oldClusterId))
+            recomputeClusterCentroid(oldClusterId)
+        }
         dao.refreshAllClusterCounts()
         dao.pruneEmptyClusters()
+    }
+
+    /**
+     * Computes borderline face match candidates for named people (or a specific person) using
+     * multi-prototype neural similarity against unnamed clusters, filtering out user rejections.
+     */
+    suspend fun computeBorderlineMatchCandidates(
+        targetClusterId: Long? = null,
+        maxCandidates: Int = 30
+    ): List<FaceMatchCandidate> = withContext(Dispatchers.Default) {
+        val threshold = preferences.settingsFlow.first().faceMatchThreshold
+        val minBorderline = (threshold - 0.16f).coerceAtLeast(0.42f)
+
+        val allClusters = dao.getAllFaceClusters().filter { !it.isHidden && it.photoCount > 0 }
+        if (allClusters.isEmpty()) return@withContext emptyList()
+        val clusterById = allClusters.associateBy { it.id }
+
+        val namedTargets = if (targetClusterId != null) {
+            listOfNotNull(clusterById[targetClusterId])
+        } else {
+            allClusters.filter { !it.displayName.startsWith("Person ") || !it.contactName.isNullOrBlank() }
+        }
+        if (namedTargets.isEmpty()) return@withContext emptyList()
+
+        val allFaces = dao.getAllFacesWithPhotoMeta()
+        if (allFaces.isEmpty()) return@withContext emptyList()
+
+        val facesByCluster = allFaces.groupBy { it.clusterId }
+        val rejectedPairs = dao.getAllFaceRejections()
+            .map { "${it.faceId}_${it.clusterId}" }
+            .toHashSet()
+
+        // Build multi-prototype anchor pool (centroid + up to 8 confirmed/best faces) per target person
+        val targetPrototypes = namedTargets.associate { cluster ->
+            val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
+            val anchors = mutableListOf(centroid)
+            val clusterFaces = facesByCluster[cluster.id].orEmpty()
+                .sortedByDescending { if (it.userConfirmed) 2 else 1 }
+            for (f in clusterFaces) {
+                if (anchors.size >= 9) break
+                val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
+                if (f.userConfirmed || anchors.none { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f }) {
+                    anchors.add(vec)
+                }
+            }
+            cluster.id to anchors
+        }
+
+        // Only propose faces from UNNAMED clusters (never steal faces already assigned to another named person)
+        val candidatePool = allFaces.filter { face ->
+            val owner = face.clusterId?.let { clusterById[it] }
+            val ownerIsNamed = owner != null && (!owner.displayName.startsWith("Person ") || !owner.contactName.isNullOrBlank())
+            !ownerIsNamed
+        }
+
+        val matches = mutableListOf<FaceMatchCandidate>()
+        for (face in candidatePool) {
+            val faceVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
+            var bestTarget: FaceClusterEntity? = null
+            var bestSim = -1f
+
+            for (target in namedTargets) {
+                if (face.clusterId == target.id) continue
+                if ("${face.faceId}_${target.id}" in rejectedPairs) continue
+                val prototypes = targetPrototypes[target.id] ?: continue
+                var maxProtoSim = -1f
+                for (proto in prototypes) {
+                    val s = FaceRecognitionService.cosineSimilarity(faceVec, proto)
+                    if (s > maxProtoSim) maxProtoSim = s
+                }
+                if (maxProtoSim >= minBorderline && maxProtoSim > bestSim) {
+                    bestSim = maxProtoSim
+                    bestTarget = target
+                }
+            }
+
+            if (bestTarget != null) {
+                matches.add(
+                    FaceMatchCandidate(
+                        faceId = face.faceId,
+                        photoId = face.photoId,
+                        photoUri = face.photoUri,
+                        faceThumbPath = face.faceThumbPath,
+                        currentClusterId = face.clusterId,
+                        targetCluster = bestTarget,
+                        similarity = bestSim
+                    )
+                )
+            }
+        }
+
+        matches.sortedByDescending { it.similarity }.take(maxCandidates)
+    }
+
+    /**
+     * User tapped "Yes, Same Person": assigns face to target person, marks it as a confirmed
+     * identity anchor, recomputes weighted centroid, and pulls along closely matching siblings
+     * from the same unnamed cluster.
+     */
+    suspend fun confirmFaceMatch(faceId: Long, targetClusterId: Long): Int = withContext(Dispatchers.IO) {
+        val face = dao.getFaceById(faceId) ?: return@withContext 0
+        val oldClusterId = face.clusterId
+        val confirmedVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
+        val threshold = preferences.settingsFlow.first().faceMatchThreshold
+
+        dao.reassignAndConfirmFace(faceId, targetClusterId, confirmed = true)
+        dao.deleteFaceRejection(faceId, targetClusterId)
+        var addedCount = 1
+
+        // Ripple auto-pull: if the old unnamed cluster has sibling faces that strongly match this confirmed face, pull them too!
+        if (oldClusterId != null && oldClusterId != targetClusterId) {
+            val oldCluster = dao.getClusterById(oldClusterId)
+            val oldIsUnnamed = oldCluster != null && oldCluster.displayName.startsWith("Person ") && oldCluster.contactName.isNullOrBlank()
+            if (oldIsUnnamed) {
+                val rejectedSet = dao.getAllFaceRejections()
+                    .filter { it.clusterId == targetClusterId }
+                    .map { it.faceId }
+                    .toHashSet()
+                val siblings = dao.getFacesForCluster(oldClusterId)
+                for (sib in siblings) {
+                    if (sib.id == faceId || sib.id in rejectedSet) continue
+                    val sibVec = FaceRecognitionService.fromByteArray(sib.embeddingBlob)
+                    val sim = FaceRecognitionService.cosineSimilarity(confirmedVec, sibVec)
+                    if (sim >= maxOf(threshold, 0.62f)) {
+                        dao.reassignSingleFace(sib.id, targetClusterId)
+                        addedCount++
+                    }
+                }
+            }
+        }
+
+        recomputeClusterCentroid(targetClusterId)
+        if (oldClusterId != null && oldClusterId != targetClusterId) {
+            recomputeClusterCentroid(oldClusterId)
+        }
+        dao.refreshAllClusterCounts()
+        dao.pruneEmptyClusters()
+        addedCount
+    }
+
+    /**
+     * User tapped "No, Different": permanently records rejection so this face is never
+     * suggested for this person again.
+     */
+    suspend fun rejectFaceMatch(faceId: Long, targetClusterId: Long) {
+        dao.insertFaceRejection(FaceRejectionEntity(faceId = faceId, clusterId = targetClusterId))
+    }
+
+    private suspend fun recomputeClusterCentroid(clusterId: Long) {
+        val cluster = dao.getClusterById(clusterId) ?: return
+        val faces = dao.getFacesForCluster(clusterId)
+        if (faces.isEmpty()) return
+        val weighted = faces.map { f ->
+            val weight = if (f.userConfirmed) 2.2f else 1.0f
+            FaceRecognitionService.fromByteArray(f.embeddingBlob) to weight
+        }
+        val newCentroid = FaceRecognitionService.computeWeightedCentroid(weighted) ?: return
+        dao.updateCluster(
+            cluster.copy(
+                centroidBlob = FaceRecognitionService.toByteArray(newCentroid),
+                photoCount = faces.map { it.photoId }.distinct().size
+            )
+        )
     }
 
     fun computeSimilarClusterSuggestions(
@@ -297,6 +479,7 @@ class SmartPhotoRepository(
         dao.resetAllIndexingFlags()
         dao.deleteAllFaces()
         dao.deleteAllClusters()
+        dao.deleteAllFaceRejections()
         dao.clearLocationCache()
         database.clearFtsTable()
         com.example.data.ai.BitmapSafeDecoder.clearFaceThumbnailCache(context)
