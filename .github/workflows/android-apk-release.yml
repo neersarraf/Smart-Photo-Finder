@@ -238,12 +238,19 @@ jobs:
             echo "Verifying APK with $APKSIGNER ..."
             VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
             echo "$VERIFY_OUT"
-            SIGNING_CERT_SHA256="$(echo "$VERIFY_OUT" | awk -F'SHA-256 digest:' '/Signer #1 certificate SHA-256 digest:/ {gsub(/[^0-9a-fA-F]/, "", $2); print toupper($2); exit}')"
+            # Supports both build-tools <=36 ("Signer #1 certificate SHA-256 digest:")
+            # and build-tools 37+ ("V2 Signer: certificate SHA-256 digest:" / "V3 Signer: ...")
+            SIGNING_CERT_SHA256="$(echo "$VERIFY_OUT" | awk -F'certificate SHA-256 digest:' '/certificate SHA-256 digest:/ {gsub(/[^0-9a-fA-F]/, "", $2); print toupper($2); exit}')"
           else
             echo "apksigner not found in SDK_DIR=$SDK_DIR; falling back to keytool certificate inspection."
-            CERT_OUT="$(keytool -printcert -jarfile "$OUT_APK")"
+            CERT_OUT="$(keytool -printcert -jarfile "$OUT_APK" 2>/dev/null || true)"
             echo "$CERT_OUT"
             SIGNING_CERT_SHA256="$(echo "$CERT_OUT" | awk -F'SHA256:' '/SHA256:/ {gsub(/[^0-9a-fA-F]/, "", $2); print toupper($2); exit}')"
+          fi
+
+          # Final fallback: read certificate SHA-256 directly from the keystore used to sign
+          if [ -z "$SIGNING_CERT_SHA256" ] && [ "$SIGNED_RELEASE" != "true" ] && [ -f debug.keystore ]; then
+            SIGNING_CERT_SHA256="$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | awk -F'SHA256:' '/SHA256:/ {gsub(/[^0-9a-fA-F]/, "", $2); print toupper($2); exit}')"
           fi
 
           if [ -z "$SIGNING_CERT_SHA256" ]; then
