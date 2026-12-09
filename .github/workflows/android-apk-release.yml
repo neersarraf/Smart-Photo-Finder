@@ -124,38 +124,47 @@ jobs:
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${TAG} (versionName=${CLEAN_VER}, versionCode=${VERSION_CODE})"
 
-      - name: Check optional custom release keystore secrets
+      - name: Prepare permanent signing keystore (Release Secret -> Unified Key -> Deterministic CI Key)
         id: signing
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
+          chmod +x gradlew || true
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
             echo "signed_release=true" >> "$GITHUB_OUTPUT"
             echo "signing_mode=custom-release-secret" >> "$GITHUB_OUTPUT"
-          else
+            echo "Using custom production release keystore from GitHub Secrets."
+          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            rm -f debug.keystore
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
             echo "signed_release=false" >> "$GITHUB_OUTPUT"
-            echo "signing_mode=unified-repo-keystore" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=secret-unified-keystore" >> "$GITHUB_OUTPUT"
+            echo "Using unified keystore from GitHub Secret DEBUG_KEYSTORE_BASE64."
+          elif [ -f debug.keystore.base64 ] && [ -s debug.keystore.base64 ]; then
+            rm -f debug.keystore
+            base64 --decode debug.keystore.base64 > debug.keystore
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=repo-unified-keystore" >> "$GITHUB_OUTPUT"
+            echo "Using unified keystore decoded from repository debug.keystore.base64."
+          else
+            rm -f debug.keystore
+            python3 .github/scripts/generate_deterministic_debug_keystore.py \
+              "smartphotofinder-ci-debug:${REPO_SLUG}" \
+              debug.keystore
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=deterministic-ci-keystore" >> "$GITHUB_OUTPUT"
+            echo "Generated permanent deterministic CI keystore (identical across every future release)."
           fi
-          chmod +x gradlew || true
 
-      - name: Decode permanent unified keystore (matches AI Studio forever)
-        if: steps.signing.outputs.signed_release != 'true'
-        run: |
-          if [ ! -f debug.keystore.base64 ]; then
-            echo "ERROR: debug.keystore.base64 is missing from repository root."
-            echo "Refusing to generate a random temporary key because random keys break phone upgrades ('App not installed')."
+          if [ ! -s my-upload-key.jks ] && [ ! -s debug.keystore ]; then
+            echo "ERROR: No valid signing keystore was prepared."
             exit 1
           fi
-          rm -f debug.keystore
-          base64 --decode debug.keystore.base64 > debug.keystore
-          if [ ! -s debug.keystore ]; then
-            echo "ERROR: Decoded debug.keystore is empty."
-            exit 1
-          fi
-          echo "Successfully decoded permanent unified debug.keystore matching AI Studio."
 
       - name: Verify bundled offline MobileFaceNet AI model
         run: |
@@ -299,10 +308,10 @@ jobs:
             - **Direct APK Download:** ${{ steps.package.outputs.apk_download_url }}
             - **APK File:** `${{ steps.package.outputs.apk_filename }}` (${{ steps.package.outputs.apk_size }})
             - **APK SHA-256:** `${{ steps.package.outputs.apk_sha256 }}`
-            - **Signing Key Fingerprint (SHA-256):** `${{ steps.package.outputs.signing_cert_short }}` (Unified AI Studio + GitHub key)
+            - **Signing Key Fingerprint (SHA-256):** `${{ steps.package.outputs.signing_cert_short }}` (`${{ steps.signing.outputs.signing_mode }}`)
             - **Auto-Update Pre-Configured:** This APK automatically checks `${{ github.repository }}` for future releases on launch.
 
-            > **Upgrading from an older temporary-key GitHub build?** If Android shows "App not installed" once, uninstall the old app once and install this unified-key APK. Every future update from GitHub or AI Studio will install directly over it without uninstalling.
+            > **Upgrading from an older temporary-key GitHub build?** If Android shows "App not installed" once, uninstall the old app once and install this permanent-key APK. Every future GitHub Release update will install directly over it without uninstalling.
           files: |
             ${{ steps.package.outputs.apk_path }}
             dist/latest-release.json
