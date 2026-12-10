@@ -263,6 +263,58 @@ class SmartPhotoRepository(
     }
 
     /**
+     * Re-groups all stored 192-D face embeddings into clean, pure person clusters in ~1-2s
+     * without re-decoding or re-scanning photo files.
+     */
+    suspend fun reclusterStoredFacesCleanly(thresholdOverride: Float? = null): Int =
+        indexer.reclusterStoredFacesCleanly(thresholdOverride)
+
+    suspend fun ensureClusterPurityUpgradedIfNeeded(): Boolean =
+        indexer.ensureClusterPurityUpgradedIfNeeded()
+
+    /**
+     * Removes one or more wrongly-grouped photos from a person's album ("Not this person"),
+     * records permanent negative rejections so they never merge back into this person,
+     * moves them into a separate unnamed cluster, and recomputes the person's pure centroid.
+     */
+    suspend fun removePhotosFromCluster(photoIds: List<Long>, clusterId: Long): Int = withContext(Dispatchers.IO) {
+        if (photoIds.isEmpty()) return@withContext 0
+        val faceIds = dao.getFaceIdsForPhotosInCluster(photoIds, clusterId)
+        if (faceIds.isEmpty()) return@withContext 0
+
+        val faces = faceIds.mapNotNull { dao.getFaceById(it) }
+        if (faces.isEmpty()) return@withContext 0
+
+        val firstFace = faces.first()
+        val repPhotoUri = dao.getPhotoById(firstFace.photoId)?.contentUri
+        val nextNum = dao.getAllFaceClusters().size + 1
+        val splitClusterId = dao.insertCluster(
+            FaceClusterEntity(
+                displayName = "Person $nextNum",
+                representativePhotoId = firstFace.photoId,
+                representativePhotoUri = repPhotoUri,
+                representativeThumbPath = firstFace.faceThumbPath,
+                representativeBoxLeft = firstFace.boxLeft,
+                representativeBoxTop = firstFace.boxTop,
+                representativeBoxWidth = firstFace.boxWidth,
+                representativeBoxHeight = firstFace.boxHeight,
+                centroidBlob = firstFace.embeddingBlob,
+                photoCount = faces.map { it.photoId }.distinct().size
+            )
+        )
+
+        for (face in faces) {
+            dao.insertFaceRejection(FaceRejectionEntity(faceId = face.id, clusterId = clusterId))
+            dao.reassignAndConfirmFace(face.id, splitClusterId, confirmed = false)
+        }
+        recomputeClusterCentroid(clusterId)
+        recomputeClusterCentroid(splitClusterId)
+        dao.refreshAllClusterCounts()
+        dao.pruneEmptyClusters()
+        faces.size
+    }
+
+    /**
      * Silently auto-merges high-confidence (>=85%) matches without asking the user:
      * 1) Pulls unnamed faces whose multi-prototype similarity to a named person is >= 0.85f
      * 2) Merges duplicate unnamed clusters whose centroid similarity is >= 0.85f
@@ -322,9 +374,12 @@ class SmartPhotoRepository(
                     if (face.clusterId == target.id) continue
                     if ("${face.faceId}_${target.id}" in rejectedPairs) continue
                     val prototypes = targetPrototypes[target.id] ?: continue
-                    var maxSim = -1f
-                    for (proto in prototypes) {
-                        val s = FaceRecognitionService.cosineSimilarity(faceVec, proto)
+                    // Hard centroid floor: prototypes[0] is the cluster centroid
+                    val centroidSim = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[0])
+                    if (centroidSim < autoMergeThreshold - 0.04f) continue
+                    var maxSim = centroidSim
+                    for (idx in 1 until prototypes.size) {
+                        val s = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[idx])
                         if (s > maxSim) maxSim = s
                     }
                     if (maxSim >= autoMergeThreshold && maxSim > bestSim) {
@@ -341,44 +396,38 @@ class SmartPhotoRepository(
             }
         }
 
-        // Pass 2: Silently merge duplicate cluster centroids at >=85% (never two differently named people)
+        // Pass 2: Strictly non-transitive duplicate cluster merge at >=85% (never two differently named people)
         if (targetClusterId == null) {
             val freshClusters = dao.getAllFaceClusters()
                 .filter { !it.isHidden && it.photoCount > 0 }
                 .sortedByDescending { it.photoCount }
             val vectors = freshClusters.associate { it.id to FaceRecognitionService.fromByteArray(it.centroidBlob) }
-            val mergedInto = mutableMapOf<Long, Long>()
-
-            fun resolveRoot(id: Long): Long {
-                var cur = id
-                while (mergedInto.containsKey(cur)) cur = mergedInto[cur] ?: break
-                return cur
-            }
+            val absorbed = HashSet<Long>()
 
             for (i in freshClusters.indices) {
                 val a = freshClusters[i]
-                val rootA = resolveRoot(a.id)
-                val vecA = vectors[rootA] ?: continue
+                if (a.id in absorbed) continue
+                val vecA = vectors[a.id] ?: continue
                 val aNamed = !a.displayName.startsWith("Person ") || !a.contactName.isNullOrBlank()
                 for (j in i + 1 until freshClusters.size) {
                     val b = freshClusters[j]
-                    val rootB = resolveRoot(b.id)
-                    if (rootA == rootB) continue
+                    if (b.id in absorbed) continue
                     val bNamed = !b.displayName.startsWith("Person ") || !b.contactName.isNullOrBlank()
                     if (aNamed && bNamed) continue
-                    val vecB = vectors[rootB] ?: continue
+                    val vecB = vectors[b.id] ?: continue
                     val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
                     if (sim >= autoMergeThreshold) {
                         val (keepId, dropId) = when {
-                            aNamed && !bNamed -> rootA to rootB
-                            bNamed && !aNamed -> rootB to rootA
-                            else -> rootA to rootB
+                            aNamed && !bNamed -> a.id to b.id
+                            bNamed && !aNamed -> b.id to a.id
+                            else -> a.id to b.id
                         }
                         dao.reassignFacesToCluster(dropId, keepId)
                         dao.deleteClusterById(dropId)
-                        mergedInto[dropId] = keepId
+                        absorbed.add(dropId)
                         affectedClusterIds.add(keepId)
                         mergedFacesCount++
+                        if (dropId == a.id) break
                     }
                 }
             }
@@ -609,10 +658,11 @@ class SmartPhotoRepository(
         val primaryEmbedding = primaryFace.embedding
         val storedFaces = dao.getAllFaces()
         val photoBestScore = mutableMapOf<Long, Float>()
+        val matchFloor = maxOf(threshold - 0.04f, 0.66f)
         for (face in storedFaces) {
             val storedVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
             val sim = FaceRecognitionService.cosineSimilarity(primaryEmbedding, storedVec)
-            if (sim >= threshold * 0.86f) {
+            if (sim >= matchFloor) {
                 val prev = photoBestScore[face.photoId] ?: -1f
                 if (sim > prev) photoBestScore[face.photoId] = sim
             }

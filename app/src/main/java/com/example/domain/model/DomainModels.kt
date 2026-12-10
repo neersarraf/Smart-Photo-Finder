@@ -166,7 +166,7 @@ data class CleanupSummary(
 }
 
 data class AppSettings(
-    val faceMatchThreshold: Float = 0.62f,
+    val faceMatchThreshold: Float = 0.72f,
     val chargingOnlyIndexing: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val onboardingCompleted: Boolean = false,

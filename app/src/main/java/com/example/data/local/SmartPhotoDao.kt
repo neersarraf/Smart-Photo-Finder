@@ -156,6 +156,9 @@ interface SmartPhotoDao {
     @Query("SELECT * FROM indexed_photos ORDER BY createdAt DESC")
     suspend fun getAllPhotosSnapshot(): List<IndexedPhotoEntity>
 
+    @Query("SELECT id, contentUri FROM indexed_photos")
+    suspend fun getAllPhotoIdAndUri(): List<PhotoIdUriRow>
+
     @Query("SELECT COUNT(*) FROM indexed_photos WHERE isFavorite = 1")
     fun observeFavoriteCount(): Flow<Int>
 
@@ -296,6 +299,12 @@ interface SmartPhotoDao {
     @Query("UPDATE photo_faces SET clusterId = :targetClusterId WHERE id = :faceId")
     suspend fun reassignSingleFace(faceId: Long, targetClusterId: Long)
 
+    @Query("UPDATE photo_faces SET clusterId = :targetClusterId WHERE id IN (:faceIds)")
+    suspend fun bulkAssignFacesToCluster(faceIds: List<Long>, targetClusterId: Long)
+
+    @Query("SELECT id FROM photo_faces WHERE photoId IN (:photoIds) AND clusterId = :clusterId")
+    suspend fun getFaceIdsForPhotosInCluster(photoIds: List<Long>, clusterId: Long): List<Long>
+
     @Query("UPDATE photo_faces SET clusterId = :targetClusterId, userConfirmed = :confirmed WHERE id = :faceId")
     suspend fun reassignAndConfirmFace(faceId: Long, targetClusterId: Long, confirmed: Boolean = true)
 
@@ -366,6 +375,9 @@ interface SmartPhotoDao {
     @Query("DELETE FROM face_clusters WHERE id = :clusterId")
     suspend fun deleteClusterById(clusterId: Long)
 
+    @Query("DELETE FROM face_clusters WHERE id IN (:clusterIds)")
+    suspend fun deleteClustersByIds(clusterIds: List<Long>)
+
     @Query("DELETE FROM face_clusters")
     suspend fun deleteAllClusters()
 
@@ -411,4 +423,9 @@ data class AssetSyncSnapshot(
     val modifiedAt: Long,
     val fileSizeBytes: Long,
     val isIndexed: Boolean
+)
+
+data class PhotoIdUriRow(
+    val id: Long,
+    val contentUri: String
 )

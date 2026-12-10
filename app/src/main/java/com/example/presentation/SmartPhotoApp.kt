@@ -146,6 +146,7 @@ private fun SmartPhotoLoadedContent(
     val selectedIds by viewModel.selectedPhotoIds.collectAsStateWithLifecycle()
     val deviceContacts by viewModel.deviceContacts.collectAsStateWithLifecycle()
     val visualSearchBusy by viewModel.visualSearchBusy.collectAsStateWithLifecycle()
+    val isReclusteringFaces by viewModel.isReclusteringFaces.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
@@ -387,6 +388,7 @@ private fun SmartPhotoLoadedContent(
                                     onClearRecentSearches = viewModel::clearRecentSearches,
                                     onFindSimilarByUri = { uri -> viewModel.findSimilarToGalleryUri(uri) },
                                     onFindSimilarByPhotoId = { photoId -> viewModel.findSimilarToPhoto(photoId) },
+                                    onRemovePhotosFromPerson = viewModel::removeSelectedPhotosFromPerson,
                                     onOpenCleanupMode = viewModel::openCleanupFilter,
                                     onShowMessage = viewModel::showMessage
                                 )
@@ -403,6 +405,7 @@ private fun SmartPhotoLoadedContent(
                                     similarSuggestions = similarClusterSuggestions,
                                     showHiddenClusters = showHiddenClusters,
                                     visualSearchBusy = visualSearchBusy,
+                                    isReclusteringFaces = isReclusteringFaces,
                                     contacts = deviceContacts,
                                     permissions = permissions,
                                     onClusterClick = { clusterId ->
@@ -425,6 +428,7 @@ private fun SmartPhotoLoadedContent(
                                     },
                                     onOpenCameraSearch = { navController.navigate(CameraSearchRoute) },
                                     onScanFacesNow = { viewModel.startIncrementalSync(forceFullReindex = false) },
+                                    onReclusterFaces = viewModel::reclusterFacesNow,
                                     onRenameCluster = viewModel::renameCluster,
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
                                     onMergeClusters = viewModel::mergeClusters,
@@ -490,6 +494,8 @@ private fun SmartPhotoLoadedContent(
                                         viewModel.startIncrementalSync(forceFullReindex = true)
                                         viewModel.showMessage("Full offline re-indexing started")
                                     },
+                                    onReclusterFaces = viewModel::reclusterFacesNow,
+                                    isReclusteringFaces = isReclusteringFaces,
                                     onClearCaches = viewModel::clearAiCaches,
                                     onFaceThresholdChange = viewModel::setFaceMatchThreshold,
                                     onChargingOnlyChange = viewModel::setChargingOnlyIndexing,

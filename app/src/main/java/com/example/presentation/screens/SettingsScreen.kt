@@ -99,6 +99,8 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSyncNow: () -> Unit,
     onFullReindex: () -> Unit,
+    onReclusterFaces: () -> Unit = {},
+    isReclusteringFaces: Boolean = false,
     onClearCaches: () -> Unit,
     onFaceThresholdChange: (Float) -> Unit,
     onChargingOnlyChange: (Boolean) -> Unit,
@@ -623,16 +625,38 @@ fun SettingsScreen(
                                     )
                                 }
                                 Slider(
-                                    value = settings.faceMatchThreshold.coerceIn(0.45f, 0.85f),
+                                    value = settings.faceMatchThreshold.coerceIn(0.58f, 0.88f),
                                     onValueChange = onFaceThresholdChange,
-                                    valueRange = 0.45f..0.85f,
+                                    valueRange = 0.58f..0.88f,
                                     modifier = Modifier.testTag("face_threshold_slider")
                                 )
                                 Text(
-                                    text = "Higher is stricter; lower groups more angles and lighting variations.",
+                                    text = "Higher is stricter (fewer mixed faces). Tap Re-group Faces to apply instantly without re-scanning.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = onReclusterFaces,
+                                    enabled = !isReclusteringFaces,
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_regroup_faces_button")
+                                ) {
+                                    if (isReclusteringFaces) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Re-grouping Faces…")
+                                    } else {
+                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Re-group Faces Now (~1s)")
+                                    }
+                                }
                             }
 
                             // Re-scan & Cache

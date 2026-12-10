@@ -214,6 +214,9 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     private val _visualSearchBusy = MutableStateFlow(false)
     val visualSearchBusy: StateFlow<Boolean> = _visualSearchBusy.asStateFlow()
 
+    private val _isReclusteringFaces = MutableStateFlow(false)
+    val isReclusteringFaces: StateFlow<Boolean> = _isReclusteringFaces.asStateFlow()
+
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
@@ -258,7 +261,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         mediaStoreObserver.register()
-        // Load static device/AI capabilities strictly off the Main Thread
+        // Load static device/AI capabilities & auto-purify legacy mixed clusters off the Main Thread
         viewModelScope.launch(Dispatchers.IO) {
             _isUsingTfliteMobileFaceNet.value = runCatching {
                 repository.faceRecognition.isUsingMobileFaceNetTflite
@@ -266,6 +269,13 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             _installedSigningCertSha256.value = runCatching {
                 repository.installedSigningCertSha256
             }.getOrNull()
+            // One-time ~1s migration: cleans up any older loose/mixed person clusters without re-scanning photos
+            runCatching {
+                val upgraded = repository.ensureClusterPurityUpgradedIfNeeded()
+                if (upgraded) {
+                    _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+                }
+            }
         }
 
         viewModelScope.launch {
@@ -507,23 +517,16 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectPersonFromSearch(clusterId: Long) {
         _filterCriteria.update { cur ->
-            val updatedIds = if (clusterId in cur.selectedClusterIds) {
-                cur.selectedClusterIds
+            if (cur.selectedClusterIds == setOf(clusterId) && cur.excludedClusterIds.isEmpty()) {
+                PhotoFilterCriteria(sortBy = PhotoSortOption.DATE_DESC)
             } else {
-                cur.selectedClusterIds + clusterId
+                PhotoFilterCriteria(
+                    faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+                    selectedClusterIds = setOf(clusterId),
+                    peopleMatchAll = true,
+                    sortBy = PhotoSortOption.DATE_DESC
+                )
             }
-            cur.copy(
-                searchQuery = "",
-                faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
-                selectedClusterIds = updatedIds,
-                excludedClusterIds = cur.excludedClusterIds - clusterId,
-                peopleMatchAll = true,
-                sortBy = if (cur.sortBy == PhotoSortOption.RELEVANCE && cur.visualMatchedPhotoIds == null) {
-                    PhotoSortOption.DATE_DESC
-                } else {
-                    cur.sortBy
-                }
-            )
         }
     }
 
@@ -864,6 +867,44 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             repository.splitFaceToNewCluster(faceId, photoUri, newName)
             _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
             showMessage("Separated face into ${newName.ifBlank { "new person" }}")
+        }
+    }
+
+    fun removeSelectedPhotosFromPerson(photoIds: List<Long>, clusterId: Long) {
+        if (photoIds.isEmpty()) return
+        viewModelScope.launch {
+            val removed = repository.removePhotosFromCluster(photoIds, clusterId)
+            _selectedPhotoIds.value = emptySet()
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            if (removed > 0) {
+                showMessage("Removed $removed photo(s) from this person")
+            }
+        }
+    }
+
+    fun reclusterFacesNow() {
+        if (_isReclusteringFaces.value) return
+        viewModelScope.launch {
+            _isReclusteringFaces.value = true
+            try {
+                val threshold = settings.value.faceMatchThreshold
+                val count = repository.reclusterStoredFacesCleanly(thresholdOverride = threshold)
+                // Clear any stale selected cluster IDs that may have been regenerated
+                if (_filterCriteria.value.selectedClusterIds.isNotEmpty() || _filterCriteria.value.excludedClusterIds.isNotEmpty()) {
+                    clearPeopleFilter()
+                }
+                _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+                showMessage(
+                    if (count > 0) "Grouped faces cleanly into $count people"
+                    else "No indexed faces found yet"
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                showMessage("Could not re-group faces right now")
+            } finally {
+                _isReclusteringFaces.value = false
+            }
         }
     }
 

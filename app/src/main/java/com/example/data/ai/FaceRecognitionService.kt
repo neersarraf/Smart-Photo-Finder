@@ -180,7 +180,8 @@ class FaceRecognitionService(private val context: Context) {
         return faces.mapNotNull { face ->
             val box = face.boundingBox
             if (box.width() < minFacePixels || box.height() < minFacePixels) return@mapNotNull null
-            if (abs(face.headEulerAngleY) > 56f || abs(face.headEulerAngleZ) > 56f) return@mapNotNull null
+            // Reject extreme side-profiles / heavily tilted faces whose embeddings collide across people
+            if (abs(face.headEulerAngleY) > 42f || abs(face.headEulerAngleZ) > 38f) return@mapNotNull null
 
             val alignedFace = cropAndAlignFace(
                 source = bitmap,
@@ -278,10 +279,16 @@ class FaceRecognitionService(private val context: Context) {
             (-face.headEulerAngleZ).coerceIn(-45f, 45f)
         }
 
-        // Standard MobileFaceNet crop: slightly expanded square centered on the face
+        // Tight MobileFaceNet / MTCNN-style crop centered on facial features (minimizes background/hair noise)
         val cx = box.exactCenterX()
-        val cy = box.exactCenterY()
-        val cropSide = max(box.width(), box.height()) * 1.18f
+        val cy = if (leftEye != null && rightEye != null) {
+            val eyeMidY = (leftEye.y + rightEye.y) * 0.5f
+            // Shift center slightly toward eyes-nose-mouth core for consistent 112x112 framing
+            (box.exactCenterY() * 0.65f + (eyeMidY + box.height() * 0.14f) * 0.35f)
+        } else {
+            box.exactCenterY()
+        }
+        val cropSide = max(box.width(), box.height()) * 1.04f
         if (cropSide < 8f) return null
 
         return try {
@@ -557,6 +564,8 @@ class FaceRecognitionService(private val context: Context) {
         const val INPUT_SIZE = 112
         const val EMBEDDING_DIM = 192
         const val NEURAL_ENGINE_VERSION = 2
+        const val CLUSTERING_PURITY_VERSION = 3
+        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.72f
 
         fun normalizeL2(vector: FloatArray): FloatArray {
             var sumSq = 0.0

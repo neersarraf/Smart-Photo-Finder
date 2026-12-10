@@ -124,7 +124,9 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.focus.onFocusChanged
@@ -251,6 +253,7 @@ fun HomeSearchScreen(
     onClearRecentSearches: () -> Unit = {},
     onFindSimilarByUri: (Uri) -> Unit = {},
     onFindSimilarByPhotoId: (Long) -> Unit = {},
+    onRemovePhotosFromPerson: (List<Long>, Long) -> Unit = { _, _ -> },
     onOpenCleanupMode: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
 ) {
@@ -386,6 +389,17 @@ fun HomeSearchScreen(
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f)
                     )
+                    if (criteria.selectedClusterIds.size == 1 && criteria.excludedClusterIds.isEmpty()) {
+                        val activeClusterId = criteria.selectedClusterIds.first()
+                        IconButton(
+                            onClick = {
+                                onRemovePhotosFromPerson(selectedIds.toList(), activeClusterId)
+                            },
+                            modifier = Modifier.testTag("batch_not_this_person_button")
+                        ) {
+                            Icon(Icons.Filled.PersonRemove, contentDescription = "Not this person")
+                        }
+                    }
                     if (selectedIds.size == 1) {
                         val singleId = selectedIds.first()
                         IconButton(
@@ -844,6 +858,7 @@ fun HomeSearchScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             val subParts = buildList {
+                                add("${photos.size} photo${if (photos.size == 1) "" else "s"}")
                                 if (criteria.selectedClusterIds.size > 1) {
                                     add(if (criteria.peopleMatchAll) "Together" else "Any")
                                 }
@@ -1036,6 +1051,14 @@ fun HomeSearchScreen(
                 if (useDateTimeline) groupPhotosByTimeline(photos) else emptyList()
             }
             val gridState = rememberLazyGridState()
+            LaunchedEffect(
+                criteria.selectedClusterIds,
+                criteria.excludedClusterIds,
+                criteria.categories,
+                criteria.visualMatchedPhotoIds
+            ) {
+                gridState.scrollToItem(0)
+            }
             var isFastScrubbing by remember { mutableStateOf(false) }
             var scrubTrackHeightPx by remember { mutableStateOf(1f) }
             val monthShortFmt = remember { SimpleDateFormat("MMM yyyy", Locale.getDefault()) }

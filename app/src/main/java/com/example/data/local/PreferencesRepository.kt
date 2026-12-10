@@ -39,6 +39,7 @@ class PreferencesRepository(private val context: Context) {
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
         val FACE_ENGINE_VERSION = intPreferencesKey("face_engine_version")
+        val FACE_CLUSTERING_VERSION = intPreferencesKey("face_clustering_version")
         val LAST_SYNCED_FINGERPRINT = stringPreferencesKey("last_synced_media_fingerprint")
         val LAST_SYNC_COMPLETED_AT = longPreferencesKey("last_sync_completed_at")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_delimited")
@@ -56,8 +57,16 @@ class PreferencesRepository(private val context: Context) {
     val settingsFlow: Flow<AppSettings> = safeData.map { prefs ->
         val themeStr = prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
+        val savedThreshold = prefs[Keys.FACE_THRESHOLD]
+        val savedClusterVer = prefs[Keys.FACE_CLUSTERING_VERSION] ?: 0
+        // Upgrade legacy overly-loose 0.62 default automatically to strict 0.72 anti-mixing default
+        val effectiveThreshold = when {
+            savedThreshold == null -> 0.72f
+            savedClusterVer < 3 && savedThreshold <= 0.65f -> 0.72f
+            else -> savedThreshold.coerceIn(0.58f, 0.88f)
+        }
         AppSettings(
-            faceMatchThreshold = prefs[Keys.FACE_THRESHOLD] ?: 0.62f,
+            faceMatchThreshold = effectiveThreshold,
             chargingOnlyIndexing = prefs[Keys.CHARGING_ONLY] ?: false,
             themeMode = themeMode,
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
@@ -74,6 +83,15 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setFaceEngineVersion(version: Int) {
         runCatching {
             context.smartPhotoDataStore.edit { it[Keys.FACE_ENGINE_VERSION] = version }
+        }
+    }
+
+    suspend fun getFaceClusteringVersion(): Int =
+        safeData.map { it[Keys.FACE_CLUSTERING_VERSION] ?: 0 }.first()
+
+    suspend fun setFaceClusteringVersion(version: Int) {
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.FACE_CLUSTERING_VERSION] = version }
         }
     }
 
@@ -103,7 +121,7 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setFaceMatchThreshold(threshold: Float) {
         runCatching {
-            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.45f, 0.85f) }
+            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.58f, 0.88f) }
         }
     }
 

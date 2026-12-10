@@ -128,6 +128,7 @@ fun PeopleScreen(
     similarSuggestions: List<SimilarClusterSuggestion> = emptyList(),
     showHiddenClusters: Boolean = false,
     visualSearchBusy: Boolean = false,
+    isReclusteringFaces: Boolean = false,
     contacts: List<DeviceContact>,
     permissions: PermissionSnapshot,
     onClusterClick: (Long) -> Unit,
@@ -135,6 +136,7 @@ fun PeopleScreen(
     onFindByGalleryPhoto: (Uri) -> Unit = {},
     onOpenCameraSearch: () -> Unit = {},
     onScanFacesNow: () -> Unit = {},
+    onReclusterFaces: () -> Unit = {},
     onRenameCluster: (Long, String) -> Unit,
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
     onMergeClusters: (Long, Long) -> Unit,
@@ -323,7 +325,7 @@ fun PeopleScreen(
                         }
                     )
                 }
-                if (visualSearchBusy || isScanningFaces) {
+                if (visualSearchBusy || isScanningFaces || isReclusteringFaces) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(22.dp),
                         strokeWidth = 2.dp
@@ -419,6 +421,25 @@ fun PeopleScreen(
                                 Text(if (multiSelectMode || hasSelection) "Done" else "Select")
                             },
                             modifier = Modifier.testTag("people_multi_select_toggle")
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = false,
+                            enabled = !isReclusteringFaces && !isScanningFaces,
+                            onClick = onReclusterFaces,
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = subtleChipColors,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text(if (isReclusteringFaces) "Re-grouping…" else "Re-group") },
+                            modifier = Modifier.testTag("people_regroup_faces_chip")
                         )
                     }
                 }
