@@ -137,33 +137,48 @@ class PhotoIndexingOrchestrator(
             if (!forceFullReindex && fromResume && shouldSkipUnchangedResumeSync()) {
                 return@launch
             }
-            if (useForegroundService) {
-                PhotoIndexingForegroundService.start(context)
-            }
-            runIndexingPipeline(forceFullReindex)
+            runIndexingPipeline(
+                forceFullReindex = forceFullReindex,
+                allowForegroundService = useForegroundService
+            )
         }
     }
 
     /**
-     * Ultra-fast (<15ms) check on ON_RESUME: if all photos are already indexed and
-     * MediaStore's image count + latest modified timestamp + custom folders haven't changed,
-     * skip starting the foreground service or running any scan pass completely.
+     * Ultra-fast (<15ms) check persisted across app restarts and APK updates:
+     * If all photos are already indexed and MediaStore's image count + max _ID + max DATE_ADDED
+     * + custom folders match the persisted DataStore checkpoint, skip completely with zero UI flicker
+     * and zero Foreground Service starts.
      */
     private suspend fun shouldSkipUnchangedResumeSync(): Boolean = withContext(Dispatchers.IO) {
         try {
+            val totalInDb = dao.getTotalPhotoCountNow()
+            if (totalInDb <= 0) return@withContext false
+
+            val pendingFaces = dao.countUnindexedFacePhotos()
+            val pendingOcr = dao.countUnindexedOcrPhotos()
+            if (pendingFaces > 0 || pendingOcr > 0) return@withContext false
+
             val now = System.currentTimeMillis()
-            val prevFp = lastSyncedMediaFingerprint ?: return@withContext false
-            if (now - lastSyncCompletedAtMs < RESUME_SYNC_COOLDOWN_MS) {
-                val pendingFaces = dao.countUnindexedFacePhotos()
-                val pendingOcr = dao.countUnindexedOcrPhotos()
-                if (pendingFaces == 0 && pendingOcr == 0) return@withContext true
+            val prevCompletedAt = if (lastSyncCompletedAtMs > 0L) {
+                lastSyncCompletedAtMs
+            } else {
+                preferences.getLastSyncCompletedAt().also { lastSyncCompletedAtMs = it }
             }
+            val prevFp = lastSyncedMediaFingerprint?.takeIf { it.isNotEmpty() }
+                ?: preferences.getLastSyncedMediaFingerprint().takeIf { it.isNotEmpty() }
+                    ?.also { lastSyncedMediaFingerprint = it }
+                ?: return@withContext false
+
+            if (now - prevCompletedAt < RESUME_SYNC_COOLDOWN_MS) {
+                return@withContext true
+            }
+
             val settings = preferences.settingsFlow.first()
             val currentFp = computeMediaStoreFingerprint(settings.customFolderUris)
             if (currentFp != null && currentFp == prevFp) {
-                val pendingFaces = dao.countUnindexedFacePhotos()
-                val pendingOcr = dao.countUnindexedOcrPhotos()
-                return@withContext pendingFaces == 0 && pendingOcr == 0
+                lastSyncCompletedAtMs = now
+                return@withContext true
             }
             false
         } catch (_: Throwable) {
@@ -171,6 +186,10 @@ class PhotoIndexingOrchestrator(
         }
     }
 
+    /**
+     * Stable fingerprint based on COUNT + MAX(_ID) + MAX(DATE_ADDED) + custom folders.
+     * Deliberately excludes DATE_MODIFIED so OEM/cloud backup mtime touches never trigger rescans.
+     */
     private fun computeMediaStoreFingerprint(customFolders: Set<String>): String? {
         if (!PermissionManager.snapshot(context).canScanGallery) return null
         val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -180,24 +199,30 @@ class PhotoIndexingOrchestrator(
         }
         return try {
             var count = 0
-            var maxMod = 0L
+            var maxId = 0L
+            var maxAdded = 0L
             context.contentResolver.query(
                 collectionUri,
-                arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_MODIFIED),
+                arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED),
                 null,
                 null,
                 null
             )?.use { c ->
                 count = c.count
-                val modIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
-                if (modIdx >= 0) {
-                    while (c.moveToNext()) {
-                        val m = c.getLong(modIdx)
-                        if (m > maxMod) maxMod = m
+                val idIdx = c.getColumnIndex(MediaStore.Images.Media._ID)
+                val addIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+                while (c.moveToNext()) {
+                    if (idIdx >= 0) {
+                        val id = c.getLong(idIdx)
+                        if (id > maxId) maxId = id
+                    }
+                    if (addIdx >= 0) {
+                        val a = c.getLong(addIdx)
+                        if (a > maxAdded) maxAdded = a
                     }
                 }
             }
-            "$count:$maxMod:${customFolders.sorted().joinToString("|")}"
+            "v2:$count:$maxId:$maxAdded:${customFolders.sorted().joinToString("|")}"
         } catch (_: Throwable) {
             null
         }
@@ -260,7 +285,11 @@ class PhotoIndexingOrchestrator(
         }
     }
 
-    private suspend fun runIndexingPipeline(forceFullReindex: Boolean) {
+    private suspend fun runIndexingPipeline(
+        forceFullReindex: Boolean,
+        allowForegroundService: Boolean
+    ) {
+        var startedForegroundService = false
         try {
             val settings = preferences.settingsFlow.first()
             if (settings.chargingOnlyIndexing && !isDeviceCharging()) {
@@ -268,21 +297,13 @@ class PhotoIndexingOrchestrator(
                     isRunning = false,
                     statusMessage = "Waiting for charger (Charging-only mode enabled)"
                 )
-                PhotoIndexingForegroundService.stop(context)
                 return
             }
 
-            _progress.value = IndexingProgress(
-                isRunning = true,
-                stageNumber = 0,
-                stageLabel = "Discovering gallery photos…",
-                statusMessage = "Scanning all device photos…"
-            )
-
-            val needsNeuralFaceUpgrade = faceRecognition.isUsingMobileFaceNetTflite &&
-                preferences.getFaceEngineVersion() < FaceRecognitionService.NEURAL_ENGINE_VERSION
-
+            val savedFaceVersion = preferences.getFaceEngineVersion()
             if (forceFullReindex) {
+                preferences.clearSyncCheckpoint()
+                lastSyncedMediaFingerprint = null
                 dao.resetAllIndexingFlags()
                 dao.deleteAllFaces()
                 dao.deleteAllClusters()
@@ -292,19 +313,25 @@ class PhotoIndexingOrchestrator(
                 if (faceRecognition.isUsingMobileFaceNetTflite) {
                     preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
                 }
-            } else if (needsNeuralFaceUpgrade) {
-                // One-time upgrade from legacy geometry embeddings to bundled MobileFaceNet neural AI:
-                // Checkpoint engine version IMMEDIATELY after reset so closing/pausing mid-scan
-                // NEVER wipes progress or restarts from 0 on next app launch!
-                dao.resetFaceIndexingOnly()
-                dao.deleteAllFaces()
-                dao.deleteAllClusters()
-                dao.deleteAllFaceRejections()
-                BitmapSafeDecoder.clearFaceThumbnailCache(context)
+            } else if (faceRecognition.isUsingMobileFaceNetTflite &&
+                savedFaceVersion < FaceRecognitionService.NEURAL_ENGINE_VERSION
+            ) {
+                // Never wipe already-scanned neural faces or user-named people on app updates!
+                val totalExistingPhotos = dao.getTotalPhotoCountNow()
+                val namedClusters = dao.countNamedClustersNow()
+                val sampleEmbBytes = dao.getSampleFaceEmbeddingBytes()
+                val alreadyHasNeuralData = sampleEmbBytes == FaceRecognitionService.EMBEDDING_DIM * 4
+                if (totalExistingPhotos > 0 && namedClusters == 0 && !alreadyHasNeuralData && dao.getFaceCountNow() > 0) {
+                    dao.resetFaceIndexingOnly()
+                    dao.deleteAllFaces()
+                    dao.deleteAllClusters()
+                    dao.deleteAllFaceRejections()
+                    BitmapSafeDecoder.clearFaceThumbnailCache(context)
+                }
                 preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
             }
 
-            // Step 1: Fast complete discovery (Internal + SD Card MediaStore + all SAF folders)
+            // Step 1: Silent fast delta discovery (no Foreground Service or scan banner unless work exists)
             val discovered = mutableListOf<DiscoveredMediaAsset>()
             if (PermissionManager.snapshot(context).canScanGallery) {
                 discovered.addAll(queryAllMediaStoreImages())
@@ -313,7 +340,7 @@ class PhotoIndexingOrchestrator(
                 discovered.addAll(querySafFolder(Uri.parse(treeUriStr)))
             }
 
-            // Step 2: Ultra-fast bulk Delta Sync (500 rows per transaction -> <1s for 10,000 photos)
+            // Step 2: Ultra-fast bulk Delta Sync (only new or genuinely edited files are touched)
             val existingSnapshots = dao.getAllAssetTimestamps().associateBy { it.assetId }
             val discoveredIds = HashSet<String>(discovered.size * 2)
             val newAssets = mutableListOf<IndexedPhotoEntity>()
@@ -325,12 +352,12 @@ class PhotoIndexingOrchestrator(
                 if (snap == null) {
                     newAssets.add(toInitialEntity(asset))
                 } else {
-                    // Ignore minor ROM/backup mtime jitter; only re-index if file size genuinely changed
-                    // or modifiedAt jumped meaningfully forward (>5 seconds).
+                    // Only re-index an existing file if BOTH size changed meaningfully (>128 bytes)
+                    // AND modifiedAt moved forward (>10s), ignoring OEM/backup timestamp jitter.
                     val sizeChanged = asset.fileSizeBytes > 0L && snap.fileSizeBytes > 0L &&
-                        snap.fileSizeBytes != asset.fileSizeBytes
-                    val genuinelyEdited = asset.modifiedAt > snap.modifiedAt + 5_000L && sizeChanged
-                    if (sizeChanged || genuinelyEdited) {
+                        abs(snap.fileSizeBytes - asset.fileSizeBytes) > 128L
+                    val modifiedForward = asset.modifiedAt > snap.modifiedAt + 10_000L
+                    if (sizeChanged && modifiedForward) {
                         modifiedAssetIds.add(asset.assetId)
                     }
                 }
@@ -376,8 +403,13 @@ class PhotoIndexingOrchestrator(
             val remainingOcr = dao.countUnindexedOcrPhotos()
 
             if (remainingFaces <= 0 && remainingOcr <= 0) {
-                lastSyncedMediaFingerprint = computeMediaStoreFingerprint(settings.customFolderUris)
-                lastSyncCompletedAtMs = System.currentTimeMillis()
+                val fp = computeMediaStoreFingerprint(settings.customFolderUris).orEmpty()
+                val now = System.currentTimeMillis()
+                lastSyncedMediaFingerprint = fp
+                lastSyncCompletedAtMs = now
+                if (fp.isNotEmpty()) {
+                    preferences.saveSyncCheckpoint(fp, now)
+                }
                 _progress.value = IndexingProgress(
                     isRunning = false,
                     indexedCount = totalLibraryCount,
@@ -386,9 +418,23 @@ class PhotoIndexingOrchestrator(
                     stageLabel = "",
                     statusMessage = "All $totalLibraryCount photos indexed"
                 )
-                PhotoIndexingForegroundService.stop(context)
                 return
             }
+
+            // Real indexing work exists: start Foreground Service ONLY for meaningful batches (>= 15 photos)
+            if (allowForegroundService && (remainingFaces + remainingOcr) >= MIN_PHOTOS_FOR_FOREGROUND_SERVICE) {
+                PhotoIndexingForegroundService.start(context)
+                startedForegroundService = true
+            }
+
+            _progress.value = IndexingProgress(
+                isRunning = true,
+                indexedCount = (totalLibraryCount - remainingFaces).coerceAtLeast(0),
+                totalCount = totalLibraryCount,
+                stageNumber = 1,
+                stageLabel = "Indexing new photos…",
+                statusMessage = "Scanning ${maxOf(remainingFaces, remainingOcr)} new photo(s)…"
+            )
 
             val faceThreshold = settings.faceMatchThreshold
             var lastNotificationTime = 0L
@@ -428,7 +474,7 @@ class PhotoIndexingOrchestrator(
                 var facesDone = (totalLibraryCount - remainingFaces).coerceAtLeast(0)
                 val stage1StartMs = System.currentTimeMillis()
                 var stage1ProcessedNow = 0
-                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
+                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 3)
                 // Fast hardware-cached thumbnail sizing: crisp enough for 112x112 MobileFaceNet while 2.5x faster
                 val stage1ThumbDim = when {
                     remainingFaces > 2500 -> 288
@@ -442,7 +488,7 @@ class PhotoIndexingOrchestrator(
                     faceRecognition.createWorkerDetector(
                         minFaceSize = stage1MinFaceSize,
                         skipClassification = skipFaceClassification
-                    ) to faceRecognition.createWorkerInterpreter(numThreads = 1)
+                    ) to faceRecognition.createWorkerInterpreter(numThreads = 2)
                 }
 
                 try {
@@ -612,7 +658,7 @@ class PhotoIndexingOrchestrator(
                 var ocrDone = (totalLibraryCount - ocrRemainingNow).coerceAtLeast(0)
                 val stage2StartMs = System.currentTimeMillis()
                 var stage2ProcessedNow = 0
-                val stage2Workers = Runtime.getRuntime().availableProcessors().coerceIn(3, 5)
+                val stage2Workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 3)
                 val workerRecognizers = List(stage2Workers) {
                     ocrClassifier.createWorkerTextRecognizer()
                 }
@@ -730,8 +776,13 @@ class PhotoIndexingOrchestrator(
                 }
             }
 
-            lastSyncedMediaFingerprint = computeMediaStoreFingerprint(settings.customFolderUris)
-            lastSyncCompletedAtMs = System.currentTimeMillis()
+            val fp = computeMediaStoreFingerprint(settings.customFolderUris).orEmpty()
+            val now = System.currentTimeMillis()
+            lastSyncedMediaFingerprint = fp
+            lastSyncCompletedAtMs = now
+            if (fp.isNotEmpty()) {
+                preferences.saveSyncCheckpoint(fp, now)
+            }
 
             _progress.value = IndexingProgress(
                 isRunning = false,
@@ -747,12 +798,14 @@ class PhotoIndexingOrchestrator(
                 it.copy(
                     isRunning = false,
                     isPaused = false,
-                    statusMessage = "Indexing interrupted",
+                    statusMessage = "Indexing paused",
                     errorMessage = t.message
                 )
             }
         } finally {
-            PhotoIndexingForegroundService.stop(context)
+            if (startedForegroundService) {
+                PhotoIndexingForegroundService.stop(context)
+            }
         }
     }
 
@@ -1255,8 +1308,14 @@ class PhotoIndexingOrchestrator(
                 }
                 val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
                 val now = System.currentTimeMillis()
+                val stableAssetId = if (uri.authority == MediaStore.AUTHORITY) {
+                    val mediaId = runCatching { ContentUris.parseId(uri) }.getOrNull()
+                    if (mediaId != null && mediaId > 0L) "ms:$mediaId" else "picker:$uri"
+                } else {
+                    "picker:$uri"
+                }
                 DiscoveredMediaAsset(
-                    assetId = "picker:$uri",
+                    assetId = stableAssetId,
                     contentUri = uri,
                     filePath = "$folderFallback/$name",
                     fileName = name,
@@ -1337,14 +1396,15 @@ class PhotoIndexingOrchestrator(
     companion object {
         private const val TARGET_MAX_TOTAL_SECONDS = 290f
         private const val BATTERY_CHECK_INTERVAL_MS = 10_000L
-        private const val RESUME_SYNC_COOLDOWN_MS = 12_000L
+        private const val RESUME_SYNC_COOLDOWN_MS = 30_000L
+        private const val MIN_PHOTOS_FOR_FOREGROUND_SERVICE = 15
 
         private const val STAGE1_CHUNK_SIZE = 280
-        private const val STAGE1_CHANNEL_CAPACITY = 64
+        private const val STAGE1_CHANNEL_CAPACITY = 48
         private const val STAGE1_COMMIT_SIZE = 64
 
         private const val STAGE2_CHUNK_SIZE = 260
-        private const val STAGE2_CHANNEL_CAPACITY = 48
+        private const val STAGE2_CHANNEL_CAPACITY = 36
         private const val STAGE2_COMMIT_SIZE = 64
 
         private const val LOW_BATTERY_PAUSE_PCT = 15

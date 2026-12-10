@@ -97,26 +97,22 @@ class FaceRecognitionService(private val context: Context) {
         )
     }
 
+    private val interpreterInitLock = Any()
+
     /**
-     * Creates an independent TFLite Interpreter backed by the shared read-only model MappedByteBuffer
-     * with XNNPACK SIMD acceleration enabled so parallel indexing workers run lock-free and 2-3x faster.
+     * Creates an independent TFLite Interpreter backed by the shared read-only model MappedByteBuffer.
+     * Serializes native initialization and uses standard ARM NEON CPU threads (avoiding multi-instance
+     * XNNPACK native crashes observed on some Android 12-16 OEM devices).
      */
-    fun createWorkerInterpreter(numThreads: Int = 1): Interpreter? {
+    fun createWorkerInterpreter(numThreads: Int = 2): Interpreter? {
         val buffer = getOrLoadModelBuffer() ?: return null
-        return try {
-            Interpreter(
-                buffer.duplicate(),
-                Interpreter.Options().apply {
-                    setNumThreads(numThreads.coerceIn(1, 4))
-                    setUseXNNPACK(true)
-                }
-            )
-        } catch (_: Throwable) {
+        return synchronized(interpreterInitLock) {
             try {
                 Interpreter(
                     buffer.duplicate(),
                     Interpreter.Options().apply {
-                        setNumThreads(numThreads.coerceIn(1, 4))
+                        setNumThreads(numThreads.coerceIn(1, 2))
+                        setUseXNNPACK(false)
                     }
                 )
             } catch (_: Throwable) {

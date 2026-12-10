@@ -23,7 +23,8 @@ import com.example.domain.model.PhotoCategory
         Index(value = ["orientation"]),
         Index(value = ["sizeHash"]),
         Index(value = ["faceIndexed"]),
-        Index(value = ["ocrIndexed"])
+        Index(value = ["ocrIndexed"]),
+        Index(value = ["isFavorite"])
     ]
 )
 data class IndexedPhotoEntity(
@@ -56,7 +57,9 @@ data class IndexedPhotoEntity(
     val sizeHash: String = "",
     val isIndexed: Boolean = false,
     val faceIndexed: Boolean = false,
-    val ocrIndexed: Boolean = false
+    val ocrIndexed: Boolean = false,
+    val isFavorite: Boolean = false,
+    val visualSignature: String = ""
 ) {
     val effectiveCategory: PhotoCategory
         get() = PhotoCategory.fromDb(userOverrideCategory ?: category)

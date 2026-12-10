@@ -92,8 +92,8 @@ fun PersonFaceAvatar(
     fallbackPhotoUri: String?,
     contentDescription: String,
     size: Dp,
-    borderColor: Color = MaterialTheme.colorScheme.outline,
-    borderWidth: Dp = 1.5.dp,
+    borderColor: Color = Color.Transparent,
+    borderWidth: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -108,7 +108,13 @@ fun PersonFaceAvatar(
             .size(size)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(width = borderWidth, color = borderColor, shape = CircleShape),
+            .then(
+                if (borderWidth > 0.dp && borderColor != Color.Transparent) {
+                    Modifier.border(width = borderWidth, color = borderColor, shape = CircleShape)
+                } else {
+                    Modifier
+                }
+            ),
         contentAlignment = Alignment.Center
     ) {
         if (imageModel != null) {
@@ -374,7 +380,7 @@ fun PeopleSearchStrip(
         modifier = modifier
             .fillMaxWidth()
             .testTag(if (isSearchSuggestionMode) "search_people_suggestions_strip" else "home_people_strip"),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -382,13 +388,9 @@ fun PeopleSearchStrip(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = if (isSearchSuggestionMode) {
-                    "Matching People (${clusters.size})"
-                } else {
-                    "People ($totalDistinctPeople found)"
-                },
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = if (isSearchSuggestionMode) "People" else "People",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
             )
             if (!isSearchSuggestionMode) {
                 Row(
@@ -396,17 +398,17 @@ fun PeopleSearchStrip(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(onClick = onOpenPeopleHub)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                         .testTag("home_people_see_all_button")
                 ) {
                     Text(
-                        text = "View All",
+                        text = "See all ($totalDistinctPeople)",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = "View all people",
+                        contentDescription = "See all people",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(16.dp)
                     )
@@ -424,7 +426,7 @@ fun PeopleSearchStrip(
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
-                        .width(66.dp)
+                        .width(64.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable { onSelectPerson(cluster) }
                         .padding(vertical = 2.dp)
@@ -439,9 +441,9 @@ fun PeopleSearchStrip(
                             borderColor = when {
                                 isSelected -> MaterialTheme.colorScheme.primary
                                 cluster.isPinned -> MaterialTheme.colorScheme.secondary
-                                else -> MaterialTheme.colorScheme.outline
+                                else -> Color.Transparent
                             },
-                            borderWidth = if (isSelected || cluster.isPinned) 2.5.dp else 1.5.dp
+                            borderWidth = if (isSelected || cluster.isPinned) 2.dp else 0.dp
                         )
                         if (cluster.isPinned) {
                             Icon(
@@ -450,55 +452,27 @@ fun PeopleSearchStrip(
                                 tint = MaterialTheme.colorScheme.secondary,
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
-                                    .size(16.dp)
+                                    .size(15.dp)
                                     .background(MaterialTheme.colorScheme.background, CircleShape)
                                     .padding(2.dp)
                             )
                         }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.align(Alignment.BottomEnd)
-                        ) {
-                            Text(
-                                text = "${cluster.photoCount}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                            )
-                        }
                     }
 
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(5.dp))
 
                     if (unnamed) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f),
+                        Text(
+                            text = "Add name",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable { onNamePerson(cluster) }
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
                                 .testTag("home_person_add_name_${cluster.id}")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Add,
-                                    contentDescription = "Add name",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(11.dp)
-                                )
-                                Text(
-                                    text = "Name",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1
-                                )
-                            }
-                        }
+                        )
                     } else {
                         Text(
                             text = cluster.displayName,
@@ -534,14 +508,13 @@ fun ConfirmFaceMatchBanner(
         modifier = modifier
             .fillMaxWidth()
             .testTag("confirm_face_match_banner"),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -552,44 +525,34 @@ fun ConfirmFaceMatchBanner(
                         fallbackPhotoUri = cluster.representativePhotoUri,
                         contentDescription = cluster.displayName,
                         size = 38.dp,
-                        borderColor = MaterialTheme.colorScheme.primary,
+                        borderColor = MaterialTheme.colorScheme.surface,
                         borderWidth = 2.dp
                     )
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.AutoAwesome,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = "Confirm ${candidates.size} possible match${if (candidates.size == 1) "" else "es"}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
                 Text(
-                    text = "Tap Yes/No to train offline face recognition",
+                    text = "Confirm ${candidates.size} photo${if (candidates.size == 1) "" else "s"}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Quick Yes/No check to improve matches",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             FilledTonalButton(
                 onClick = onStartReview,
+                shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
+                    .heightIn(min = 44.dp)
                     .testTag("confirm_face_match_review_button"),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
             ) {
                 Text("Review", style = MaterialTheme.typography.labelLarge)
             }
@@ -631,13 +594,13 @@ fun FaceMatchReviewDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Is this also ${current.targetCluster.displayName}?",
+                        text = "Is this ${current.targetCluster.displayName}?",
                         style = MaterialTheme.typography.titleLarge,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Confirming trains MobileFaceNet for better accuracy",
+                        text = "Helps find more photos of them accurately",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

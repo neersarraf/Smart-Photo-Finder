@@ -2,9 +2,14 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import java.io.File
 
-class SmartPhotoApplication : Application() {
+class SmartPhotoApplication : Application(), ImageLoaderFactory {
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -14,6 +19,29 @@ class SmartPhotoApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         ensureMlKitAccelerationStore(this)
+    }
+
+    /**
+     * Configures a single process-wide Coil ImageLoader + DiskCache safely once per process,
+     * preventing duplicate DiskCache journal lock crashes across Activity recreations.
+     */
+    override fun newImageLoader(): ImageLoader {
+        val appContext = applicationContext
+        return ImageLoader.Builder(appContext)
+            .memoryCache {
+                MemoryCache.Builder(appContext)
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(appContext.cacheDir.resolve("smart_photo_thumb_cache"))
+                    .maxSizeBytes(150L * 1024L * 1024L)
+                    .build()
+            }
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .respectCacheHeaders(false)
+            .build()
     }
 
     companion object {

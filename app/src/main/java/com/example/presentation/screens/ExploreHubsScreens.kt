@@ -66,6 +66,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -288,65 +289,31 @@ fun PeopleScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Header + Total People Discovery Summary
+            // Clean Editorial People Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 18.dp, end = 14.dp, top = 12.dp, bottom = 6.dp),
+                    .padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = if (showHiddenClusters) "Hidden People" else "People & Faces",
-                            style = MaterialTheme.typography.headlineMedium
-                        )
-                        if (!showHiddenClusters && activeClusters.isNotEmpty()) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.testTag("people_total_count_badge")
-                            ) {
-                                Text(
-                                    text = "${activeClusters.size} found",
-                                    style = MonoMetricStyle,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                    }
-                    if (!showHiddenClusters && isUsingNeuralFaceAi) {
-                        Spacer(Modifier.height(4.dp))
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
-                            modifier = Modifier.testTag("people_neural_ai_badge")
-                        ) {
-                            Text(
-                                text = "MobileFaceNet AI • Offline",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
+                    Text(
+                        text = if (showHiddenClusters) "Hidden People" else "People",
+                        style = MaterialTheme.typography.headlineMedium
+                    )
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = when {
                             multiSelectMode || hasSelection -> if (pickExcludeMode) {
-                                "Tap faces to EXCLUDE (− without them)"
+                                "Tap people to exclude from results"
                             } else {
-                                "Tap faces to INCLUDE (+ together in photo)"
+                                "Tap people to find photos together"
                             }
-                            showHiddenClusters -> "Tap 3-dots on any face to restore it"
-                            isScanningFaces -> "Recognizing faces ($faceIndexedCount/$totalPhotoCount photos) · ${activeClusters.size} people found"
-                            activeClusters.isNotEmpty() -> "$namedCount named · $unnamedCount unnamed across $totalPhotoCount photos · Tap a face or + Add Name"
-                            else -> "Automatically identifies every distinct person across your gallery"
+                            showHiddenClusters -> "Tap the menu on any person to unhide"
+                            isScanningFaces -> "Finding faces · ${activeClusters.size} people so far"
+                            activeClusters.isNotEmpty() -> "${activeClusters.size} people · $namedCount named"
+                            else -> "People in your photos appear here automatically"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (pickExcludeMode && (multiSelectMode || hasSelection)) {
@@ -364,7 +331,8 @@ fun PeopleScreen(
                 } else if (!showHiddenClusters && (totalPhotoCount == 0 || faceIndexedCount < totalPhotoCount)) {
                     FilledTonalButton(
                         onClick = onScanFacesNow,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("people_scan_faces_button")
                     ) {
                         Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -374,7 +342,16 @@ fun PeopleScreen(
                 }
             }
 
-            // Pro Face Power-Tool Chips Row (Find by Photo, Live Camera, Choose People, Hidden)
+            val subtleChipColors = FilterChipDefaults.filterChipColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                iconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                selectedLeadingIconColor = MaterialTheme.colorScheme.primary
+            )
+
+            // Clean Action Pills Row
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -388,10 +365,13 @@ fun PeopleScreen(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         },
+                        shape = RoundedCornerShape(999.dp),
+                        border = null,
+                        colors = subtleChipColors,
                         leadingIcon = {
                             Icon(Icons.Filled.ImageSearch, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
-                        label = { Text("Find by Photo") },
+                        label = { Text("Find by photo") },
                         modifier = Modifier.testTag("people_find_by_photo_chip")
                     )
                 }
@@ -399,6 +379,9 @@ fun PeopleScreen(
                     FilterChip(
                         selected = false,
                         onClick = onOpenCameraSearch,
+                        shape = RoundedCornerShape(999.dp),
+                        border = null,
+                        colors = subtleChipColors,
                         leadingIcon = {
                             Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                         },
@@ -422,6 +405,9 @@ fun PeopleScreen(
                                     pickExcludeMode = false
                                 }
                             },
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = subtleChipColors,
                             leadingIcon = {
                                 Icon(
                                     imageVector = if (multiSelectMode || hasSelection) Icons.Filled.Close else Icons.Filled.Group,
@@ -430,7 +416,7 @@ fun PeopleScreen(
                                 )
                             },
                             label = {
-                                Text(if (multiSelectMode || hasSelection) "Done" else "Include / Exclude")
+                                Text(if (multiSelectMode || hasSelection) "Done" else "Select")
                             },
                             modifier = Modifier.testTag("people_multi_select_toggle")
                         )
@@ -441,6 +427,9 @@ fun PeopleScreen(
                         FilterChip(
                             selected = showHiddenClusters,
                             onClick = onToggleShowHidden,
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = subtleChipColors,
                             leadingIcon = {
                                 Icon(
                                     imageVector = if (showHiddenClusters) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
@@ -448,34 +437,41 @@ fun PeopleScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                             },
-                            label = { Text(if (showHiddenClusters) "Back to People" else "Hidden ($hiddenCount)") },
+                            label = { Text(if (showHiddenClusters) "All People" else "Hidden ($hiddenCount)") },
                             modifier = Modifier.testTag("people_toggle_hidden_chip")
                         )
                     }
                 }
             }
 
-            // Quick Search by Person Name + All / Named / Unnamed filter tabs
+            // Pill Search by Name + All / Named / Unnamed Filter
             if (clusters.isNotEmpty()) {
                 OutlinedTextField(
                     value = searchPeopleQuery,
                     onValueChange = { searchPeopleQuery = it },
-                    placeholder = { Text("Search person by name…") },
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                    placeholder = { Text("Search people…", style = MaterialTheme.typography.bodyMedium) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
                     trailingIcon = {
                         if (searchPeopleQuery.isNotEmpty()) {
                             IconButton(onClick = { searchPeopleQuery = "" }) {
-                                Icon(Icons.Filled.Close, contentDescription = "Clear person search")
+                                Icon(Icons.Filled.Close, contentDescription = "Clear search")
                             }
                         }
                     },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(999.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surface,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        focusedBorderColor = Color.Transparent,
+                        unfocusedBorderColor = Color.Transparent
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -493,6 +489,9 @@ fun PeopleScreen(
                             FilterChip(
                                 selected = peopleTabFilter == PeopleTabFilter.ALL,
                                 onClick = { peopleTabFilter = PeopleTabFilter.ALL },
+                                shape = RoundedCornerShape(999.dp),
+                                border = null,
+                                colors = subtleChipColors,
                                 label = { Text("All (${activeClusters.size})") },
                                 modifier = Modifier.testTag("people_tab_all")
                             )
@@ -501,6 +500,9 @@ fun PeopleScreen(
                             FilterChip(
                                 selected = peopleTabFilter == PeopleTabFilter.NAMED,
                                 onClick = { peopleTabFilter = PeopleTabFilter.NAMED },
+                                shape = RoundedCornerShape(999.dp),
+                                border = null,
+                                colors = subtleChipColors,
                                 label = { Text("Named ($namedCount)") },
                                 modifier = Modifier.testTag("people_tab_named")
                             )
@@ -509,6 +511,9 @@ fun PeopleScreen(
                             FilterChip(
                                 selected = peopleTabFilter == PeopleTabFilter.UNNAMED,
                                 onClick = { peopleTabFilter = PeopleTabFilter.UNNAMED },
+                                shape = RoundedCornerShape(999.dp),
+                                border = null,
+                                colors = subtleChipColors,
                                 label = { Text("Unnamed ($unnamedCount)") },
                                 modifier = Modifier.testTag("people_tab_unnamed")
                             )
@@ -517,7 +522,6 @@ fun PeopleScreen(
                 }
             }
 
-            // Google Photos-style Active Learning: Yes/No Borderline Match Confirmation Banner
             if (!showHiddenClusters && borderlineCandidates.isNotEmpty() && !hasSelection) {
                 ConfirmFaceMatchBanner(
                     candidates = borderlineCandidates,
@@ -526,7 +530,6 @@ fun PeopleScreen(
                 )
             }
 
-            // Smart Duplicate Merge Suggestion Banner
             val topSuggestion = similarSuggestions.firstOrNull()
             if (!showHiddenClusters && topSuggestion != null && !hasSelection) {
                 SimilarPersonSuggestionCard(
@@ -545,27 +548,35 @@ fun PeopleScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Filled.Face,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(56.dp)
-                        )
-                        Spacer(Modifier.height(12.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.size(68.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Face,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
                         Text(
                             text = when {
-                                showHiddenClusters -> "No Hidden Faces"
-                                clusters.isEmpty() -> "No Faces Grouped Yet"
-                                else -> "No Person Named \"$searchPeopleQuery\""
+                                showHiddenClusters -> "No hidden people"
+                                clusters.isEmpty() -> "No people found yet"
+                                else -> "No one named \"$searchPeopleQuery\""
                             },
                             style = MaterialTheme.typography.titleLarge
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
                             text = when {
-                                showHiddenClusters -> "Use the 3-dot menu on any stranger face to hide them from your People grid."
-                                clusters.isEmpty() -> "Stage 1 Fast Face Scan automatically separates faces here as indexing runs."
-                                else -> "Try another name or tap \"+ Add Name\" under any face circle."
+                                showHiddenClusters -> "People you hide will appear here so you can restore them anytime."
+                                clusters.isEmpty() -> "Faces from your gallery will be grouped here automatically."
+                                else -> "Try another name or tap Add name under any face."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -805,9 +816,8 @@ private fun SimilarPersonSuggestionCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("similar_person_merge_card"),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f))
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -887,9 +897,9 @@ private fun PersonCircleItem(
         isIncluded -> MaterialTheme.colorScheme.primary
         isExcluded -> MaterialTheme.colorScheme.error
         cluster.isPinned -> MaterialTheme.colorScheme.secondary
-        else -> MaterialTheme.colorScheme.outline
+        else -> Color.Transparent
     }
-    val borderWidth = if (isIncluded || isExcluded || cluster.isPinned) 3.dp else 1.5.dp
+    val borderWidth = if (isIncluded || isExcluded || cluster.isPinned) 2.5.dp else 0.dp
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -908,10 +918,12 @@ private fun PersonCircleItem(
                     .fillMaxSize()
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .border(
-                        width = borderWidth,
-                        color = borderColor,
-                        shape = CircleShape
+                    .then(
+                        if (borderWidth > 0.dp) {
+                            Modifier.border(width = borderWidth, color = borderColor, shape = CircleShape)
+                        } else {
+                            Modifier
+                        }
                     )
             ) {
                 if (imageModel != null) {
@@ -992,7 +1004,7 @@ private fun PersonCircleItem(
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                             DropdownMenuItem(
-                                text = { Text(if (cluster.isPinned) "Unpin Favorite" else "Pin to Top") },
+                                text = { Text(if (cluster.isPinned) "Unpin" else "Pin to top") },
                                 leadingIcon = { Icon(Icons.Filled.PushPin, contentDescription = null) },
                                 onClick = {
                                     menuOpen = false
@@ -1000,7 +1012,7 @@ private fun PersonCircleItem(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Add / Edit Name") },
+                                text = { Text("Edit name") },
                                 leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
                                 onClick = {
                                     menuOpen = false
@@ -1008,7 +1020,7 @@ private fun PersonCircleItem(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Link to Contact") },
+                                text = { Text("Link contact") },
                                 leadingIcon = { Icon(Icons.Filled.Contacts, contentDescription = null) },
                                 onClick = {
                                     menuOpen = false
@@ -1016,7 +1028,7 @@ private fun PersonCircleItem(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Merge Cluster") },
+                                text = { Text("Combine with…") },
                                 leadingIcon = { Icon(Icons.Filled.MergeType, contentDescription = null) },
                                 onClick = {
                                     menuOpen = false
@@ -1024,7 +1036,7 @@ private fun PersonCircleItem(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text(if (cluster.isHidden) "Restore Person" else "Hide Stranger") },
+                                text = { Text(if (cluster.isHidden) "Show person" else "Hide person") },
                                 leadingIcon = {
                                     Icon(
                                         imageVector = if (cluster.isHidden) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
@@ -1041,17 +1053,16 @@ private fun PersonCircleItem(
                 }
             }
 
-            // Photo count badge at bottom-right of face circle
+            // Clean photo count badge at bottom-right
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                color = MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
                 modifier = Modifier.align(Alignment.BottomEnd)
             ) {
                 Text(
                     text = "${cluster.photoCount}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                 )
             }
@@ -1060,23 +1071,17 @@ private fun PersonCircleItem(
         Spacer(Modifier.height(6.dp))
 
         if (isUnnamed) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+            Text(
+                text = "Add name",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .clickable(onClick = onRename)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
                     .testTag("person_add_name_pill_${cluster.id}")
-            ) {
-                Text(
-                    text = "+ Add Name",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                )
-            }
+            )
         } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1112,29 +1117,30 @@ fun DocumentsHubScreen(
     onCategoryClick: (PhotoCategory) -> Unit
 ) {
     val hubs = listOf(
-        Triple(PhotoCategory.HANDWRITTEN_PAPER, "Handwritten Paper & Notes", "Notebooks, sketches, pen ink & irregular baselines"),
-        Triple(PhotoCategory.TYPED_DOCUMENT, "Typed & Printed Documents", "Printed pages, forms, books & dense OCR blocks"),
-        Triple(PhotoCategory.SCREENSHOT, "Screenshots", "Phone screen captures, chats & app UI frames"),
-        Triple(PhotoCategory.RECEIPT_BILL, "Receipts & Bills", "Invoices, totals, tax summaries & itemized bills"),
-        Triple(PhotoCategory.ID_CARD, "ID Cards & Passports", "Identity cards, licenses & official credentials"),
-        Triple(PhotoCategory.WHITEBOARD, "Whiteboards & Slides", "Meeting boards, lectures & classroom captures")
+        Triple(PhotoCategory.HANDWRITTEN_PAPER, "Handwritten Notes", "Notebooks, letters, and handwritten pages"),
+        Triple(PhotoCategory.TYPED_DOCUMENT, "Documents", "Printed pages, forms, and books"),
+        Triple(PhotoCategory.SCREENSHOT, "Screenshots", "Saved screens, chats, and app captures"),
+        Triple(PhotoCategory.RECEIPT_BILL, "Bills & Receipts", "Invoices, shopping slips, and payment records"),
+        Triple(PhotoCategory.ID_CARD, "ID Cards", "Cards, licenses, and official passes"),
+        Triple(PhotoCategory.WHITEBOARD, "Whiteboards & Slides", "Class notes, boards, and presentations")
     )
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .testTag("documents_hub_list"),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text("Documents Hub", style = MaterialTheme.typography.headlineMedium)
+            Text("Documents", style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.height(2.dp))
             Text(
-                text = "Classified offline via ML Kit OCR geometry, Image Labeling, EXIF & keyword rules.",
+                text = "Notes, bills, screenshots, and IDs organized automatically.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
         }
 
         items(hubs, key = { it.first.dbValue }) { (category, title, subtitle) ->
@@ -1144,27 +1150,27 @@ fun DocumentsHubScreen(
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
                     .clickable { onCategoryClick(category) }
                     .testTag("doc_hub_card_${category.dbValue.lowercase()}")
             ) {
                 Row(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = accent.copy(alpha = 0.16f),
-                        modifier = Modifier.size(52.dp)
+                        color = accent.copy(alpha = 0.14f),
+                        modifier = Modifier.size(46.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = categoryIcon(category),
                                 contentDescription = null,
                                 tint = accent,
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                     }
@@ -1175,22 +1181,23 @@ fun DocumentsHubScreen(
                             text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Spacer(Modifier.width(8.dp))
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            text = count.toString(),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = accent
-                        )
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = "Open $title",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = count.toString(),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Open $title",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }
@@ -1217,22 +1224,22 @@ fun PlacesHubScreen(
         modifier = Modifier
             .fillMaxSize()
             .testTag("places_hub_list"),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text("Places & Locations", style = MaterialTheme.typography.headlineMedium)
+            Text("Places", style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.height(2.dp))
             Text(
-                text = "EXIF GPS coordinates grouped into 2 km offline spatial grid caches.",
+                text = "Your photos organized by city and country.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
 
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -1240,16 +1247,28 @@ fun PlacesHubScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.MyLocation,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.MyLocation,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Near Current Location", style = MaterialTheme.typography.titleMedium)
+                        Text("Photos near you", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = if (permissions.hasCoarseLocation) "Find photos captured within 25 km of you" else "Grant location permission to filter Near Me",
+                            text = if (permissions.hasCoarseLocation) {
+                                "Taken within 25 km of here"
+                            } else {
+                                "Allow location to find nearby photos"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1262,9 +1281,10 @@ fun PlacesHubScreen(
                                 locPermLauncher.launch(PermissionManager.locationPermissionsForCurrentApi())
                             }
                         },
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.testTag("places_near_me_button")
                     ) {
-                        Text(if (permissions.hasCoarseLocation) "Filter" else "Grant")
+                        Text(if (permissions.hasCoarseLocation) "Show" else "Allow")
                     }
                 }
             }
@@ -1275,23 +1295,32 @@ fun PlacesHubScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 48.dp),
+                        .padding(vertical = 48.dp, horizontal = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Filled.Public,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(52.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Text("No Geotagged Photos Yet", style = MaterialTheme.typography.titleLarge)
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.size(64.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Public,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Text("No places yet", style = MaterialTheme.typography.titleLarge)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Grant Media Location access so EXIF GPS coordinates are read during indexing.",
+                            text = "Photos with saved location tags will be grouped by city automatically.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -1303,36 +1332,38 @@ fun PlacesHubScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
                             .clickable { onCountryClick(country) }
-                            .padding(top = 8.dp, bottom = 2.dp),
+                            .padding(top = 10.dp, bottom = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Filled.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            Text(country, style = MaterialTheme.typography.titleLarge)
-                        }
-                        Text("$countryTotal photos", style = MonoMetricStyle, color = MaterialTheme.colorScheme.primary)
+                        Text(country, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "$countryTotal photos",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
                 items(cities, key = { "${it.country}_${it.city}" }) { place ->
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
                             .clickable { onCityClick(place.city) }
                     ) {
                         Row(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .size(52.dp)
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                             ) {
                                 if (place.samplePhotoUri != null) {
@@ -1350,6 +1381,7 @@ fun PlacesHubScreen(
                                     Icon(
                                         Icons.Filled.LocationOn,
                                         contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.align(Alignment.Center)
                                     )
                                 }
@@ -1359,14 +1391,15 @@ fun PlacesHubScreen(
                                 Text(place.city, style = MaterialTheme.typography.titleMedium)
                                 Text(
                                     text = "${place.totalCount} photo${if (place.totalCount == 1) "" else "s"}",
-                                    style = MonoMetricStyle,
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = "Filter by ${place.city}",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                contentDescription = "View photos from ${place.city}",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }

@@ -136,8 +136,7 @@ fun PrivacyAssuranceChip(modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(999.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.9f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f))
+        color = MaterialTheme.colorScheme.surfaceVariant
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -148,12 +147,12 @@ fun PrivacyAssuranceChip(modifier: Modifier = Modifier) {
                 imageVector = Icons.Filled.Shield,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.tertiary,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
             Text(
                 text = stringResource(R.string.privacy_badge),
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2
             )
         }
@@ -174,60 +173,42 @@ fun IndexingProgressBanner(
         modifier = modifier
             .fillMaxWidth()
             .testTag("indexing_progress_banner"),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    if (progress.stageLabel.isNotBlank()) {
-                        Text(
-                            text = if (progress.isPaused) {
-                                "${progress.stageLabel} • ${progress.statusMessage}"
-                            } else {
-                                progress.stageLabel
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    val speedEtaSuffix = buildString {
-                        if (!progress.isPaused && progress.photosPerSecond >= 1f) {
-                            append(" • ${progress.photosPerSecond.toInt()}/s")
-                        }
-                        if (!progress.isPaused && progress.etaSeconds in 1..3600) {
-                            val mins = progress.etaSeconds / 60
-                            val secs = progress.etaSeconds % 60
-                            val etaText = if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
-                            append(" • ~$etaText left")
-                        }
-                    }
+                    val etaSuffix = if (!progress.isPaused && progress.etaSeconds in 2..3600) {
+                        val mins = progress.etaSeconds / 60
+                        val secs = progress.etaSeconds % 60
+                        if (mins > 0) " · ~${mins}m left" else " · ~${secs}s left"
+                    } else ""
                     Text(
-                        text = if (progress.totalCount > 0) {
-                            "${progress.indexedCount} / ${progress.totalCount}$speedEtaSuffix"
+                        text = if (progress.isPaused) {
+                            "Paused"
                         } else {
-                            progress.statusMessage
+                            "Organizing photos$etaSuffix"
                         },
-                        style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (expanded && progress.currentFileName.isNotBlank()) {
-                        Text(
-                            text = "Search & filters work live • ${progress.currentFileName}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = if (progress.totalCount > 0) {
+                            "${progress.indexedCount} of ${progress.totalCount} photos"
+                        } else {
+                            progress.statusMessage
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 IconButton(
                     onClick = { if (progress.isPaused) onResume() else onPause() },
@@ -235,14 +216,14 @@ fun IndexingProgressBanner(
                 ) {
                     Icon(
                         imageVector = if (progress.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                        contentDescription = if (progress.isPaused) "Resume indexing" else "Pause indexing",
+                        contentDescription = if (progress.isPaused) "Resume organizing" else "Pause organizing",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
                 IconButton(onClick = { expanded = !expanded }) {
                     Icon(
                         imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                        contentDescription = if (expanded) "Collapse indexing banner" else "Expand indexing banner",
+                        contentDescription = if (expanded) "Hide progress bar" else "Show progress bar",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -253,15 +234,21 @@ fun IndexingProgressBanner(
                     if (progress.totalCount > 0) {
                         LinearProgressIndicator(
                             progress = { progress.fraction },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
                             color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.outline
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     } else {
                         LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
                             color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.outline
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     }
                 }
@@ -329,9 +316,8 @@ fun UpdateAvailableBanner(
         modifier = modifier
             .fillMaxWidth()
             .testTag("github_update_banner"),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(

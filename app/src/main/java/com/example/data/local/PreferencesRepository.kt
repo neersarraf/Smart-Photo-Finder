@@ -2,23 +2,29 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.first
 import com.example.BuildConfig
 import com.example.domain.model.AppSettings
 import com.example.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 private val Context.smartPhotoDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "smart_photo_settings"
+    name = "smart_photo_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -33,9 +39,21 @@ class PreferencesRepository(private val context: Context) {
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
         val FACE_ENGINE_VERSION = intPreferencesKey("face_engine_version")
+        val LAST_SYNCED_FINGERPRINT = stringPreferencesKey("last_synced_media_fingerprint")
+        val LAST_SYNC_COMPLETED_AT = longPreferencesKey("last_sync_completed_at")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_searches_delimited")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.smartPhotoDataStore.data.map { prefs ->
+    private val safeData: Flow<Preferences> = context.smartPhotoDataStore.data
+        .catch { err ->
+            if (err is IOException) {
+                emit(emptyPreferences())
+            } else {
+                emit(emptyPreferences())
+            }
+        }
+
+    val settingsFlow: Flow<AppSettings> = safeData.map { prefs ->
         val themeStr = prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
         AppSettings(
@@ -51,54 +69,139 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun getFaceEngineVersion(): Int =
-        context.smartPhotoDataStore.data.map { it[Keys.FACE_ENGINE_VERSION] ?: 0 }.first()
+        safeData.map { it[Keys.FACE_ENGINE_VERSION] ?: 0 }.first()
 
     suspend fun setFaceEngineVersion(version: Int) {
-        context.smartPhotoDataStore.edit { it[Keys.FACE_ENGINE_VERSION] = version }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.FACE_ENGINE_VERSION] = version }
+        }
+    }
+
+    suspend fun getLastSyncedMediaFingerprint(): String =
+        safeData.map { it[Keys.LAST_SYNCED_FINGERPRINT] ?: "" }.first()
+
+    suspend fun getLastSyncCompletedAt(): Long =
+        safeData.map { it[Keys.LAST_SYNC_COMPLETED_AT] ?: 0L }.first()
+
+    suspend fun saveSyncCheckpoint(fingerprint: String, completedAtMs: Long) {
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                prefs[Keys.LAST_SYNCED_FINGERPRINT] = fingerprint
+                prefs[Keys.LAST_SYNC_COMPLETED_AT] = completedAtMs
+            }
+        }
+    }
+
+    suspend fun clearSyncCheckpoint() {
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                prefs.remove(Keys.LAST_SYNCED_FINGERPRINT)
+                prefs.remove(Keys.LAST_SYNC_COMPLETED_AT)
+            }
+        }
     }
 
     suspend fun setFaceMatchThreshold(threshold: Float) {
-        context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.45f, 0.85f) }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.45f, 0.85f) }
+        }
     }
 
     suspend fun setChargingOnlyIndexing(enabled: Boolean) {
-        context.smartPhotoDataStore.edit { it[Keys.CHARGING_ONLY] = enabled }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.CHARGING_ONLY] = enabled }
+        }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        context.smartPhotoDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+        }
     }
 
     suspend fun setOnboardingCompleted(completed: Boolean) {
-        context.smartPhotoDataStore.edit { it[Keys.ONBOARDING_DONE] = completed }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.ONBOARDING_DONE] = completed }
+        }
     }
 
     suspend fun addCustomFolderUri(uriString: String) {
-        context.smartPhotoDataStore.edit { prefs ->
-            val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
-            prefs[Keys.CUSTOM_FOLDERS] = current + uriString
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
+                prefs[Keys.CUSTOM_FOLDERS] = current + uriString
+                prefs.remove(Keys.LAST_SYNCED_FINGERPRINT)
+            }
         }
     }
 
     suspend fun removeCustomFolderUri(uriString: String) {
-        context.smartPhotoDataStore.edit { prefs ->
-            val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
-            prefs[Keys.CUSTOM_FOLDERS] = current - uriString
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                val current = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet()
+                prefs[Keys.CUSTOM_FOLDERS] = current - uriString
+                prefs.remove(Keys.LAST_SYNCED_FINGERPRINT)
+            }
         }
     }
 
     suspend fun setGitHubRepoSlug(slug: String) {
-        context.smartPhotoDataStore.edit { prefs ->
-            prefs[Keys.GITHUB_REPO_SLUG] = slug
-            prefs[Keys.DISMISSED_UPDATE_TAG] = ""
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                prefs[Keys.GITHUB_REPO_SLUG] = slug
+                prefs[Keys.DISMISSED_UPDATE_TAG] = ""
+            }
         }
     }
 
     suspend fun setAutoCheckUpdates(enabled: Boolean) {
-        context.smartPhotoDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+        }
+    }
+
+    val recentSearchesFlow: Flow<List<String>> = safeData.map { prefs ->
+        val raw = prefs[Keys.RECENT_SEARCHES].orEmpty()
+        if (raw.isBlank()) emptyList()
+        else raw.split("\u001F").map { it.trim() }.filter { it.isNotEmpty() }.take(8)
+    }
+
+    suspend fun addRecentSearch(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                val current = prefs[Keys.RECENT_SEARCHES].orEmpty()
+                    .split("\u001F")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.equals(clean, ignoreCase = true) }
+                val updated = (listOf(clean) + current).take(8)
+                prefs[Keys.RECENT_SEARCHES] = updated.joinToString("\u001F")
+            }
+        }
+    }
+
+    suspend fun removeRecentSearch(query: String) {
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                val current = prefs[Keys.RECENT_SEARCHES].orEmpty()
+                    .split("\u001F")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.equals(query.trim(), ignoreCase = true) }
+                prefs[Keys.RECENT_SEARCHES] = current.joinToString("\u001F")
+            }
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        runCatching {
+            context.smartPhotoDataStore.edit { it.remove(Keys.RECENT_SEARCHES) }
+        }
     }
 
     suspend fun setDismissedUpdateTag(tag: String) {
-        context.smartPhotoDataStore.edit { it[Keys.DISMISSED_UPDATE_TAG] = tag }
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.DISMISSED_UPDATE_TAG] = tag }
+        }
     }
 }

@@ -109,13 +109,57 @@ interface SmartPhotoDao {
     @Query("UPDATE indexed_photos SET userOverrideCategory = :overrideCategory WHERE id = :photoId")
     suspend fun setUserCategoryOverride(photoId: Long, overrideCategory: String?)
 
+    @Query("UPDATE indexed_photos SET isFavorite = :favorite WHERE id = :photoId")
+    suspend fun setPhotoFavorite(photoId: Long, favorite: Boolean)
+
+    @Query("UPDATE indexed_photos SET visualSignature = :signature WHERE id = :photoId")
+    suspend fun updateVisualSignature(photoId: Long, signature: String)
+
+    @Query("SELECT * FROM indexed_photos ORDER BY createdAt DESC")
+    suspend fun getAllPhotosSnapshot(): List<IndexedPhotoEntity>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE isFavorite = 1")
+    fun observeFavoriteCount(): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM indexed_photos p
+        WHERE p.sizeHash != '' AND (
+            SELECT COUNT(*) FROM indexed_photos p2 WHERE p2.sizeHash = p.sizeHash
+        ) > 1
+        """
+    )
+    fun observeDuplicatePhotoCount(): Flow<Int>
+
+    @Query(
+        """
+        SELECT COALESCE(SUM(p.fileSizeBytes), 0) FROM indexed_photos p
+        WHERE p.sizeHash != '' AND (
+            SELECT COUNT(*) FROM indexed_photos p2 WHERE p2.sizeHash = p.sizeHash
+        ) > 1
+        """
+    )
+    fun observeDuplicateTotalBytes(): Flow<Long>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE fileSizeBytes >= 5242880")
+    fun observeLargePhotoCount(): Flow<Int>
+
+    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE fileSizeBytes >= 5242880")
+    fun observeLargePhotoBytes(): Flow<Long>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE COALESCE(userOverrideCategory, category) = 'SCREENSHOT'")
+    fun observeScreenshotCount(): Flow<Int>
+
+    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE COALESCE(userOverrideCategory, category) = 'SCREENSHOT'")
+    fun observeScreenshotBytes(): Flow<Long>
+
     @Query("DELETE FROM indexed_photos WHERE assetId IN (:assetIds)")
     suspend fun deleteByAssetIds(assetIds: List<String>)
 
     @Query("DELETE FROM indexed_photos WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
 
-    @Query("UPDATE indexed_photos SET isIndexed = 0, faceIndexed = 0, ocrIndexed = 0, ocrText = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0")
+    @Query("UPDATE indexed_photos SET isIndexed = 0, faceIndexed = 0, ocrIndexed = 0, ocrText = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0, visualSignature = ''")
     suspend fun resetAllIndexingFlags()
 
     @Query("UPDATE indexed_photos SET faceIndexed = 0, faceCount = 0")
@@ -179,6 +223,15 @@ interface SmartPhotoDao {
 
     @Query("SELECT * FROM photo_faces")
     suspend fun getAllFaces(): List<PhotoFaceEntity>
+
+    @Query("SELECT COUNT(*) FROM photo_faces")
+    suspend fun getFaceCountNow(): Int
+
+    @Query("SELECT COUNT(*) FROM face_clusters WHERE displayName NOT LIKE 'Person %' OR contactName IS NOT NULL")
+    suspend fun countNamedClustersNow(): Int
+
+    @Query("SELECT length(embeddingBlob) FROM photo_faces LIMIT 1")
+    suspend fun getSampleFaceEmbeddingBytes(): Int?
 
     @Query("SELECT * FROM photo_faces WHERE id = :faceId LIMIT 1")
     suspend fun getFaceById(faceId: Long): PhotoFaceEntity?

@@ -24,7 +24,7 @@ data class FtsRecord(
         FaceRejectionEntity::class,
         LocationCacheEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -123,29 +123,61 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
         @Volatile
         private var ftsInitialized: Boolean = false
 
+        private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
+            return try {
+                db.query("PRAGMA table_info($table)").use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        if (nameIdx >= 0 && cursor.getString(nameIdx).equals(column, ignoreCase = true)) {
+                            return true
+                        }
+                    }
+                }
+                false
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        private fun addColumnIfMissing(db: SupportSQLiteDatabase, table: String, column: String, sqlDef: String) {
+            if (!hasColumn(db, table, column)) {
+                db.execSQL("ALTER TABLE $table ADD COLUMN $column $sqlDef")
+            }
+        }
+
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "photo_faces", "faceThumbPath", "TEXT")
+                addColumnIfMissing(db, "face_clusters", "representativeThumbPath", "TEXT")
+            }
+        }
+
         private val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE indexed_photos ADD COLUMN faceIndexed INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE indexed_photos ADD COLUMN ocrIndexed INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("UPDATE indexed_photos SET faceIndexed = isIndexed, ocrIndexed = isIndexed")
+                val hadFaceIndexed = hasColumn(db, "indexed_photos", "faceIndexed")
+                addColumnIfMissing(db, "indexed_photos", "faceIndexed", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "indexed_photos", "ocrIndexed", "INTEGER NOT NULL DEFAULT 0")
+                if (!hadFaceIndexed) {
+                    db.execSQL("UPDATE indexed_photos SET faceIndexed = isIndexed, ocrIndexed = isIndexed")
+                }
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_faceIndexed ON indexed_photos(faceIndexed)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_ocrIndexed ON indexed_photos(ocrIndexed)")
 
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN smilingProb REAL NOT NULL DEFAULT -1.0")
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN leftEyeOpenProb REAL NOT NULL DEFAULT -1.0")
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN rightEyeOpenProb REAL NOT NULL DEFAULT -1.0")
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN headYaw REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN headRoll REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN faceAreaRatio REAL NOT NULL DEFAULT 0.0")
+                addColumnIfMissing(db, "photo_faces", "smilingProb", "REAL NOT NULL DEFAULT -1.0")
+                addColumnIfMissing(db, "photo_faces", "leftEyeOpenProb", "REAL NOT NULL DEFAULT -1.0")
+                addColumnIfMissing(db, "photo_faces", "rightEyeOpenProb", "REAL NOT NULL DEFAULT -1.0")
+                addColumnIfMissing(db, "photo_faces", "headYaw", "REAL NOT NULL DEFAULT 0.0")
+                addColumnIfMissing(db, "photo_faces", "headRoll", "REAL NOT NULL DEFAULT 0.0")
+                addColumnIfMissing(db, "photo_faces", "faceAreaRatio", "REAL NOT NULL DEFAULT 0.0")
 
-                db.execSQL("ALTER TABLE face_clusters ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE face_clusters ADD COLUMN isHidden INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "face_clusters", "isPinned", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "face_clusters", "isHidden", "INTEGER NOT NULL DEFAULT 0")
             }
         }
 
         private val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE photo_faces ADD COLUMN userConfirmed INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "photo_faces", "userConfirmed", "INTEGER NOT NULL DEFAULT 0")
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS face_rejections (
@@ -161,6 +193,14 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "indexed_photos", "isFavorite", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "indexed_photos", "visualSignature", "TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_isFavorite ON indexed_photos(isFavorite)")
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -168,7 +208,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                     SmartPhotoDatabase::class.java,
                     "smart_photo_finder.db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
@@ -181,7 +221,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                             ensureFtsTable(db)
                         }
                     })
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
             }

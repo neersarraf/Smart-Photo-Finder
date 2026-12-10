@@ -25,12 +25,18 @@ import com.example.domain.model.DeviceContact
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
+import com.example.data.ai.SimilarPhotoEngine
+import com.example.data.ai.SimilarSearchResult
+import com.example.domain.model.CleanupSummary
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.UpdateCheckState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 
 data class VisualSearchResult(
@@ -83,23 +89,44 @@ class SmartPhotoRepository(
     val folders: Flow<List<FolderCountRow>> = dao.observeFolders()
     val places: Flow<List<PlaceCountRow>> = dao.observePlaces()
     val faceClusters: Flow<List<FaceClusterEntity>> = dao.observeFaceClusters()
+    val favoriteCount: Flow<Int> = dao.observeFavoriteCount()
+    val recentSearchesFlow: Flow<List<String>> = preferences.recentSearchesFlow
 
-    fun observeFilteredPhotos(criteria: PhotoFilterCriteria): Flow<List<IndexedPhotoEntity>> {
-        val ftsIds = if (criteria.searchQuery.isNotBlank()) {
-            database.searchFtsPhotoIds(criteria.searchQuery)
-        } else {
-            emptyList()
-        }
-        return dao.observeFilteredPhotos(FilterQueryBuilder.buildPhotosQuery(criteria, ftsIds))
+    val cleanupSummary: Flow<CleanupSummary> = combine(
+        combine(dao.observeDuplicatePhotoCount(), dao.observeDuplicateTotalBytes()) { c, b -> c to b },
+        combine(dao.observeLargePhotoCount(), dao.observeLargePhotoBytes()) { c, b -> c to b },
+        combine(dao.observeScreenshotCount(), dao.observeScreenshotBytes()) { c, b -> c to b }
+    ) { dup, large, screen ->
+        CleanupSummary(
+            duplicateCount = dup.first,
+            duplicateBytes = dup.second,
+            largeCount = large.first,
+            largeBytes = large.second,
+            screenshotCount = screen.first,
+            screenshotBytes = screen.second
+        )
     }
 
-    fun observeFilteredCount(criteria: PhotoFilterCriteria): Flow<Int> {
+    fun observeFilteredPhotos(criteria: PhotoFilterCriteria): Flow<List<IndexedPhotoEntity>> = flow {
         val ftsIds = if (criteria.searchQuery.isNotBlank()) {
-            database.searchFtsPhotoIds(criteria.searchQuery)
+            withContext(Dispatchers.IO) {
+                database.searchFtsPhotoIds(criteria.searchQuery)
+            }
         } else {
             emptyList()
         }
-        return dao.observeFilteredCount(FilterQueryBuilder.buildCountQuery(criteria, ftsIds))
+        emitAll(dao.observeFilteredPhotos(FilterQueryBuilder.buildPhotosQuery(criteria, ftsIds)))
+    }
+
+    fun observeFilteredCount(criteria: PhotoFilterCriteria): Flow<Int> = flow {
+        val ftsIds = if (criteria.searchQuery.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                database.searchFtsPhotoIds(criteria.searchQuery)
+            }
+        } else {
+            emptyList()
+        }
+        emitAll(dao.observeFilteredCount(FilterQueryBuilder.buildCountQuery(criteria, ftsIds)))
     }
 
     fun observePhotoById(photoId: Long): Flow<IndexedPhotoEntity?> = dao.observePhotoById(photoId)
@@ -108,6 +135,34 @@ class SmartPhotoRepository(
 
     suspend fun setUserCategoryOverride(photoId: Long, category: PhotoCategory) {
         dao.setUserCategoryOverride(photoId, category.dbValue)
+    }
+
+    suspend fun setPhotoFavorite(photoId: Long, favorite: Boolean) {
+        dao.setPhotoFavorite(photoId, favorite)
+    }
+
+    suspend fun findSimilarToPhoto(photoId: Long): SimilarSearchResult {
+        val ref = dao.getPhotoById(photoId)
+            ?: return SimilarSearchResult(emptyList(), "Photo not found")
+        val allPhotos = dao.getAllPhotosSnapshot()
+        return SimilarPhotoEngine.findSimilarToPhoto(
+            context = context,
+            reference = ref,
+            allPhotos = allPhotos,
+            dao = dao,
+            ocrClassifier = ocrClassifier
+        )
+    }
+
+    suspend fun findSimilarToUri(uri: Uri): SimilarSearchResult {
+        val allPhotos = dao.getAllPhotosSnapshot()
+        return SimilarPhotoEngine.findSimilarToUri(
+            context = context,
+            referenceUri = uri,
+            allPhotos = allPhotos,
+            dao = dao,
+            ocrClassifier = ocrClassifier
+        )
     }
 
     suspend fun deletePhotosFromIndex(photoIds: List<Long>) {
@@ -615,6 +670,7 @@ class SmartPhotoRepository(
         dao.deleteAllFaceRejections()
         dao.clearLocationCache()
         database.clearFtsTable()
+        preferences.clearSyncCheckpoint()
         com.example.data.ai.BitmapSafeDecoder.clearFaceThumbnailCache(context)
     }
 
@@ -627,6 +683,9 @@ class SmartPhotoRepository(
     suspend fun setGitHubRepoSlug(slug: String) = preferences.setGitHubRepoSlug(slug)
     suspend fun setAutoCheckUpdates(enabled: Boolean) = preferences.setAutoCheckUpdates(enabled)
     suspend fun setDismissedUpdateTag(tag: String) = preferences.setDismissedUpdateTag(tag)
+    suspend fun addRecentSearch(query: String) = preferences.addRecentSearch(query)
+    suspend fun removeRecentSearch(query: String) = preferences.removeRecentSearch(query)
+    suspend fun clearRecentSearches() = preferences.clearRecentSearches()
 
     val installedSigningCertSha256: String? by lazy {
         com.example.data.update.AppSigningInfoHelper.getInstalledSigningCertSha256(context)

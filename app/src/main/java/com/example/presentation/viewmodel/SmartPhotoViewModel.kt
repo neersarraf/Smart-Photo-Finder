@@ -18,7 +18,9 @@ import com.example.data.repository.SmartPhotoRepository
 import com.example.data.studio.SavedStudioPhoto
 import com.example.data.update.GitHubUpdateChecker
 import com.example.data.update.InAppApkUpdater
+import com.example.data.indexing.MediaStoreAutoObserver
 import com.example.domain.model.AppSettings
+import com.example.domain.model.CleanupSummary
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.FaceFilterMode
 import com.example.domain.model.GitHubReleaseInfo
@@ -30,6 +32,8 @@ import com.example.domain.model.PhotoSortOption
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.UpdateCheckState
 import com.example.domain.model.UpdateDownloadState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -39,6 +43,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -47,46 +52,70 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class SmartPhotoViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = SmartPhotoRepository.getInstance(application)
 
-    val settings: StateFlow<AppSettings> = repository.settingsFlow.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.Eagerly,
-        initialValue = AppSettings()
+    /**
+     * Null until DataStore emits its real persisted preferences (~5–15ms).
+     * SmartPhotoApp waits for non-null before mounting NavHost so startDestination
+     * never mutates mid-frame (eliminating the Onboarding -> Home launch race).
+     */
+    val settingsState: StateFlow<AppSettings?> = repository.settingsFlow
+        .catch { emit(AppSettings()) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = null
+        )
+
+    val settings: StateFlow<AppSettings> = settingsState
+        .map { it ?: AppSettings() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = AppSettings()
+        )
+
+    private val _isUsingTfliteMobileFaceNet = MutableStateFlow(false)
+    val isUsingTfliteMobileFaceNet: StateFlow<Boolean> = _isUsingTfliteMobileFaceNet.asStateFlow()
+
+    private val _installedSigningCertSha256 = MutableStateFlow<String?>(null)
+    val installedSigningCertSha256: StateFlow<String?> = _installedSigningCertSha256.asStateFlow()
+
+    private val _permissions = MutableStateFlow(
+        runCatching { PermissionManager.snapshot(application) }.getOrDefault(PermissionSnapshot())
     )
-
-    val isUsingTfliteMobileFaceNet: Boolean
-        get() = repository.faceRecognition.isUsingMobileFaceNetTflite
-
-    val installedSigningCertSha256: String?
-        get() = repository.installedSigningCertSha256
-
-    private val _permissions = MutableStateFlow(PermissionManager.snapshot(application))
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
 
     val indexingProgress: StateFlow<IndexingProgress> = repository.indexingProgress
 
-    val totalPhotoCount: StateFlow<Int> = repository.totalPhotoCount.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        0
-    )
+    val totalPhotoCount: StateFlow<Int> = repository.totalPhotoCount
+        .catch { emit(0) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            0
+        )
 
-    val indexedPhotoCount: StateFlow<Int> = repository.indexedPhotoCount.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        0
-    )
+    val indexedPhotoCount: StateFlow<Int> = repository.indexedPhotoCount
+        .catch { emit(0) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            0
+        )
 
-    val faceIndexedPhotoCount: StateFlow<Int> = repository.faceIndexedPhotoCount.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        0
-    )
+    val faceIndexedPhotoCount: StateFlow<Int> = repository.faceIndexedPhotoCount
+        .catch { emit(0) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            0
+        )
 
     private val _filterCriteria = MutableStateFlow(PhotoFilterCriteria())
     val filterCriteria: StateFlow<PhotoFilterCriteria> = _filterCriteria.asStateFlow()
@@ -96,7 +125,10 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     val filteredPhotos: StateFlow<List<IndexedPhotoEntity>> = _filterCriteria
         .debounce { criteria -> if (criteria.searchQuery.isNotBlank()) 60L else 0L }
-        .flatMapLatest { criteria -> repository.observeFilteredPhotos(criteria) }
+        .flatMapLatest { criteria ->
+            repository.observeFilteredPhotos(criteria).catch { emit(emptyList()) }
+        }
+        .catch { emit(emptyList()) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
@@ -105,7 +137,10 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     val draftMatchCount: StateFlow<Int> = _draftCriteria
         .debounce(40)
-        .flatMapLatest { criteria -> repository.observeFilteredCount(criteria) }
+        .flatMapLatest { criteria ->
+            repository.observeFilteredCount(criteria).catch { emit(0) }
+        }
+        .catch { emit(0) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
@@ -116,29 +151,37 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         .map { rows ->
             rows.associate { PhotoCategory.fromDb(it.effectiveCategory) to it.totalCount }
         }
+        .catch { emit(emptyMap()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val folders: StateFlow<List<FolderCountRow>> = repository.folders.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    val folders: StateFlow<List<FolderCountRow>> = repository.folders
+        .catch { emit(emptyList()) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            emptyList()
+        )
 
-    val places: StateFlow<List<PlaceCountRow>> = repository.places.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    val places: StateFlow<List<PlaceCountRow>> = repository.places
+        .catch { emit(emptyList()) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            emptyList()
+        )
 
     val placesByCountry: StateFlow<Map<String, List<PlaceCountRow>>> = repository.places
         .map { rows -> rows.groupBy { it.country } }
+        .catch { emit(emptyMap()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val faceClusters: StateFlow<List<FaceClusterEntity>> = repository.faceClusters.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    val faceClusters: StateFlow<List<FaceClusterEntity>> = repository.faceClusters
+        .catch { emit(emptyList()) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            emptyList()
+        )
 
     private val _showHiddenClusters = MutableStateFlow(false)
     val showHiddenClusters: StateFlow<Boolean> = _showHiddenClusters.asStateFlow()
@@ -158,7 +201,8 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         faceClusters,
         _dismissedMergePairs
     ) { clusters, dismissed ->
-        repository.computeSimilarClusterSuggestions(clusters, dismissed)
+        runCatching { repository.computeSimilarClusterSuggestions(clusters, dismissed) }
+            .getOrDefault(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _selectedPhotoIds = MutableStateFlow<Set<Long>>(emptySet())
@@ -173,6 +217,18 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    val favoriteCount: StateFlow<Int> = repository.favoriteCount
+        .catch { emit(0) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val cleanupSummary: StateFlow<CleanupSummary> = repository.cleanupSummary
+        .catch { emit(CleanupSummary()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CleanupSummary())
+
+    val recentSearches: StateFlow<List<String>> = repository.recentSearchesFlow
+        .catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
     val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
 
@@ -183,41 +239,84 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     private var hasCheckedUpdatesOnLaunch: Boolean = false
 
+    private val mediaStoreObserver = MediaStoreAutoObserver(
+        context = application,
+        scope = viewModelScope,
+        debounceMillis = 2500L,
+        onMediaStoreChanged = {
+            val perm = runCatching { PermissionManager.snapshot(getApplication()) }.getOrNull()
+            if (perm?.canScanGallery == true && !repository.indexingProgress.value.isPaused) {
+                runCatching {
+                    repository.indexer.startIncrementalSync(
+                        forceFullReindex = false,
+                        fromResume = true
+                    )
+                }
+            }
+        }
+    )
+
     init {
+        mediaStoreObserver.register()
+        // Load static device/AI capabilities strictly off the Main Thread
+        viewModelScope.launch(Dispatchers.IO) {
+            _isUsingTfliteMobileFaceNet.value = runCatching {
+                repository.faceRecognition.isUsingMobileFaceNetTflite
+            }.getOrDefault(false)
+            _installedSigningCertSha256.value = runCatching {
+                repository.installedSigningCertSha256
+            }.getOrNull()
+        }
+
         viewModelScope.launch {
             combine(
-                repository.faceClusters,
+                repository.faceClusters.catch { emit(emptyList()) },
                 repository.indexingProgress.map { it.isRunning }.distinctUntilChanged()
             ) { _, isRunning -> isRunning }
-                .debounce(550L)
+                .debounce(700L)
                 .collect { isRunning ->
                     // Never compete with active scanning for CPU/SQLite bandwidth
                     if (!isRunning) {
-                        repository.autoMergeHighConfidenceMatches()
-                        _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+                        try {
+                            withContext(Dispatchers.IO) {
+                                repository.autoMergeHighConfidenceMatches()
+                                val candidates = repository.computeBorderlineMatchCandidates()
+                                _borderlineCandidates.value = candidates
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Never allow background face maintenance to crash the app
+                        }
                     }
                 }
         }
     }
 
     fun refreshPermissions(autoSyncIfGranted: Boolean = false) {
-        val snap = PermissionManager.snapshot(getApplication())
+        val snap = runCatching { PermissionManager.snapshot(getApplication()) }
+            .getOrDefault(PermissionSnapshot())
         _permissions.value = snap
         if (autoSyncIfGranted && snap.canScanGallery) {
-            repository.indexer.startIncrementalSync(
-                forceFullReindex = false,
-                fromResume = true
-            )
+            runCatching {
+                repository.indexer.startIncrementalSync(
+                    forceFullReindex = false,
+                    fromResume = true
+                )
+            }
         }
     }
 
     fun completeOnboardingAndSync() {
         viewModelScope.launch {
-            repository.setOnboardingCompleted(true)
-            val snap = PermissionManager.snapshot(getApplication())
+            runCatching { repository.setOnboardingCompleted(true) }
+            val snap = runCatching { PermissionManager.snapshot(getApplication()) }
+                .getOrDefault(PermissionSnapshot())
             _permissions.value = snap
             if (snap.canScanGallery) {
-                repository.indexer.startIncrementalSync(forceFullReindex = false)
+                runCatching {
+                    repository.indexer.startIncrementalSync(forceFullReindex = false)
+                }
             }
         }
     }
@@ -295,21 +394,37 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun commitSearchToHistory(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        viewModelScope.launch { repository.addRecentSearch(clean) }
+    }
+
+    fun removeRecentSearch(query: String) {
+        viewModelScope.launch { repository.removeRecentSearch(query) }
+    }
+
+    fun clearRecentSearches() {
+        viewModelScope.launch { repository.clearRecentSearches() }
+    }
+
     fun toggleQuickFilter(chipKey: String) {
         _filterCriteria.update { current ->
             when (chipKey) {
                 "ALL" -> PhotoFilterCriteria(searchQuery = current.searchQuery, sortBy = current.sortBy)
+                "FAVORITES" -> current.copy(favoritesOnly = !current.favoritesOnly)
                 "FACES" -> current.copy(
                     faceFilterMode = if (current.faceFilterMode == FaceFilterMode.ANY_FACE) null else FaceFilterMode.ANY_FACE
                 )
                 "HANDWRITTEN" -> toggleCategory(current, PhotoCategory.HANDWRITTEN_PAPER)
                 "TYPED" -> toggleCategory(current, PhotoCategory.TYPED_DOCUMENT)
-                "SCREENSHOTS" -> toggleCategory(current, PhotoCategory.SCREENSHOT)
+                "SCREENSHOTS" -> toggleCategory(current, PhotoCategory.SCREENSHOT).copy(excludeScreenshots = false)
                 "PLACES" -> current.copy(
                     locationFilterMode = if (current.locationFilterMode == LocationFilterMode.HAS_LOCATION) null else LocationFilterMode.HAS_LOCATION
                 )
                 "LARGE" -> current.copy(
                     onlyLargeOrDuplicates = !current.onlyLargeOrDuplicates,
+                    onlyExactDuplicates = false,
                     sortBy = if (!current.onlyLargeOrDuplicates) PhotoSortOption.SIZE_DESC else PhotoSortOption.DATE_DESC
                 )
                 "WHATSAPP" -> {
@@ -324,6 +439,34 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 else -> current
             }
+        }
+    }
+
+    fun openCleanupFilter(mode: String) {
+        _filterCriteria.value = when (mode) {
+            "DUPLICATES" -> PhotoFilterCriteria(
+                onlyExactDuplicates = true,
+                sortBy = PhotoSortOption.SIZE_DESC
+            )
+            "LARGE" -> PhotoFilterCriteria(
+                minSizeBytes = 5L * 1024L * 1024L,
+                sortBy = PhotoSortOption.SIZE_DESC
+            )
+            "SCREENSHOTS" -> PhotoFilterCriteria(
+                categories = setOf(PhotoCategory.SCREENSHOT),
+                sortBy = PhotoSortOption.DATE_DESC
+            )
+            else -> PhotoFilterCriteria()
+        }
+    }
+
+    fun toggleExcludeScreenshots() {
+        _filterCriteria.update { cur ->
+            val next = !cur.excludeScreenshots
+            cur.copy(
+                excludeScreenshots = next,
+                categories = if (next) cur.categories - PhotoCategory.SCREENSHOT else cur.categories
+            )
         }
     }
 
@@ -566,6 +709,60 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun observePhoto(photoId: Long): Flow<IndexedPhotoEntity?> = repository.observePhotoById(photoId)
     fun observeFacesForPhoto(photoId: Long): Flow<List<FaceWithClusterRow>> = repository.observeFacesForPhoto(photoId)
 
+    fun findSimilarToPhoto(photoId: Long, onComplete: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            _visualSearchBusy.value = true
+            try {
+                val result = repository.findSimilarToPhoto(photoId)
+                if (result.matchedPhotoIds.size > 1) {
+                    _filterCriteria.value = PhotoFilterCriteria(
+                        visualMatchedPhotoIds = result.matchedPhotoIds,
+                        visualMatchLabel = result.summaryLabel,
+                        sortBy = PhotoSortOption.RELEVANCE
+                    )
+                    showMessage(result.summaryLabel)
+                    onComplete(true)
+                } else {
+                    showMessage(result.summaryLabel)
+                    onComplete(false)
+                }
+            } finally {
+                _visualSearchBusy.value = false
+            }
+        }
+    }
+
+    fun findSimilarToGalleryUri(uri: Uri, onComplete: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            _visualSearchBusy.value = true
+            try {
+                val result = repository.findSimilarToUri(uri)
+                if (result.matchedPhotoIds.isNotEmpty()) {
+                    _filterCriteria.value = PhotoFilterCriteria(
+                        visualMatchedPhotoIds = result.matchedPhotoIds,
+                        visualMatchLabel = result.summaryLabel,
+                        sortBy = PhotoSortOption.RELEVANCE
+                    )
+                    showMessage(result.summaryLabel)
+                    onComplete(true)
+                } else {
+                    showMessage(result.summaryLabel)
+                    onComplete(false)
+                }
+            } finally {
+                _visualSearchBusy.value = false
+            }
+        }
+    }
+
+    fun togglePhotoFavorite(photoId: Long, currentlyFavorite: Boolean) {
+        viewModelScope.launch {
+            val next = !currentlyFavorite
+            repository.setPhotoFavorite(photoId, next)
+            showMessage(if (next) "Added to Favorites" else "Removed from Favorites")
+        }
+    }
+
     fun overridePhotoCategory(photoId: Long, category: PhotoCategory) {
         viewModelScope.launch {
             repository.setUserCategoryOverride(photoId, category)
@@ -700,14 +897,20 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     // --- GitHub Releases Update Checker ---
 
     fun checkForUpdatesOnLaunchIfEnabled() {
-        val currentSettings = settings.value
+        val currentSettings = settingsState.value ?: return
         if (hasCheckedUpdatesOnLaunch) return
         if (!currentSettings.autoCheckUpdates || currentSettings.githubRepoSlug.isBlank()) return
         hasCheckedUpdatesOnLaunch = true
         viewModelScope.launch {
-            val result = repository.checkForGitHubUpdate(currentSettings.githubRepoSlug)
-            if (result is UpdateCheckState.UpdateAvailable || result is UpdateCheckState.UpToDate) {
-                _updateState.value = result
+            try {
+                val result = repository.checkForGitHubUpdate(currentSettings.githubRepoSlug)
+                if (result is UpdateCheckState.UpdateAvailable || result is UpdateCheckState.UpToDate) {
+                    _updateState.value = result
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Silent failure on automatic launch update check
             }
         }
     }
@@ -887,5 +1090,10 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun consumeMessage() {
         _snackbarMessage.value = null
+    }
+
+    override fun onCleared() {
+        mediaStoreObserver.unregister()
+        super.onCleared()
     }
 }

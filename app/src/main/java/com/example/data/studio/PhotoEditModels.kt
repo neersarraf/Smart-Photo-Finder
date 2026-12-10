@@ -119,11 +119,21 @@ enum class BokehStyle(val label: String, val subtitle: String) {
     COLOR_POP("B&W Backdrop", "Monochrome background pop")
 }
 
+enum class CropAspectRatio(val label: String, val ratio: Float?) {
+    ORIGINAL("Original", null),
+    SQUARE_1_1("1:1", 1f),
+    PORTRAIT_4_5("4:5", 4f / 5f),
+    CLASSIC_3_4("3:4", 3f / 4f),
+    WIDE_16_9("16:9", 16f / 9f),
+    STORY_9_16("9:16", 9f / 16f)
+}
+
 enum class StudioToolTab(val label: String) {
-    REMASTER("Remaster"),
+    REMASTER("Enhance"),
     PORTRAIT("Portrait"),
     STYLES("Styles"),
-    ADJUST("Pro")
+    ADJUST("Adjust"),
+    CROP("Crop")
 }
 
 enum class AdjustGroup(val label: String) {
@@ -184,7 +194,14 @@ data class PhotoEditState(
     val tint: Float = 0f,
     val clarity: Float = 0f,
     val sharpness: Float = 0f,
-    val vignette: Float = 0f
+    val vignette: Float = 0f,
+
+    // Geometry: Crop, Rotate 90°, Flip & Straighten
+    val rotationQuarterTurns: Int = 0,
+    val straightenDegrees: Float = 0f,
+    val flipHorizontal: Boolean = false,
+    val flipVertical: Boolean = false,
+    val cropAspect: CropAspectRatio = CropAspectRatio.ORIGINAL
 ) {
     val fStopLabel: String
         get() = if (apertureFStop >= 10f) {
@@ -192,6 +209,13 @@ data class PhotoEditState(
         } else {
             String.format(java.util.Locale.US, "f/%.1f", apertureFStop)
         }
+
+    fun hasGeometryEdits(): Boolean =
+        ((rotationQuarterTurns % 4) + 4) % 4 != 0 ||
+            abs(straightenDegrees) > 0.2f ||
+            flipHorizontal ||
+            flipVertical ||
+            cropAspect != CropAspectRatio.ORIGINAL
 
     fun isModified(): Boolean {
         return remasterEnabled ||
@@ -209,7 +233,8 @@ data class PhotoEditState(
             abs(tint) > 0.01f ||
             clarity > 0.01f ||
             sharpness > 0.01f ||
-            vignette > 0.01f
+            vignette > 0.01f ||
+            hasGeometryEdits()
     }
 
     fun valueOf(param: AdjustParam): Float = when (param) {

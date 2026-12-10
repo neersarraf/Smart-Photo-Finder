@@ -1,5 +1,6 @@
 package com.example.presentation
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -11,17 +12,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
@@ -49,6 +52,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.domain.model.AppSettings
 import com.example.domain.model.UpdateCheckState
 import com.example.presentation.navigation.CameraSearchRoute
 import com.example.presentation.navigation.DocumentsRoute
@@ -81,7 +85,7 @@ private data class TopLevelTab(
 )
 
 private val TopLevelTabs = listOf(
-    TopLevelTab(HomeSearchRoute, "Search", Icons.Filled.Search, Icons.Outlined.Search, "nav_tab_search"),
+    TopLevelTab(HomeSearchRoute, "Photos", Icons.Filled.PhotoLibrary, Icons.Outlined.PhotoLibrary, "nav_tab_search"),
     TopLevelTab(PeopleRoute, "People", Icons.Filled.Face, Icons.Outlined.Face, "nav_tab_people"),
     TopLevelTab(DocumentsRoute, "Documents", Icons.Filled.Description, Icons.Outlined.Description, "nav_tab_documents"),
     TopLevelTab(PlacesRoute, "Places", Icons.Filled.LocationOn, Icons.Outlined.LocationOn, "nav_tab_places")
@@ -89,7 +93,38 @@ private val TopLevelTabs = listOf(
 
 @Composable
 fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val loadedSettings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val isUsingTfliteMobileFaceNet by viewModel.isUsingTfliteMobileFaceNet.collectAsStateWithLifecycle()
+    val installedSigningCertSha256 by viewModel.installedSigningCertSha256.collectAsStateWithLifecycle()
+
+    if (loadedSettings == null) {
+        // Hold ~5–15ms until DataStore delivers real persisted preferences so NavHost
+        // starts directly on the true destination with zero mid-frame graph recreation.
+        SmartPhotoFinderTheme {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            )
+        }
+        return
+    }
+
+    SmartPhotoLoadedContent(
+        settings = loadedSettings!!,
+        isUsingTfliteMobileFaceNet = isUsingTfliteMobileFaceNet,
+        installedSigningCertSha256 = installedSigningCertSha256,
+        viewModel = viewModel
+    )
+}
+
+@Composable
+private fun SmartPhotoLoadedContent(
+    settings: AppSettings,
+    isUsingTfliteMobileFaceNet: Boolean,
+    installedSigningCertSha256: String?,
+    viewModel: SmartPhotoViewModel
+) {
     val permissions by viewModel.permissions.collectAsStateWithLifecycle()
     val indexingProgress by viewModel.indexingProgress.collectAsStateWithLifecycle()
     val totalPhotoCount by viewModel.totalPhotoCount.collectAsStateWithLifecycle()
@@ -114,6 +149,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
+    val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
+    val cleanupSummary by viewModel.cleanupSummary.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -146,7 +183,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                 currentDest.hasRoute<PlacesRoute>()
             )
 
-        val startDestination: Any = remember(settings.onboardingCompleted) {
+        // Computed ONCE from real persisted DataStore value — never mutates NavHost graph
+        val startDestination: Any = remember {
             if (settings.onboardingCompleted) HomeSearchRoute else OnboardingRoute
         }
 
@@ -187,36 +225,42 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                 containerColor = MaterialTheme.colorScheme.background,
                 bottomBar = {
                     if (showMainChrome && !useNavRail) {
-                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                            TopLevelTabs.forEach { tab ->
-                                val selected = currentDest?.hasRoute(tab.route::class) == true
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { navigateToTab(tab.route) },
-                                    icon = {
-                                        if (tab.route == PeopleRoute && visiblePeopleCount > 0) {
-                                            BadgedBox(
-                                                badge = {
-                                                    Badge(containerColor = MaterialTheme.colorScheme.primary) {
-                                                        Text(if (visiblePeopleCount > 99) "99+" else "$visiblePeopleCount")
-                                                    }
-                                                }
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                    contentDescription = tab.label
-                                                )
-                                            }
-                                        } else {
+                        androidx.compose.foundation.layout.Column {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
+                            )
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                tonalElevation = 0.dp
+                            ) {
+                                TopLevelTabs.forEach { tab ->
+                                    val selected = currentDest?.hasRoute(tab.route::class) == true
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { navigateToTab(tab.route) },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                        ),
+                                        icon = {
                                             Icon(
                                                 imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
                                                 contentDescription = tab.label
                                             )
-                                        }
-                                    },
-                                    label = { Text(tab.label) },
-                                    modifier = Modifier.testTag(tab.testTag)
-                                )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = tab.label,
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        },
+                                        modifier = Modifier.testTag(tab.testTag)
+                                    )
+                                }
                             }
                         }
                     }
@@ -335,6 +379,15 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     onCancelUpdateDownload = viewModel::cancelUpdateDownload,
                                     onInstallReadyUpdate = viewModel::installReadyUpdate,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                    recentSearches = recentSearches,
+                                    cleanupSummary = cleanupSummary,
+                                    visualSearchBusy = visualSearchBusy,
+                                    onCommitSearchHistory = viewModel::commitSearchToHistory,
+                                    onRemoveRecentSearch = viewModel::removeRecentSearch,
+                                    onClearRecentSearches = viewModel::clearRecentSearches,
+                                    onFindSimilarByUri = { uri -> viewModel.findSimilarToGalleryUri(uri) },
+                                    onFindSimilarByPhotoId = { photoId -> viewModel.findSimilarToPhoto(photoId) },
+                                    onOpenCleanupMode = viewModel::openCleanupFilter,
                                     onShowMessage = viewModel::showMessage
                                 )
                             }
@@ -345,7 +398,7 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     totalPhotoCount = totalPhotoCount,
                                     faceIndexedCount = faceIndexedPhotoCount,
                                     isScanningFaces = indexingProgress.isRunning && faceIndexedPhotoCount < totalPhotoCount,
-                                    isUsingNeuralFaceAi = viewModel.isUsingTfliteMobileFaceNet,
+                                    isUsingNeuralFaceAi = isUsingTfliteMobileFaceNet,
                                     borderlineCandidates = borderlineCandidates,
                                     similarSuggestions = similarClusterSuggestions,
                                     showHiddenClusters = showHiddenClusters,
@@ -424,8 +477,8 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
                                     permissions = permissions,
                                     totalPhotoCount = totalPhotoCount,
                                     indexedPhotoCount = indexedPhotoCount,
-                                    isUsingTfliteMobileFaceNet = viewModel.isUsingTfliteMobileFaceNet,
-                                    installedSigningCertSha256 = viewModel.installedSigningCertSha256,
+                                    isUsingTfliteMobileFaceNet = isUsingTfliteMobileFaceNet,
+                                    installedSigningCertSha256 = installedSigningCertSha256,
                                     updateState = updateState,
                                     updateDownloadState = updateDownloadState,
                                     onBack = { navController.popBackStack() },
@@ -467,15 +520,23 @@ fun SmartPhotoApp(viewModel: SmartPhotoViewModel = viewModel()) {
 
                             composable<PhotoDetailRoute> { entry ->
                                 val route = entry.toRoute<PhotoDetailRoute>()
-                                val photo by viewModel.observePhoto(route.photoId).collectAsStateWithLifecycle(initialValue = null)
-                                val faces by viewModel.observeFacesForPhoto(route.photoId).collectAsStateWithLifecycle(initialValue = emptyList())
+                                val fallbackPhoto by viewModel.observePhoto(route.photoId).collectAsStateWithLifecycle(initialValue = null)
                                 PhotoDetailScreen(
-                                    photo = photo,
-                                    faces = faces,
+                                    initialPhotoId = route.photoId,
+                                    galleryPhotos = filteredPhotos,
+                                    fallbackPhoto = fallbackPhoto,
+                                    observeFaces = viewModel::observeFacesForPhoto,
                                     allClusters = faceClusters,
                                     contacts = deviceContacts,
                                     permissions = permissions,
+                                    isFindingSimilar = visualSearchBusy,
                                     onBack = { navController.popBackStack() },
+                                    onToggleFavorite = viewModel::togglePhotoFavorite,
+                                    onFindSimilar = { photoId ->
+                                        viewModel.findSimilarToPhoto(photoId) { found ->
+                                            if (found) navController.popBackStack()
+                                        }
+                                    },
                                     onOverrideCategory = viewModel::overridePhotoCategory,
                                     onFilterByCluster = { clusterId ->
                                         viewModel.filterByCluster(clusterId)

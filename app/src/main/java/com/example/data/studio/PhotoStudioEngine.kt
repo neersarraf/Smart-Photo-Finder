@@ -3,6 +3,9 @@ package com.example.data.studio
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -354,7 +357,83 @@ class PhotoStudioEngine {
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
+        if (!state.hasGeometryEdits()) return out
+        return applyGeometryTransform(out, state)
+    }
+
+    private fun applyGeometryTransform(input: Bitmap, state: PhotoEditState): Bitmap {
+        var current = input
+
+        // 1. Quarter-turn rotation (90° steps) + Horizontal / Vertical flip
+        val turns = ((state.rotationQuarterTurns % 4) + 4) % 4
+        if (turns != 0 || state.flipHorizontal || state.flipVertical) {
+            val matrix = Matrix()
+            if (turns != 0) {
+                matrix.postRotate(turns * 90f)
+            }
+            val sx = if (state.flipHorizontal) -1f else 1f
+            val sy = if (state.flipVertical) -1f else 1f
+            if (sx != 1f || sy != 1f) {
+                matrix.postScale(sx, sy)
+            }
+            val transformed = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
+            if (transformed !== current) {
+                current.recycle()
+                current = transformed
+            }
+        }
+
+        // 2. Fine Straighten (-45°..+45°) with exact inscribed auto-zoom (zero black corners)
+        if (abs(state.straightenDegrees) > 0.2f) {
+            val cw = current.width
+            val ch = current.height
+            val rad = Math.toRadians(abs(state.straightenDegrees).toDouble())
+            val cosA = kotlin.math.cos(rad).toFloat()
+            val sinA = kotlin.math.sin(rad).toFloat()
+            val aspectMax = max(cw.toFloat() / ch.toFloat(), ch.toFloat() / cw.toFloat())
+            val autoScale = (cosA + sinA * aspectMax).coerceAtLeast(1f)
+
+            val straightened = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(straightened)
+            val m = Matrix().apply {
+                postTranslate(-cw * 0.5f, -ch * 0.5f)
+                postRotate(state.straightenDegrees)
+                postScale(autoScale, autoScale)
+                postTranslate(cw * 0.5f, ch * 0.5f)
+            }
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(current, m, paint)
+            current.recycle()
+            current = straightened
+        }
+
+        // 3. Aspect Ratio Center Crop
+        val targetRatio = state.cropAspect.ratio
+        if (targetRatio != null && current.width > 1 && current.height > 1) {
+            val cw = current.width
+            val ch = current.height
+            val currentRatio = cw.toFloat() / ch.toFloat()
+            if (abs(currentRatio - targetRatio) > 0.015f) {
+                val cropW: Int
+                val cropH: Int
+                if (currentRatio > targetRatio) {
+                    cropH = ch
+                    cropW = (ch * targetRatio).roundToInt().coerceIn(1, cw)
+                } else {
+                    cropW = cw
+                    cropH = (cw / targetRatio).roundToInt().coerceIn(1, ch)
+                }
+                val left = ((cw - cropW) / 2).coerceAtLeast(0)
+                val top = ((ch - cropH) / 2).coerceAtLeast(0)
+                val cropped = Bitmap.createBitmap(current, left, top, cropW, cropH)
+                if (cropped !== current) {
+                    current.recycle()
+                    current = cropped
+                }
+            }
+        }
+
+        return current
     }
 
     /**

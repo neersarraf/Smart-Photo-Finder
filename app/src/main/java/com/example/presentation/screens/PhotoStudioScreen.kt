@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material.icons.filled.CropRotate
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Tune
@@ -74,28 +75,36 @@ import com.example.data.local.IndexedPhotoEntity
 import com.example.data.studio.AdjustGroup
 import com.example.data.studio.AdjustParam
 import com.example.data.studio.AutoRemasterMetrics
+import com.example.data.studio.CropAspectRatio
 import com.example.data.studio.PhotoEditState
 import com.example.data.studio.PhotoStudioEngine
 import com.example.data.studio.PhotographicStyle
 import com.example.data.studio.SavedStudioPhoto
 import com.example.data.studio.StudioToolTab
 import com.example.data.studio.SubjectMaskData
+import com.example.presentation.components.StudioCropPanel
 import com.example.presentation.components.StudioFocusReticleOverlay
 import com.example.presentation.components.StudioPortraitPanel
 import com.example.presentation.components.StudioProAdjustPanel
 import com.example.presentation.components.StudioRemasterPanel
 import com.example.presentation.components.StudioStylesPanel
-import com.example.ui.theme.ArchivalAmber
-import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.GalleryBlack
+import com.example.ui.theme.GalleryBlueDark
+import com.example.ui.theme.GalleryElevatedDark
+import com.example.ui.theme.GalleryOutlineDark
+import com.example.ui.theme.GallerySurfaceDark
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.WarmSandDark
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val StudioDarkroomBg = Color(0xFF07090D)
-private val StudioDockBg = Color(0xFF10141B)
-private val StudioDockOutline = Color(0xFF232B38)
+private val StudioDarkroomBg = GalleryBlack
+private val StudioDockBg = GallerySurfaceDark
+private val StudioDockOutline = GalleryOutlineDark
+private val StudioGold = WarmSandDark
+private val StudioAccent = GalleryBlueDark
 
 @Composable
 fun PhotoStudioScreen(
@@ -321,11 +330,7 @@ fun PhotoStudioScreen(
             if (editState.isModified()) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (isComparingOriginal) ArchivalAmber else Color(0xFF1B222D),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isComparingOriginal) ArchivalAmber else Color(0xFF333F52)
-                    ),
+                    color = if (isComparingOriginal) StudioGold else GalleryElevatedDark,
                     modifier = Modifier
                         .heightIn(min = 44.dp)
                         .pointerInput(Unit) {
@@ -375,17 +380,17 @@ fun PhotoStudioScreen(
                         if (saved != null) {
                             onSavedHdCopy(saved)
                         } else {
-                            onShowMessage("Could not save HD copy. Please try again.")
+                            onShowMessage("Could not save copy. Please try again.")
                         }
                     }
                 },
                 enabled = editState.isModified() && !isSavingHd,
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = ArchivalAmber,
+                    containerColor = StudioGold,
                     contentColor = Color.Black,
-                    disabledContainerColor = Color(0xFF232B38),
-                    disabledContentColor = Color.White.copy(alpha = 0.4f)
+                    disabledContainerColor = GalleryElevatedDark,
+                    disabledContentColor = Color.White.copy(alpha = 0.38f)
                 ),
                 modifier = Modifier
                     .heightIn(min = 44.dp)
@@ -420,7 +425,7 @@ fun PhotoStudioScreen(
             val displayedBitmap = if (isComparingOriginal) sourceBitmap else (renderedBitmap ?: sourceBitmap)
 
             if (displayedBitmap == null) {
-                CircularProgressIndicator(color = ArchivalAmber)
+                CircularProgressIndicator(color = StudioGold)
             } else {
                 val bmpW = displayedBitmap.width.toFloat().coerceAtLeast(1f)
                 val bmpH = displayedBitmap.height.toFloat().coerceAtLeast(1f)
@@ -481,23 +486,19 @@ fun PhotoStudioScreen(
                         )
                     }
 
-                    // Top-left live status badge (ORIGINAL / f-stop / AI Remaster)
+                    // Top-center live status pill
                     val badgeText = when {
-                        isComparingOriginal -> "ORIGINAL"
-                        isSavingHd -> "EXPORTING FULL HD COPY…"
-                        editState.portraitBlurEnabled -> "PORTRAIT · ${editState.fStopLabel}"
-                        editState.remasterEnabled -> "AI REMASTER"
-                        editState.style != PhotographicStyle.ORIGINAL -> editState.style.label.uppercase()
+                        isComparingOriginal -> "Original"
+                        isSavingHd -> "Saving copy…"
+                        editState.portraitBlurEnabled -> "Portrait · ${editState.fStopLabel}"
+                        editState.remasterEnabled -> "Auto Enhanced"
+                        editState.style != PhotographicStyle.ORIGINAL -> editState.style.label
                         else -> null
                     }
                     if (badgeText != null) {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = if (isComparingOriginal) ArchivalAmber else Color.Black.copy(alpha = 0.68f),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isComparingOriginal) ArchivalAmber else Color.White.copy(alpha = 0.18f)
-                            ),
+                            color = if (isComparingOriginal) StudioGold else Color.Black.copy(alpha = 0.65f),
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(top = 8.dp)
@@ -509,14 +510,14 @@ fun PhotoStudioScreen(
                             ) {
                                 if (isRenderingPreview && !isComparingOriginal) {
                                     CircularProgressIndicator(
-                                        color = ArchivalAmber,
+                                        color = StudioGold,
                                         strokeWidth = 1.5.dp,
                                         modifier = Modifier.size(11.dp)
                                     )
                                 }
                                 Text(
                                     text = badgeText,
-                                    style = MonoMetricStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = if (isComparingOriginal) Color.Black else Color.White
                                 )
                             }
@@ -610,15 +611,51 @@ fun PhotoStudioScreen(
                             onCommitHistory = { pushHistory(editState) }
                         )
                     }
+
+                    StudioToolTab.CROP -> {
+                        StudioCropPanel(
+                            state = editState,
+                            onRotateLeft = {
+                                updateAndCommit { it.copy(rotationQuarterTurns = (it.rotationQuarterTurns + 3) % 4) }
+                            },
+                            onRotateRight = {
+                                updateAndCommit { it.copy(rotationQuarterTurns = (it.rotationQuarterTurns + 1) % 4) }
+                            },
+                            onToggleFlipH = {
+                                updateAndCommit { it.copy(flipHorizontal = !it.flipHorizontal) }
+                            },
+                            onToggleFlipV = {
+                                updateAndCommit { it.copy(flipVertical = !it.flipVertical) }
+                            },
+                            onStraightenChange = { deg ->
+                                editState = editState.copy(straightenDegrees = deg)
+                            },
+                            onSelectAspect = { aspect ->
+                                updateAndCommit { it.copy(cropAspect = aspect) }
+                            },
+                            onResetGeometry = {
+                                updateAndCommit {
+                                    it.copy(
+                                        rotationQuarterTurns = 0,
+                                        straightenDegrees = 0f,
+                                        flipHorizontal = false,
+                                        flipVertical = false,
+                                        cropAspect = CropAspectRatio.ORIGINAL
+                                    )
+                                }
+                            },
+                            onCommitHistory = { pushHistory(editState) }
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = StudioDockOutline)
 
-                // Bottom 4-Tab Studio Bar
+                // Bottom 5-Tab Studio Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     StudioToolTab.entries.forEach { tab ->
@@ -628,6 +665,7 @@ fun PhotoStudioScreen(
                             StudioToolTab.PORTRAIT -> Icons.Filled.BlurOn
                             StudioToolTab.STYLES -> Icons.Filled.Palette
                             StudioToolTab.ADJUST -> Icons.Filled.Tune
+                            StudioToolTab.CROP -> Icons.Filled.CropRotate
                         }
                         val hasActiveEdits = when (tab) {
                             StudioToolTab.REMASTER -> editState.remasterEnabled || editState.smartHdr > 0.01f
@@ -636,6 +674,7 @@ fun PhotoStudioScreen(
                             StudioToolTab.ADJUST -> AdjustParam.entries.any {
                                 kotlin.math.abs(editState.valueOf(it)) > 0.01f
                             }
+                            StudioToolTab.CROP -> editState.hasGeometryEdits()
                         }
 
                         Column(
@@ -652,9 +691,9 @@ fun PhotoStudioScreen(
                                 imageVector = tabIcon,
                                 contentDescription = tab.label,
                                 tint = when {
-                                    selected -> ArchivalAmber
-                                    hasActiveEdits -> ElectricCyan
-                                    else -> Color(0xFF8C97A8)
+                                    selected -> StudioGold
+                                    hasActiveEdits -> StudioAccent
+                                    else -> Color(0xFF8C8C98)
                                 },
                                 modifier = Modifier.size(21.dp)
                             )
@@ -663,9 +702,9 @@ fun PhotoStudioScreen(
                                 text = tab.label,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = when {
-                                    selected -> ArchivalAmber
-                                    hasActiveEdits -> ElectricCyan
-                                    else -> Color(0xFF8C97A8)
+                                    selected -> StudioGold
+                                    hasActiveEdits -> StudioAccent
+                                    else -> Color(0xFF8C8C98)
                                 },
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                             )

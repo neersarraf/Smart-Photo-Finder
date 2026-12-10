@@ -29,9 +29,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateLeft
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.HdrStrong
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.Icon
@@ -61,19 +64,27 @@ import androidx.compose.ui.unit.sp
 import com.example.data.studio.AdjustGroup
 import com.example.data.studio.AdjustParam
 import com.example.data.studio.BokehStyle
+import com.example.data.studio.CropAspectRatio
 import com.example.data.studio.PhotoEditState
 import com.example.data.studio.PhotographicStyle
-import com.example.ui.theme.ArchivalAmber
-import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.GalleryBlueDark
+import com.example.ui.theme.GalleryElevatedDark
+import com.example.ui.theme.GalleryOutlineDark
+import com.example.ui.theme.GallerySurfaceDark
+import com.example.ui.theme.GalleryTextPrimaryDark
+import com.example.ui.theme.GalleryTextSecondaryDark
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.WarmSandDark
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val StudioSurfaceElevated = Color(0xFF151A22)
-private val StudioSurfaceCard = Color(0xFF1C222D)
-private val StudioOutline = Color(0xFF2C3545)
-private val StudioTextPrimary = Color(0xFFF3F6FA)
-private val StudioTextMuted = Color(0xFF9AA5B4)
+private val StudioSurfaceElevated = GallerySurfaceDark
+private val StudioSurfaceCard = GalleryElevatedDark
+private val StudioOutline = GalleryOutlineDark
+private val StudioTextPrimary = GalleryTextPrimaryDark
+private val StudioTextMuted = GalleryTextSecondaryDark
+private val StudioGold = WarmSandDark
+private val StudioAccent = GalleryBlueDark
 
 @Composable
 fun StudioFocusReticleOverlay(
@@ -96,7 +107,7 @@ fun StudioFocusReticleOverlay(
         val boxHalf = 34.dp.toPx() * pulse
         val corner = 11.dp.toPx()
         val stroke = 2.dp.toPx()
-        val gold = ArchivalAmber
+        val gold = StudioGold
 
         // Outer soft halo
         drawCircle(
@@ -145,14 +156,10 @@ fun StudioRemasterPanel(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Flagship One-Tap AI Remaster Card
+        // One-Tap Enhance Card
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = if (state.remasterEnabled) ArchivalAmber.copy(alpha = 0.16f) else StudioSurfaceCard,
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (state.remasterEnabled) ArchivalAmber else StudioOutline
-            ),
+            color = if (state.remasterEnabled) StudioGold.copy(alpha = 0.14f) else StudioSurfaceCard,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 58.dp)
@@ -171,29 +178,29 @@ fun StudioRemasterPanel(
                         .size(38.dp)
                         .clip(CircleShape)
                         .background(
-                            if (state.remasterEnabled) ArchivalAmber else StudioSurfaceElevated
+                            if (state.remasterEnabled) StudioGold else StudioSurfaceElevated
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Filled.AutoAwesome,
                         contentDescription = null,
-                        tint = if (state.remasterEnabled) Color.Black else ArchivalAmber,
+                        tint = if (state.remasterEnabled) Color.Black else StudioGold,
                         modifier = Modifier.size(20.dp)
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "One-Tap AI Remaster",
+                        text = "Auto Enhance",
                         style = MaterialTheme.typography.titleSmall,
                         color = StudioTextPrimary,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         text = if (state.remasterEnabled) {
-                            "Auto exposure, shadow recovery, clarity & color balanced"
+                            "Lighting, contrast, and color balanced"
                         } else {
-                            "Instant S26 & iPhone 17 style clarity, light & tone boost"
+                            "Instantly brighten shadows, color, and clarity"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioTextMuted,
@@ -206,7 +213,7 @@ fun StudioRemasterPanel(
                     onCheckedChange = onToggleRemaster,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.Black,
-                        checkedTrackColor = ArchivalAmber,
+                        checkedTrackColor = StudioGold,
                         uncheckedTrackColor = StudioSurfaceElevated
                     ),
                     modifier = Modifier.testTag("studio_remaster_switch")
@@ -216,11 +223,11 @@ fun StudioRemasterPanel(
 
         if (state.remasterEnabled) {
             StudioPrecisionSlider(
-                label = "Remaster Strength",
+                label = "Strength",
                 valueLabel = "${(state.remasterIntensity * 100).roundToInt()}%",
                 value = state.remasterIntensity,
                 valueRange = 0.1f..1f,
-                accentColor = ArchivalAmber,
+                accentColor = StudioGold,
                 onValueChange = onRemasterIntensityChange,
                 onValueChangeFinished = onCommitHistory,
                 testTag = "studio_remaster_strength_slider"
@@ -235,7 +242,7 @@ fun StudioRemasterPanel(
             Icon(
                 imageVector = Icons.Filled.HdrStrong,
                 contentDescription = null,
-                tint = ElectricCyan,
+                tint = StudioAccent,
                 modifier = Modifier.size(16.dp)
             )
             Text(
@@ -247,7 +254,7 @@ fun StudioRemasterPanel(
             Text(
                 text = "${(state.smartHdr * 100).roundToInt()}%",
                 style = MonoMetricStyle,
-                color = if (state.smartHdr > 0.01f) ElectricCyan else StudioTextMuted
+                color = if (state.smartHdr > 0.01f) StudioAccent else StudioTextMuted
             )
         }
         Slider(
@@ -256,8 +263,8 @@ fun StudioRemasterPanel(
             onValueChangeFinished = onCommitHistory,
             valueRange = 0f..1f,
             colors = SliderDefaults.colors(
-                thumbColor = ElectricCyan,
-                activeTrackColor = ElectricCyan,
+                thumbColor = StudioAccent,
+                activeTrackColor = StudioAccent,
                 inactiveTrackColor = StudioOutline
             ),
             modifier = Modifier
@@ -293,11 +300,7 @@ fun StudioPortraitPanel(
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = if (state.portraitBlurEnabled) ArchivalAmber else StudioSurfaceCard,
-                border = BorderStroke(
-                    1.dp,
-                    if (state.portraitBlurEnabled) ArchivalAmber else StudioOutline
-                ),
+                color = if (state.portraitBlurEnabled) StudioGold else StudioSurfaceCard,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clickable { onTogglePortraitBlur(!state.portraitBlurEnabled) }
@@ -311,11 +314,11 @@ fun StudioPortraitPanel(
                     Icon(
                         imageVector = Icons.Filled.BlurOn,
                         contentDescription = null,
-                        tint = if (state.portraitBlurEnabled) Color.Black else ArchivalAmber,
+                        tint = if (state.portraitBlurEnabled) Color.Black else StudioGold,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = if (state.portraitBlurEnabled) "Portrait ON" else "Enable Bokeh",
+                        text = if (state.portraitBlurEnabled) "Portrait On" else "Background Blur",
                         style = MaterialTheme.typography.labelLarge,
                         color = if (state.portraitBlurEnabled) Color.Black else StudioTextPrimary,
                         fontWeight = FontWeight.SemiBold
@@ -323,16 +326,15 @@ fun StudioPortraitPanel(
                 }
             }
 
-            // Monospace DSLR f-stop badge
+            // Aperture f-stop pill
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = StudioSurfaceCard,
-                border = BorderStroke(1.dp, if (state.portraitBlurEnabled) ArchivalAmber.copy(alpha = 0.6f) else StudioOutline)
+                color = StudioSurfaceCard
             ) {
                 Text(
                     text = state.fStopLabel,
                     style = MonoMetricStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Bold),
-                    color = if (state.portraitBlurEnabled) ArchivalAmber else StudioTextMuted,
+                    color = if (state.portraitBlurEnabled) StudioGold else StudioTextMuted,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 )
             }
@@ -343,7 +345,6 @@ fun StudioPortraitPanel(
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = StudioSurfaceCard,
-                    border = BorderStroke(1.dp, StudioOutline),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .clickable(onClick = onResetFocusToAuto)
@@ -356,22 +357,22 @@ fun StudioPortraitPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.CenterFocusStrong,
-                            contentDescription = "Reset focus to auto AI subject",
-                            tint = ElectricCyan,
+                            contentDescription = "Reset focus to auto subject",
+                            tint = StudioAccent,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Auto AI",
+                            text = "Auto Focus",
                             style = MaterialTheme.typography.labelMedium,
-                            color = ElectricCyan
+                            color = StudioAccent
                         )
                     }
                 }
             } else {
                 Text(
                     text = when {
-                        !isMaskReady -> "Analyzing AI…"
-                        hasAiSubject -> "AI Mask · Tap to shift"
+                        !isMaskReady -> "Detecting subject…"
+                        hasAiSubject -> "Tap photo to shift focus"
                         else -> "Tap subject to focus"
                     },
                     style = MaterialTheme.typography.labelSmall,
@@ -381,14 +382,14 @@ fun StudioPortraitPanel(
             }
         }
 
-        // DSLR Aperture F-Stop Slider (f/1.4 deepest blur -> f/16 sharpest)
+        // Aperture F-Stop Slider (f/1.4 deepest blur -> f/16 sharpest)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("f/1.4  Deep Blur", style = MonoMetricStyle, color = ArchivalAmber)
-                Text("Aperture Depth", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
+                Text("f/1.4  Blur", style = MonoMetricStyle, color = StudioGold)
+                Text("Depth", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
                 Text("f/16  Sharp", style = MonoMetricStyle, color = StudioTextMuted)
             }
             Slider(
@@ -400,8 +401,8 @@ fun StudioPortraitPanel(
                 onValueChangeFinished = onCommitHistory,
                 valueRange = 1.4f..16.0f,
                 colors = SliderDefaults.colors(
-                    thumbColor = ArchivalAmber,
-                    activeTrackColor = ArchivalAmber,
+                    thumbColor = StudioGold,
+                    activeTrackColor = StudioGold,
                     inactiveTrackColor = StudioOutline
                 ),
                 modifier = Modifier
@@ -419,11 +420,7 @@ fun StudioPortraitPanel(
                 val selected = state.bokehStyle == bStyle
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (selected) ElectricCyan.copy(alpha = 0.16f) else StudioSurfaceCard,
-                    border = BorderStroke(
-                        1.dp,
-                        if (selected) ElectricCyan else StudioOutline
-                    ),
+                    color = if (selected) StudioAccent.copy(alpha = 0.16f) else StudioSurfaceCard,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -441,7 +438,7 @@ fun StudioPortraitPanel(
                         Text(
                             text = bStyle.label,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (selected) ElectricCyan else StudioTextPrimary,
+                            color = if (selected) StudioAccent else StudioTextPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
@@ -454,11 +451,11 @@ fun StudioPortraitPanel(
         // Subtle Edge Feathering control
         if (state.portraitBlurEnabled) {
             StudioPrecisionSlider(
-                label = "Edge Feathering",
+                label = "Edge Softness",
                 valueLabel = "${(state.edgeSoftness * 100).roundToInt()}%",
                 value = state.edgeSoftness,
                 valueRange = 0f..1f,
-                accentColor = ElectricCyan,
+                accentColor = StudioAccent,
                 onValueChange = onEdgeSoftnessChange,
                 onValueChangeFinished = onCommitHistory,
                 testTag = "studio_edge_softness_slider"
@@ -502,8 +499,8 @@ fun StudioStylesPanel(
                             .clip(RoundedCornerShape(14.dp))
                             .background(StudioSurfaceCard)
                             .border(
-                                width = if (selected) 2.5.dp else 1.dp,
-                                color = if (selected) ArchivalAmber else StudioOutline,
+                                width = if (selected) 2.5.dp else 0.dp,
+                                color = if (selected) StudioGold else Color.Transparent,
                                 shape = RoundedCornerShape(14.dp)
                             )
                     ) {
@@ -516,10 +513,9 @@ fun StudioStylesPanel(
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
-                        // Flagship badge overlay (S26 / i17 / FILM / MONO)
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = if (selected) ArchivalAmber else Color.Black.copy(alpha = 0.68f),
+                            color = if (selected) StudioGold else Color.Black.copy(alpha = 0.62f),
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(4.dp)
@@ -535,7 +531,7 @@ fun StudioStylesPanel(
                     Text(
                         text = style.label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (selected) ArchivalAmber else StudioTextPrimary,
+                        color = if (selected) StudioGold else StudioTextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
@@ -551,7 +547,7 @@ fun StudioStylesPanel(
                     valueLabel = "${(state.styleIntensity * 100).roundToInt()}%",
                     value = state.styleIntensity,
                     valueRange = 0.1f..1f,
-                    accentColor = ArchivalAmber,
+                    accentColor = StudioGold,
                     onValueChange = onStyleIntensityChange,
                     onValueChangeFinished = onCommitHistory,
                     testTag = "studio_style_strength_slider"
@@ -596,11 +592,7 @@ fun StudioProAdjustPanel(
                     .any { it.group == group && abs(state.valueOf(it)) > 0.01f }
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (selected) ElectricCyan.copy(alpha = 0.18f) else StudioSurfaceCard,
-                    border = BorderStroke(
-                        1.dp,
-                        if (selected) ElectricCyan else StudioOutline
-                    ),
+                    color = if (selected) StudioAccent.copy(alpha = 0.16f) else StudioSurfaceCard,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -615,7 +607,7 @@ fun StudioProAdjustPanel(
                         Text(
                             text = group.label,
                             style = MaterialTheme.typography.labelLarge,
-                            color = if (selected) ElectricCyan else StudioTextPrimary
+                            color = if (selected) StudioAccent else StudioTextPrimary
                         )
                         if (hasModifiedInGroup) {
                             Spacer(Modifier.width(6.dp))
@@ -623,7 +615,7 @@ fun StudioProAdjustPanel(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(ArchivalAmber)
+                                    .background(StudioGold)
                             )
                         }
                     }
@@ -645,15 +637,8 @@ fun StudioProAdjustPanel(
                 val isEdited = abs(pVal) >= 1
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (isSelected) ArchivalAmber.copy(alpha = 0.2f) else StudioSurfaceCard,
-                    border = BorderStroke(
-                        1.dp,
-                        when {
-                            isSelected -> ArchivalAmber
-                            isEdited -> ArchivalAmber.copy(alpha = 0.45f)
-                            else -> StudioOutline
-                        }
-                    ),
+                    color = if (isSelected) StudioGold.copy(alpha = 0.18f) else StudioSurfaceCard,
+                    border = if (isSelected) BorderStroke(1.dp, StudioGold) else null,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .clickable { onSelectParam(param) }
@@ -667,12 +652,12 @@ fun StudioProAdjustPanel(
                         Text(
                             text = param.label,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isSelected) ArchivalAmber else StudioTextPrimary
+                            color = if (isSelected) StudioGold else StudioTextPrimary
                         )
                         Text(
                             text = if (pVal > 0) "+$pVal" else "$pVal",
                             style = MonoMetricStyle.copy(fontSize = 11.sp),
-                            color = if (isEdited) ArchivalAmber else StudioTextMuted
+                            color = if (isEdited) StudioGold else StudioTextMuted
                         )
                     }
                 }
@@ -702,13 +687,12 @@ fun StudioProAdjustPanel(
                     Text(
                         text = if (displayInt > 0) "+$displayInt" else "$displayInt",
                         style = MonoMetricStyle,
-                        color = if (abs(displayInt) >= 1) ArchivalAmber else StudioTextMuted
+                        color = if (abs(displayInt) >= 1) StudioGold else StudioTextMuted
                     )
                     if (abs(currentValue) > 0.01f) {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = StudioSurfaceCard,
-                            border = BorderStroke(1.dp, StudioOutline),
                             modifier = Modifier
                                 .clickable {
                                     onParamValueChange(selectedParam, 0f)
@@ -727,7 +711,7 @@ fun StudioProAdjustPanel(
                                     tint = StudioTextMuted,
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Text("Zero", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
+                                Text("Reset", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
                             }
                         }
                     }
@@ -739,8 +723,8 @@ fun StudioProAdjustPanel(
                 onValueChangeFinished = onCommitHistory,
                 valueRange = selectedParam.minValue..selectedParam.maxValue,
                 colors = SliderDefaults.colors(
-                    thumbColor = ArchivalAmber,
-                    activeTrackColor = ArchivalAmber,
+                    thumbColor = StudioGold,
+                    activeTrackColor = StudioGold,
                     inactiveTrackColor = StudioOutline
                 ),
                 modifier = Modifier
@@ -793,5 +777,164 @@ private fun StudioPrecisionSlider(
                 .fillMaxWidth()
                 .testTag(testTag)
         )
+    }
+}
+
+@Composable
+fun StudioCropPanel(
+    state: PhotoEditState,
+    onRotateLeft: () -> Unit,
+    onRotateRight: () -> Unit,
+    onToggleFlipH: () -> Unit,
+    onToggleFlipV: () -> Unit,
+    onStraightenChange: (Float) -> Unit,
+    onSelectAspect: (CropAspectRatio) -> Unit,
+    onResetGeometry: () -> Unit,
+    onCommitHistory: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Aspect Ratio Pills
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CropAspectRatio.entries.forEach { aspect ->
+                val selected = state.cropAspect == aspect
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) StudioGold else StudioSurfaceCard,
+                    modifier = Modifier
+                        .heightIn(min = 42.dp)
+                        .clickable { onSelectAspect(aspect) }
+                        .testTag("studio_aspect_${aspect.name.lowercase()}")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = aspect.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) Color.Black else StudioTextPrimary,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+
+        // Rotate & Flip Action Row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CropActionPill(
+                icon = Icons.AutoMirrored.Filled.RotateLeft,
+                label = "90° Left",
+                active = false,
+                testTag = "studio_rotate_left_button",
+                onClick = onRotateLeft,
+                modifier = Modifier.weight(1f)
+            )
+            CropActionPill(
+                icon = Icons.AutoMirrored.Filled.RotateRight,
+                label = "90° Right",
+                active = false,
+                testTag = "studio_rotate_right_button",
+                onClick = onRotateRight,
+                modifier = Modifier.weight(1f)
+            )
+            CropActionPill(
+                icon = Icons.Filled.Flip,
+                label = "Flip H",
+                active = state.flipHorizontal,
+                testTag = "studio_flip_h_button",
+                onClick = onToggleFlipH,
+                modifier = Modifier.weight(1f)
+            )
+            if (state.hasGeometryEdits()) {
+                CropActionPill(
+                    icon = Icons.Filled.RestartAlt,
+                    label = "Reset",
+                    active = false,
+                    testTag = "studio_crop_reset_button",
+                    onClick = onResetGeometry,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                CropActionPill(
+                    icon = Icons.Filled.Flip,
+                    label = "Flip V",
+                    active = state.flipVertical,
+                    testTag = "studio_flip_v_button",
+                    onClick = onToggleFlipV,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Straighten Slider (-45° .. +45°)
+        val degRounded = state.straightenDegrees.roundToInt()
+        Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+            StudioPrecisionSlider(
+                label = "Straighten",
+                valueLabel = if (degRounded > 0) "+${degRounded}°" else "${degRounded}°",
+                value = state.straightenDegrees,
+                valueRange = -45f..45f,
+                accentColor = StudioAccent,
+                onValueChange = onStraightenChange,
+                onValueChangeFinished = onCommitHistory,
+                testTag = "studio_straighten_slider"
+            )
+        }
+    }
+}
+
+@Composable
+private fun CropActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (active) StudioAccent.copy(alpha = 0.18f) else StudioSurfaceCard,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) StudioAccent else StudioTextPrimary,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) StudioAccent else StudioTextMuted,
+                maxLines = 1
+            )
+        }
     }
 }

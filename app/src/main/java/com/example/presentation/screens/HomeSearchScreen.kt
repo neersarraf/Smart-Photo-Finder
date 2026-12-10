@@ -29,11 +29,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -57,13 +59,12 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -71,6 +72,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,6 +116,29 @@ import com.example.presentation.components.isUnnamedPerson
 import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FilterNone
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
+import com.example.domain.model.CleanupSummary
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
 private data class QuickChipItem(
     val key: String,
     val label: String
@@ -121,14 +146,55 @@ private data class QuickChipItem(
 
 private val QuickChips = listOf(
     QuickChipItem("ALL", "All"),
-    QuickChipItem("FACES", "People"),
-    QuickChipItem("HANDWRITTEN", "Handwritten"),
-    QuickChipItem("TYPED", "Typed Docs"),
+    QuickChipItem("FAVORITES", "Favorites"),
     QuickChipItem("SCREENSHOTS", "Screenshots"),
+    QuickChipItem("FACES", "People"),
+    QuickChipItem("HANDWRITTEN", "Notes"),
+    QuickChipItem("TYPED", "Documents"),
     QuickChipItem("PLACES", "Places"),
-    QuickChipItem("LARGE", "Large (>5MB)"),
-    QuickChipItem("WHATSAPP", "WhatsApp")
+    QuickChipItem("WHATSAPP", "WhatsApp"),
+    QuickChipItem("LARGE", "Large")
 )
+
+private data class TimelineSection(
+    val key: String,
+    val label: String,
+    val photos: List<IndexedPhotoEntity>
+)
+
+private fun groupPhotosByTimeline(photos: List<IndexedPhotoEntity>): List<TimelineSection> {
+    if (photos.isEmpty()) return emptyList()
+    val nowCal = Calendar.getInstance()
+    val todayYear = nowCal.get(Calendar.YEAR)
+    val todayDay = nowCal.get(Calendar.DAY_OF_YEAR)
+
+    val yesterdayCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+    val yestYear = yesterdayCal.get(Calendar.YEAR)
+    val yestDay = yesterdayCal.get(Calendar.DAY_OF_YEAR)
+
+    val weekAgoMs = System.currentTimeMillis() - 7L * 24L * 3600L * 1000L
+    val monthYearFmt = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
+    val dayCal = Calendar.getInstance()
+
+    val grouped = LinkedHashMap<String, MutableList<IndexedPhotoEntity>>()
+    for (p in photos) {
+        val ts = if (p.createdAt > 0L) p.createdAt else p.modifiedAt
+        dayCal.timeInMillis = ts
+        val pYear = dayCal.get(Calendar.YEAR)
+        val pDay = dayCal.get(Calendar.DAY_OF_YEAR)
+
+        val label = when {
+            pYear == todayYear && pDay == todayDay -> "Today"
+            pYear == yestYear && pDay == yestDay -> "Yesterday"
+            ts >= weekAgoMs -> "This Week"
+            else -> monthYearFmt.format(Date(ts))
+        }
+        grouped.getOrPut(label) { mutableListOf() }.add(p)
+    }
+    return grouped.entries.map { (label, list) ->
+        TimelineSection(key = "section_$label", label = label, photos = list)
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -177,11 +243,24 @@ fun HomeSearchScreen(
     onCancelUpdateDownload: () -> Unit = {},
     onInstallReadyUpdate: () -> Unit = {},
     onDismissUpdateBanner: (String) -> Unit = {},
+    recentSearches: List<String> = emptyList(),
+    cleanupSummary: CleanupSummary = CleanupSummary(),
+    visualSearchBusy: Boolean = false,
+    onCommitSearchHistory: (String) -> Unit = {},
+    onRemoveRecentSearch: (String) -> Unit = {},
+    onClearRecentSearches: () -> Unit = {},
+    onFindSimilarByUri: (Uri) -> Unit = {},
+    onFindSimilarByPhotoId: (Long) -> Unit = {},
+    onOpenCleanupMode: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var searchFocused by remember { mutableStateOf(false) }
+    var showCleanupSheet by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<com.example.data.local.FaceClusterEntity?>(null) }
     var reviewClusterId by remember { mutableStateOf<Long?>(null) }
 
@@ -239,6 +318,22 @@ fun HomeSearchScreen(
         if (uris.isNotEmpty()) onImportPickedPhotos(uris)
     }
 
+    val similarReferencePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onFindSimilarByUri(uri)
+    }
+
+    if (showCleanupSheet) {
+        StorageCleanupBottomSheet(
+            summary = cleanupSummary,
+            onReviewDuplicates = { onOpenCleanupMode("DUPLICATES") },
+            onReviewLargeFiles = { onOpenCleanupMode("LARGE") },
+            onReviewScreenshots = { onOpenCleanupMode("SCREENSHOTS") },
+            onDismiss = { showCleanupSheet = false }
+        )
+    }
+
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -285,6 +380,18 @@ fun HomeSearchScreen(
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f)
                     )
+                    if (selectedIds.size == 1) {
+                        val singleId = selectedIds.first()
+                        IconButton(
+                            onClick = {
+                                onClearSelection()
+                                onFindSimilarByPhotoId(singleId)
+                            },
+                            modifier = Modifier.testTag("batch_find_similar_button")
+                        ) {
+                            Icon(Icons.Filled.FilterNone, contentDescription = "Find similar photos")
+                        }
+                    }
                     IconButton(
                         onClick = {
                             val uris = photos.filter { it.id in selectedIds }.map { Uri.parse(it.contentUri) }
@@ -314,87 +421,117 @@ fun HomeSearchScreen(
                 }
             }
         } else {
-            // Sticky Darkroom Search Header
+            // Compact Flagship Pill Search Bar + Filter Pills (only these stay pinned)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(top = 8.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
                 ) {
-                    OutlinedTextField(
-                        value = criteria.searchQuery,
-                        onValueChange = onSearchQueryChange,
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.search_placeholder),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        },
-                        leadingIcon = {
+                    // Clean borderless pill search bar (Google Photos / Samsung Gallery style)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 14.dp, end = 4.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.Search,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
                             )
-                        },
-                        trailingIcon = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (criteria.searchQuery.isNotEmpty()) {
-                                    IconButton(
-                                        onClick = { onSearchQueryChange("") },
-                                        modifier = Modifier.testTag("clear_search_button")
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Close,
-                                            contentDescription = stringResource(R.string.cd_clear_search)
-                                        )
-                                    }
+                            Spacer(Modifier.width(10.dp))
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (criteria.searchQuery.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.search_placeholder),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
+                                BasicTextField(
+                                    value = criteria.searchQuery,
+                                    onValueChange = onSearchQueryChange,
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            if (criteria.searchQuery.isNotBlank()) {
+                                                onCommitSearchHistory(criteria.searchQuery)
+                                            }
+                                            focusManager.clearFocus()
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { searchFocused = it.isFocused }
+                                        .testTag("home_search_input")
+                                )
+                            }
+                            if (criteria.searchQuery.isNotEmpty()) {
                                 IconButton(
-                                    onClick = onOpenCameraSearch,
-                                    modifier = Modifier.testTag("camera_search_button")
+                                    onClick = { onSearchQueryChange("") },
+                                    modifier = Modifier.testTag("clear_search_button")
                                 ) {
                                     Icon(
-                                        Icons.Filled.CameraAlt,
-                                        contentDescription = stringResource(R.string.cd_camera_search),
-                                        tint = MaterialTheme.colorScheme.secondary
+                                        Icons.Filled.Close,
+                                        contentDescription = stringResource(R.string.cd_clear_search),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("home_search_input")
-                    )
+                            IconButton(
+                                onClick = onOpenCameraSearch,
+                                modifier = Modifier.testTag("camera_search_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.CameraAlt,
+                                    contentDescription = stringResource(R.string.cd_camera_search),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
 
                     val activeFilterCount = criteria.activeFilterCount()
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (activeFilterCount > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(
-                            1.dp,
-                            if (activeFilterCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                        )
+                        shape = CircleShape,
+                        color = if (activeFilterCount > 0) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        }
                     ) {
                         IconButton(
                             onClick = onOpenFilterSheet,
                             modifier = Modifier
-                                .size(50.dp)
+                                .size(48.dp)
                                 .testTag("open_filters_button")
                         ) {
                             BadgedBox(
@@ -409,7 +546,12 @@ fun HomeSearchScreen(
                                 Icon(
                                     imageVector = Icons.Filled.Tune,
                                     contentDescription = stringResource(R.string.cd_advanced_filters),
-                                    tint = if (activeFilterCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    tint = if (activeFilterCount > 0) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
@@ -417,198 +559,185 @@ fun HomeSearchScreen(
 
                     IconButton(
                         onClick = onOpenSettings,
-                        modifier = Modifier.testTag("home_settings_button")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("home_settings_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Settings,
                             contentDescription = stringResource(R.string.cd_settings),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
 
-                // Active Recognized People Filter Banner
-                val hasActiveFaceBanner = criteria.selectedClusterIds.isNotEmpty() ||
-                    criteria.excludedClusterIds.isNotEmpty() ||
-                    criteria.hasFaceQualityFilters()
-
-                if (hasActiveFaceBanner) {
-                    val activePeople = faceClusters.filter { it.id in criteria.selectedClusterIds }
-                    val excludedPeople = faceClusters.filter { it.id in criteria.excludedClusterIds }
-                    val singlePerson = if (activePeople.size == 1 && excludedPeople.isEmpty()) activePeople.first() else null
-                    val singlePersonCandidates = remember(borderlineCandidates, singlePerson?.id) {
-                        if (singlePerson == null) emptyList()
-                        else borderlineCandidates.filter { it.targetCluster.id == singlePerson.id }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("active_people_filter_banner")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (activePeople.isNotEmpty()) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
-                                        activePeople.take(3).forEach { person ->
-                                            val thumb = person.representativeThumbPath?.let { java.io.File(it) }?.takeIf { it.exists() }
-                                            val model: Any? = thumb ?: person.representativePhotoUri?.let { Uri.parse(it) }
-                                            AsyncImage(
-                                                model = ImageRequest.Builder(context)
-                                                    .data(model)
-                                                    .size(96)
-                                                    .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                                                    .build(),
-                                                contentDescription = person.displayName,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier
-                                                    .size(32.dp)
-                                                    .clip(CircleShape)
-                                                    .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
-                                            )
-                                        }
-                                    }
+                // Clean borderless horizontal filter pills + Find Similar & Cleanup tools
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item(key = "find_similar_action") {
+                        FilterChip(
+                            selected = criteria.visualMatchedPhotoIds != null,
+                            onClick = {
+                                if (!visualSearchBusy) {
+                                    similarReferencePicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                if (visualSearchBusy) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
                                 } else {
                                     Icon(
-                                        imageVector = Icons.Filled.Face,
+                                        imageVector = Icons.Filled.FilterNone,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(24.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    val titleParts = buildList {
-                                        if (activePeople.isNotEmpty()) {
-                                            add(activePeople.joinToString(" + ") { it.displayName })
-                                        }
-                                        if (excludedPeople.isNotEmpty()) {
-                                            add("Without ${excludedPeople.joinToString(", ") { it.displayName }}")
-                                        }
-                                        if (isEmpty() && criteria.faceFilterMode != null) {
-                                            add(criteria.faceFilterMode.label)
-                                        } else if (isEmpty()) {
-                                            add("Face Quality Filter")
-                                        }
-                                    }
-                                    Text(
-                                        text = titleParts.joinToString(" · "),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val subParts = buildList {
-                                        if (criteria.selectedClusterIds.size > 1) {
-                                            add(if (criteria.peopleMatchAll) "Together in frame" else "Any selected")
-                                        }
-                                        if (criteria.smilingOnly) add("Smiling")
-                                        if (criteria.eyesOpenOnly) add("Eyes Open")
-                                        if (criteria.frontFacingOnly) add("Front-Facing")
-                                        if (criteria.closeUpOnly) add("Close-Up")
-                                    }
-                                    Text(
-                                        text = subParts.joinToString(" • ").ifEmpty { "Matching face photos" },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (activePeople.size == 1 && excludedPeople.isEmpty()) {
-                                    val singlePerson = activePeople.first()
-                                    if (singlePerson.isUnnamedPerson()) {
-                                        FilledTonalButton(
-                                            onClick = { renameTarget = singlePerson },
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                            modifier = Modifier.testTag("active_person_add_name_button")
-                                        ) {
-                                            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Add Name", style = MaterialTheme.typography.labelMedium)
-                                        }
-                                    } else {
-                                        IconButton(
-                                            onClick = { renameTarget = singlePerson },
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .testTag("active_person_edit_name_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Edit,
-                                                contentDescription = "Edit person name",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                                IconButton(
-                                    onClick = onClearPeopleFilter,
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .testTag("clear_people_filter_button")
-                                ) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Clear face filter", modifier = Modifier.size(18.dp))
-                                }
-                            }
+                            },
+                            label = {
+                                Text(
+                                    text = if (visualSearchBusy) "Matching…" else "Find Similar",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                iconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier.testTag("quick_chip_find_similar")
+                        )
+                    }
 
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                    items(QuickChips, key = { it.key }) { chip ->
+                        val isSelected = when (chip.key) {
+                            "ALL" -> criteria.activeFilterCount() == 0
+                            "FAVORITES" -> criteria.favoritesOnly
+                            "FACES" -> criteria.faceFilterMode == FaceFilterMode.ANY_FACE
+                            "HANDWRITTEN" -> PhotoCategory.HANDWRITTEN_PAPER in criteria.categories
+                            "TYPED" -> PhotoCategory.TYPED_DOCUMENT in criteria.categories
+                            "SCREENSHOTS" -> PhotoCategory.SCREENSHOT in criteria.categories
+                            "PLACES" -> criteria.locationFilterMode == LocationFilterMode.HAS_LOCATION
+                            "LARGE" -> criteria.onlyLargeOrDuplicates || criteria.onlyExactDuplicates
+                            "WHATSAPP" -> criteria.folders.any { it.equals("WhatsApp", ignoreCase = true) }
+                            else -> false
+                        }
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onToggleQuickFilter(chip.key) },
+                            leadingIcon = if (chip.key == "FAVORITES") {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Filled.Favorite,
+                                        contentDescription = null,
+                                        tint = if (isSelected) Color(0xFFFF5A79) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            } else null,
+                            label = {
+                                Text(
+                                    text = chip.label,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier.testTag("quick_chip_${chip.key.lowercase()}")
+                        )
+                    }
+
+                    if (cleanupSummary.totalActionableItems > 0) {
+                        item(key = "cleanup_action") {
+                            FilterChip(
+                                selected = criteria.onlyExactDuplicates,
+                                onClick = { showCleanupSheet = true },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.CleaningServices,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "Clean Up",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ),
+                                modifier = Modifier.testTag("quick_chip_cleanup")
+                            )
+                        }
+                    }
+                }
+
+                // Recent Searches Row (shown smoothly when search field is focused and empty)
+                if (searchFocused && criteria.searchQuery.isBlank() && recentSearches.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(recentSearches, key = { "recent_$it" }) { recent ->
+                            InputChip(
+                                selected = false,
+                                onClick = {
+                                    onSearchQueryChange(recent)
+                                    onCommitSearchHistory(recent)
+                                    focusManager.clearFocus()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.History,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                label = { Text(recent, style = MaterialTheme.typography.labelMedium) },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Remove recent search",
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .combinedClickable(onClick = { onRemoveRecentSearch(recent) })
+                                    )
+                                }
+                            )
+                        }
+                        item(key = "clear_recent_searches") {
+                            androidx.compose.material3.TextButton(
+                                onClick = onClearRecentSearches,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                             ) {
-                                if (criteria.selectedClusterIds.size > 1) {
-                                    item {
-                                        FilterChip(
-                                            selected = criteria.peopleMatchAll,
-                                            onClick = onTogglePeopleMatchMode,
-                                            label = { Text(if (criteria.peopleMatchAll) "Together" else "Any") }
-                                        )
-                                    }
-                                } else if (singlePerson != null && singlePersonCandidates.isNotEmpty()) {
-                                    item {
-                                        FilterChip(
-                                            selected = true,
-                                            onClick = { reviewClusterId = singlePerson.id },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = Icons.Filled.AutoAwesome,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            },
-                                            label = { Text("Confirm +${singlePersonCandidates.size} more") },
-                                            modifier = Modifier.testTag("active_person_confirm_matches_chip")
-                                        )
-                                    }
-                                }
-                                item {
-                                    FilterChip(
-                                        selected = criteria.smilingOnly,
-                                        onClick = onToggleSmilingFilter,
-                                        label = { Text("Smiling") }
-                                    )
-                                }
-                                item {
-                                    FilterChip(
-                                        selected = criteria.eyesOpenOnly,
-                                        onClick = onToggleEyesOpenFilter,
-                                        label = { Text("Eyes Open") }
-                                    )
-                                }
-                                item {
-                                    FilterChip(
-                                        selected = criteria.closeUpOnly,
-                                        onClick = onToggleCloseUpFilter,
-                                        label = { Text("Close-Up") }
-                                    )
-                                }
+                                Text("Clear", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
@@ -616,134 +745,218 @@ fun HomeSearchScreen(
 
                 // Active Visual Search Pill
                 if (criteria.visualMatchLabel != null) {
-                    InputChip(
-                        selected = true,
-                        onClick = onClearVisualSearch,
-                        label = { Text(criteria.visualMatchLabel) },
-                        trailingIcon = {
-                            Icon(Icons.Filled.Close, contentDescription = "Clear visual search", modifier = Modifier.size(16.dp))
-                        }
-                    )
-                }
-
-                // Horizontal Quick Filter Chips
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    items(QuickChips, key = { it.key }) { chip ->
-                        val isSelected = when (chip.key) {
-                            "ALL" -> criteria.activeFilterCount() == 0
-                            "FACES" -> criteria.faceFilterMode == FaceFilterMode.ANY_FACE
-                            "HANDWRITTEN" -> PhotoCategory.HANDWRITTEN_PAPER in criteria.categories
-                            "TYPED" -> PhotoCategory.TYPED_DOCUMENT in criteria.categories
-                            "SCREENSHOTS" -> PhotoCategory.SCREENSHOT in criteria.categories
-                            "PLACES" -> criteria.locationFilterMode == LocationFilterMode.HAS_LOCATION
-                            "LARGE" -> criteria.onlyLargeOrDuplicates
-                            "WHATSAPP" -> criteria.folders.any { it.equals("WhatsApp", ignoreCase = true) }
-                            else -> false
-                        }
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onToggleQuickFilter(chip.key) },
-                            label = { Text(chip.label) },
-                            modifier = Modifier.testTag("quick_chip_${chip.key.lowercase()}")
+                    Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                        InputChip(
+                            selected = true,
+                            onClick = onClearVisualSearch,
+                            shape = RoundedCornerShape(999.dp),
+                            label = { Text(criteria.visualMatchLabel) },
+                            trailingIcon = {
+                                Icon(Icons.Filled.Close, contentDescription = "Clear visual search", modifier = Modifier.size(16.dp))
+                            }
                         )
                     }
                 }
+            }
+        }
 
-                // Google Photos-Style People Face Strip:
-                // 1) Instant matching people suggestions while typing a name in the search bar
-                // 2) Horizontal distinct People faces strip when browsing all photos or Faces filter
-                if (matchingPeopleSuggestions.isNotEmpty()) {
-                    PeopleSearchStrip(
-                        clusters = matchingPeopleSuggestions,
-                        totalDistinctPeople = activeVisibleClusters.size,
-                        isSearchSuggestionMode = true,
-                        selectedClusterIds = criteria.selectedClusterIds,
-                        onSelectPerson = { onSelectPersonCluster(it.id) },
-                        onNamePerson = { renameTarget = it },
-                        onOpenPeopleHub = onOpenPeopleTab
-                    )
-                } else if (criteria.searchQuery.isBlank() &&
-                    activeVisibleClusters.isNotEmpty() &&
-                    criteria.selectedClusterIds.isEmpty() &&
-                    criteria.excludedClusterIds.isEmpty() &&
-                    criteria.visualMatchedPhotoIds == null
-                ) {
-                    PeopleSearchStrip(
-                        clusters = activeVisibleClusters.take(16),
-                        totalDistinctPeople = activeVisibleClusters.size,
-                        isSearchSuggestionMode = false,
-                        selectedClusterIds = criteria.selectedClusterIds,
-                        onSelectPerson = { onSelectPersonCluster(it.id) },
-                        onNamePerson = { renameTarget = it },
-                        onOpenPeopleHub = onOpenPeopleTab
-                    )
-                }
+        // Active Recognized People Filter Banner (when filtering by specific people)
+        val hasActiveFaceBanner = criteria.selectedClusterIds.isNotEmpty() ||
+            criteria.excludedClusterIds.isNotEmpty() ||
+            criteria.hasFaceQualityFilters()
 
-                // Status Row: Match count + Sort dropdown + Quick sync
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+        if (hasActiveFaceBanner && selectedIds.isEmpty()) {
+            val activePeople = faceClusters.filter { it.id in criteria.selectedClusterIds }
+            val excludedPeople = faceClusters.filter { it.id in criteria.excludedClusterIds }
+            val singlePerson = if (activePeople.size == 1 && excludedPeople.isEmpty()) activePeople.first() else null
+            val singlePersonCandidates = remember(borderlineCandidates, singlePerson?.id) {
+                if (singlePerson == null) emptyList()
+                else borderlineCandidates.filter { it.targetCluster.id == singlePerson.id }
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                    .testTag("active_people_filter_banner")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "${photos.size} of $totalPhotoCount photos",
-                        style = MonoMetricStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (criteria.hasAnyActiveFilters()) {
-                            androidx.compose.material3.TextButton(onClick = onClearAllFilters) {
-                                Text("Clear")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (activePeople.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
+                                activePeople.take(3).forEach { person ->
+                                    val thumb = person.representativeThumbPath?.let { java.io.File(it) }?.takeIf { it.exists() }
+                                    val model: Any? = thumb ?: person.representativePhotoUri?.let { Uri.parse(it) }
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(model)
+                                            .size(96)
+                                            .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                            .build(),
+                                        contentDescription = person.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .border(1.5.dp, MaterialTheme.colorScheme.background, CircleShape)
+                                    )
+                                }
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Face,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            val titleParts = buildList {
+                                if (activePeople.isNotEmpty()) {
+                                    add(activePeople.joinToString(" & ") { it.displayName })
+                                }
+                                if (excludedPeople.isNotEmpty()) {
+                                    add("Without ${excludedPeople.joinToString(", ") { it.displayName }}")
+                                }
+                                if (isEmpty() && criteria.faceFilterMode != null) {
+                                    add(criteria.faceFilterMode.label)
+                                } else if (isEmpty()) {
+                                    add("People filter")
+                                }
+                            }
+                            Text(
+                                text = titleParts.joinToString(" · "),
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subParts = buildList {
+                                if (criteria.selectedClusterIds.size > 1) {
+                                    add(if (criteria.peopleMatchAll) "Together" else "Any")
+                                }
+                                if (criteria.smilingOnly) add("Smiling")
+                                if (criteria.eyesOpenOnly) add("Eyes open")
+                                if (criteria.frontFacingOnly) add("Front-facing")
+                                if (criteria.closeUpOnly) add("Close-up")
+                            }
+                            if (subParts.isNotEmpty()) {
+                                Text(
+                                    text = subParts.joinToString(" · "),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
-                        Box {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                onClick = { sortMenuExpanded = true },
-                                modifier = Modifier.testTag("sort_dropdown_button")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        if (singlePerson != null) {
+                            if (singlePerson.isUnnamedPerson()) {
+                                FilledTonalButton(
+                                    onClick = { renameTarget = singlePerson },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("active_person_add_name_button")
+                                ) {
+                                    Text("Add name", style = MaterialTheme.typography.labelMedium)
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = { renameTarget = singlePerson },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("active_person_edit_name_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Sort,
-                                        contentDescription = "Sort order",
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = criteria.sortBy.label,
-                                        style = MaterialTheme.typography.labelMedium
+                                        imageVector = Icons.Filled.Edit,
+                                        contentDescription = "Edit person name",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
-                            DropdownMenu(
-                                expanded = sortMenuExpanded,
-                                onDismissRequest = { sortMenuExpanded = false }
-                            ) {
-                                PhotoSortOption.entries.forEach { opt ->
-                                    DropdownMenuItem(
-                                        text = { Text(opt.label) },
-                                        onClick = {
-                                            onSortChange(opt)
-                                            sortMenuExpanded = false
-                                        }
-                                    )
-                                }
+                        }
+                        IconButton(
+                            onClick = onClearPeopleFilter,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("clear_people_filter_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "Clear face filter",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (criteria.selectedClusterIds.size > 1) {
+                            item {
+                                FilterChip(
+                                    selected = criteria.peopleMatchAll,
+                                    onClick = onTogglePeopleMatchMode,
+                                    shape = RoundedCornerShape(999.dp),
+                                    label = { Text(if (criteria.peopleMatchAll) "Together" else "Any") }
+                                )
                             }
+                        } else if (singlePerson != null && singlePersonCandidates.isNotEmpty()) {
+                            item {
+                                FilterChip(
+                                    selected = true,
+                                    onClick = { reviewClusterId = singlePerson.id },
+                                    shape = RoundedCornerShape(999.dp),
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.AutoAwesome,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    label = { Text("Review +${singlePersonCandidates.size}") },
+                                    modifier = Modifier.testTag("active_person_confirm_matches_chip")
+                                )
+                            }
+                        }
+                        item {
+                            FilterChip(
+                                selected = criteria.smilingOnly,
+                                onClick = onToggleSmilingFilter,
+                                shape = RoundedCornerShape(999.dp),
+                                label = { Text("Smiling") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = criteria.eyesOpenOnly,
+                                onClick = onToggleEyesOpenFilter,
+                                shape = RoundedCornerShape(999.dp),
+                                label = { Text("Eyes open") }
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = criteria.closeUpOnly,
+                                onClick = onToggleCloseUpFilter,
+                                shape = RoundedCornerShape(999.dp),
+                                label = { Text("Close-up") }
+                            )
                         }
                     }
                 }
             }
         }
 
-        // Optional GitHub Release Update Banner (In-App Download & Install)
+        // Banners (slim & unobtrusive)
         if (availableUpdate != null) {
             UpdateAvailableBanner(
                 release = availableUpdate,
@@ -756,7 +969,6 @@ fun HomeSearchScreen(
             )
         }
 
-        // Android 14+ Partial Access Banner
         if (permissions.photoAccess == PhotoAccessLevel.LIMITED) {
             PartialAccessBanner(
                 onExpandAccess = { expandAccessLauncher.launch(PermissionManager.photoPermissionsForCurrentApi()) },
@@ -764,7 +976,6 @@ fun HomeSearchScreen(
             )
         }
 
-        // Collapsible Indexing Progress Banner
         IndexingProgressBanner(
             progress = indexingProgress,
             onPause = onPauseIndexing,
@@ -772,8 +983,20 @@ fun HomeSearchScreen(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
         )
 
-        // Photo Grid or Empty State
+        // Photo Grid (with naturally scrolling People strip & clean count/sort bar) or Empty State
         if (photos.isEmpty()) {
+            if (matchingPeopleSuggestions.isNotEmpty()) {
+                PeopleSearchStrip(
+                    clusters = matchingPeopleSuggestions,
+                    totalDistinctPeople = activeVisibleClusters.size,
+                    isSearchSuggestionMode = true,
+                    selectedClusterIds = criteria.selectedClusterIds,
+                    onSelectPerson = { onSelectPersonCluster(it.id) },
+                    onNamePerson = { renameTarget = it },
+                    onOpenPeopleHub = onOpenPeopleTab,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
             EmptyGalleryState(
                 hasActiveFilters = criteria.hasAnyActiveFilters(),
                 canScanGallery = permissions.canScanGallery,
@@ -789,6 +1012,41 @@ fun HomeSearchScreen(
                 onAddFolder = { folderPickerLauncher.launch(null) }
             )
         } else {
+            val showPeopleStripInGrid = matchingPeopleSuggestions.isNotEmpty() || (
+                criteria.searchQuery.isBlank() &&
+                    activeVisibleClusters.isNotEmpty() &&
+                    criteria.selectedClusterIds.isEmpty() &&
+                    criteria.excludedClusterIds.isEmpty() &&
+                    criteria.visualMatchedPhotoIds == null
+                )
+
+            val useDateTimeline = (criteria.sortBy == PhotoSortOption.DATE_DESC || criteria.sortBy == PhotoSortOption.DATE_ASC) &&
+                criteria.visualMatchedPhotoIds == null
+            val timelineSections = remember(photos, useDateTimeline) {
+                if (useDateTimeline) groupPhotosByTimeline(photos) else emptyList()
+            }
+            val gridState = rememberLazyGridState()
+            var isFastScrubbing by remember { mutableStateOf(false) }
+            var scrubTrackHeightPx by remember { mutableStateOf(1f) }
+            val monthShortFmt = remember { SimpleDateFormat("MMM yyyy", Locale.getDefault()) }
+
+            val currentScrollBubbleLabel by remember(photos, gridState) {
+                derivedStateOf {
+                    if (photos.isEmpty()) "" else {
+                        val approxIdx = gridState.firstVisibleItemIndex.coerceIn(0, photos.lastIndex)
+                        val p = photos[approxIdx]
+                        val ts = if (p.createdAt > 0L) p.createdAt else p.modifiedAt
+                        monthShortFmt.format(Date(ts))
+                    }
+                }
+            }
+            val scrollProgress by remember(photos, timelineSections, gridState) {
+                derivedStateOf {
+                    val totalItems = (photos.size + timelineSections.size + 2).coerceAtLeast(1)
+                    (gridState.firstVisibleItemIndex.toFloat() / totalItems.toFloat()).coerceIn(0f, 1f)
+                }
+            }
+
             BoxWithConstraints(modifier = Modifier.weight(1f)) {
                 val columns = when {
                     maxWidth >= 840.dp -> 5
@@ -797,35 +1055,237 @@ fun HomeSearchScreen(
                 }
                 val showSizeBadge = criteria.sortBy == PhotoSortOption.SIZE_DESC ||
                     criteria.sortBy == PhotoSortOption.SIZE_ASC ||
-                    criteria.onlyLargeOrDuplicates
+                    criteria.onlyLargeOrDuplicates ||
+                    criteria.onlyExactDuplicates
 
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Fixed(columns),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("photo_gallery_grid")
                 ) {
-                    items(photos, key = { it.id }) { photo ->
-                        val isSelected = photo.id in selectedIds
-                        PhotoGridCell(
-                            photo = photo,
-                            isSelected = isSelected,
-                            showSizeBadge = showSizeBadge,
-                            onClick = {
-                                if (selectedIds.isNotEmpty()) {
-                                    onToggleSelect(photo.id)
+                    // People face strip scrolls naturally with the gallery so photos dominate the screen
+                    if (showPeopleStripInGrid && selectedIds.isEmpty()) {
+                        item(key = "people_strip_header", span = { GridItemSpan(maxLineSpan) }) {
+                            PeopleSearchStrip(
+                                clusters = if (matchingPeopleSuggestions.isNotEmpty()) {
+                                    matchingPeopleSuggestions
                                 } else {
-                                    onPhotoClick(photo.id)
-                                }
-                            },
-                            onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onToggleSelect(photo.id)
+                                    activeVisibleClusters.take(16)
+                                },
+                                totalDistinctPeople = activeVisibleClusters.size,
+                                isSearchSuggestionMode = matchingPeopleSuggestions.isNotEmpty(),
+                                selectedClusterIds = criteria.selectedClusterIds,
+                                onSelectPerson = { onSelectPersonCluster(it.id) },
+                                onNamePerson = { renameTarget = it },
+                                onOpenPeopleHub = onOpenPeopleTab,
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp)
+                            )
+                        }
+                    }
+
+                    // Quiet single-line library count & sort control
+                    item(key = "status_sort_header", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            val countText = if (criteria.hasAnyActiveFilters()) {
+                                "${photos.size} matching"
+                            } else {
+                                "$totalPhotoCount photos"
                             }
-                        )
+                            Text(
+                                text = countText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (criteria.hasAnyActiveFilters()) {
+                                    androidx.compose.material3.TextButton(
+                                        onClick = onClearAllFilters,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Reset", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                                Box {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .combinedClickable(onClick = { sortMenuExpanded = true })
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            .testTag("sort_dropdown_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Sort,
+                                            contentDescription = "Sort order",
+                                            modifier = Modifier.size(15.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = criteria.sortBy.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = sortMenuExpanded,
+                                        onDismissRequest = { sortMenuExpanded = false }
+                                    ) {
+                                        PhotoSortOption.entries.forEach { opt ->
+                                            DropdownMenuItem(
+                                                text = { Text(opt.label) },
+                                                onClick = {
+                                                    onSortChange(opt)
+                                                    sortMenuExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (useDateTimeline && timelineSections.isNotEmpty()) {
+                        timelineSections.forEach { section ->
+                            item(key = section.key, span = { GridItemSpan(maxLineSpan) }) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = section.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${section.photos.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            items(section.photos, key = { it.id }) { photo ->
+                                val isSelected = photo.id in selectedIds
+                                PhotoGridCell(
+                                    photo = photo,
+                                    isSelected = isSelected,
+                                    showSizeBadge = showSizeBadge,
+                                    onClick = {
+                                        if (selectedIds.isNotEmpty()) {
+                                            onToggleSelect(photo.id)
+                                        } else {
+                                            onPhotoClick(photo.id)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onToggleSelect(photo.id)
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        items(photos, key = { it.id }) { photo ->
+                            val isSelected = photo.id in selectedIds
+                            PhotoGridCell(
+                                photo = photo,
+                                isSelected = isSelected,
+                                showSizeBadge = showSizeBadge,
+                                onClick = {
+                                    if (selectedIds.isNotEmpty()) {
+                                        onToggleSelect(photo.id)
+                                    } else {
+                                        onPhotoClick(photo.id)
+                                    }
+                                },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onToggleSelect(photo.id)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Fast-Scroll Timeline Scrubber (appears cleanly on the right edge for galleries >= 36 photos)
+                if (photos.size >= 36) {
+                    val viewportHeight = maxHeight
+                    val showIndicator = gridState.isScrollInProgress || isFastScrubbing
+                    val totalGridCount = (photos.size + timelineSections.size + 2).coerceAtLeast(1)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxSize(fraction = 1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .width(28.dp)
+                                .height(viewportHeight * 0.78f)
+                                .onSizeChanged { scrubTrackHeightPx = it.height.toFloat().coerceAtLeast(1f) }
+                                .pointerInput(totalGridCount) {
+                                    detectVerticalDragGestures(
+                                        onDragStart = { isFastScrubbing = true },
+                                        onDragEnd = { isFastScrubbing = false },
+                                        onDragCancel = { isFastScrubbing = false },
+                                        onVerticalDrag = { change, _ ->
+                                            change.consume()
+                                            val frac = (change.position.y / scrubTrackHeightPx).coerceIn(0f, 1f)
+                                            val targetIdx = (frac * (totalGridCount - 1)).toInt()
+                                            coroutineScope.launch {
+                                                gridState.scrollToItem(targetIdx)
+                                            }
+                                        }
+                                    )
+                                }
+                        ) {
+                            if (showIndicator) {
+                                val thumbOffsetDp = (viewportHeight * 0.70f) * scrollProgress
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = thumbOffsetDp, end = 4.dp)
+                                        .width(5.dp)
+                                        .height(38.dp)
+                                ) {}
+                            }
+                        }
+
+                        if (showIndicator && currentScrollBubbleLabel.isNotEmpty()) {
+                            val bubbleOffsetDp = (viewportHeight * 0.70f) * scrollProgress + (viewportHeight * 0.11f)
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                shadowElevation = 4.dp,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = bubbleOffsetDp, end = 22.dp)
+                            ) {
+                                Text(
+                                    text = currentScrollBubbleLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -854,14 +1314,16 @@ private fun PhotoGridCell(
             .build()
     }
 
+    val hasCornerBadge = category.isDocumentType || (showSizeBadge && photo.fileSizeBytes > 0L)
+
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(3.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .then(
                 if (isSelected) {
-                    Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp))
+                    Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(3.dp))
                 } else {
                     Modifier
                 }
@@ -876,21 +1338,26 @@ private fun PhotoGridCell(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Subtle dark gradient scrim at bottom for readable micro-badges
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(34.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                    )
-                )
-        )
+        // Subtle top-left favorite heart on favorited photos
+        if (photo.isFavorite && !isSelected) {
+            Icon(
+                imageVector = Icons.Filled.Favorite,
+                contentDescription = "Favorite",
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(15.dp)
+            )
+        }
 
         // Selection check overlay
         if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.22f))
+            )
             Icon(
                 imageVector = Icons.Filled.CheckCircle,
                 contentDescription = "Selected",
@@ -899,56 +1366,44 @@ private fun PhotoGridCell(
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .size(22.dp)
-                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                    .background(Color.White, CircleShape)
             )
         }
 
-        // Bottom Micro-Badges
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .padding(horizontal = 5.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        // Only draw a subtle corner pill when this photo actually has a document or size indicator.
+        // Regular photos stay 100% clean and unobscured.
+        if (hasCornerBadge) {
             Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.52f))
+                        )
+                    )
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 if (category.isDocumentType) {
                     Icon(
                         imageVector = categoryIcon(category),
                         contentDescription = category.displayName,
-                        tint = categoryAccentColor(category),
-                        modifier = Modifier.size(14.dp)
+                        tint = Color.White.copy(alpha = 0.92f),
+                        modifier = Modifier.size(13.dp)
+                    )
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
+                if (showSizeBadge && photo.fileSizeBytes > 0L) {
+                    Text(
+                        text = FormatUtils.formatBytes(photo.fileSizeBytes),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        maxLines = 1
                     )
                 }
-                if (photo.faceCount > 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.Face,
-                            contentDescription = "${photo.faceCount} faces",
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        if (photo.faceCount > 1) {
-                            Text(
-                                text = "${photo.faceCount}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White
-                            )
-                        }
-                    }
-                }
-            }
-            if (showSizeBadge && photo.fileSizeBytes > 0L) {
-                Text(
-                    text = FormatUtils.formatBytes(photo.fileSizeBytes),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
-                    maxLines = 1
-                )
             }
         }
     }
@@ -968,24 +1423,30 @@ private fun EmptyGalleryState(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .padding(28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Image(
-            painter = painterResource(id = R.drawable.img_empty_vault_1796656265303),
-            contentDescription = "Empty darkroom vault illustration",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(190.dp, 142.dp)
-                .clip(RoundedCornerShape(18.dp))
-        )
-        Spacer(Modifier.height(16.dp))
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.size(72.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (hasActiveFilters) Icons.Filled.Search else Icons.Filled.PhotoLibrary,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(32.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(18.dp))
         Text(
             text = when {
-                hasActiveFilters -> "No Photos Match Your Filters"
-                !canScanGallery && totalPhotoCount == 0 -> "Ready to Index Your Photos"
-                else -> "No Photos Found on Device"
+                hasActiveFilters -> "No matching photos"
+                !canScanGallery && totalPhotoCount == 0 -> "Allow access to see your photos"
+                else -> "Your gallery is empty"
             },
             style = MaterialTheme.typography.titleLarge,
             textAlign = TextAlign.Center
@@ -993,59 +1454,59 @@ private fun EmptyGalleryState(
         Spacer(Modifier.height(6.dp))
         Text(
             text = when {
-                hasActiveFilters -> "Try relaxing one of your active filters or clearing your search query."
-                !canScanGallery -> "Grant gallery access for automatic offline scanning, or pick specific photos with zero permissions."
-                else -> "Tap Sync to scan MediaStore photos, import specific images via Photo Picker, or link a custom folder."
+                hasActiveFilters -> "Try a different search word or clear your filters."
+                !canScanGallery -> "Allow photo access to browse and search your library offline, or pick specific photos."
+                else -> "Scan your library to find photos, or add a folder like WhatsApp Images."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(22.dp))
 
         if (hasActiveFilters) {
             Button(
                 onClick = onClearFilters,
+                shape = RoundedCornerShape(999.dp),
                 modifier = Modifier.testTag("empty_clear_filters_button")
             ) {
-                Text("Reset All Filters")
+                Text("Clear filters")
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (!canScanGallery) {
                     Button(
                         onClick = onGrantGallery,
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.testTag("empty_grant_gallery_button")
                     ) {
-                        Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Grant Photos")
+                        Text("Allow Photos")
                     }
                 } else {
                     Button(
                         onClick = onStartSync,
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.testTag("empty_sync_now_button")
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Scan Library")
+                        Text("Scan Photos")
                     }
                 }
                 FilledTonalButton(
                     onClick = onPickPhotos,
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.testTag("empty_pick_photos_button")
                 ) {
                     Text("Pick Photos")
                 }
             }
             Spacer(Modifier.height(10.dp))
-            OutlinedButton(
+            androidx.compose.material3.TextButton(
                 onClick = onAddFolder,
                 modifier = Modifier.testTag("empty_add_folder_button")
             ) {
-                Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Add Custom Folder (SAF)")
+                Text("Add another folder")
             }
         }
     }

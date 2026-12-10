@@ -117,6 +117,9 @@ data class PhotoFilterCriteria(
     val nearLongitude: Double? = null,
     val nearRadiusKm: Double = 25.0,
     val onlyLargeOrDuplicates: Boolean = false,
+    val onlyExactDuplicates: Boolean = false,
+    val favoritesOnly: Boolean = false,
+    val excludeScreenshots: Boolean = false,
     val visualMatchedPhotoIds: List<Long>? = null,
     val visualMatchLabel: String? = null,
     val sortBy: PhotoSortOption = PhotoSortOption.DATE_DESC
@@ -139,12 +142,27 @@ data class PhotoFilterCriteria(
         if (faceFilterMode != null || selectedClusterIds.isNotEmpty() || excludedClusterIds.isNotEmpty() || hasFaceQualityFilters()) count++
         if (locationFilterMode != null || selectedCities.isNotEmpty() || selectedCountries.isNotEmpty()) count++
         if (onlyLargeOrDuplicates) count++
+        if (onlyExactDuplicates) count++
+        if (favoritesOnly) count++
+        if (excludeScreenshots) count++
         if (visualMatchedPhotoIds != null) count++
         return count
     }
 
     fun hasAnyActiveFilters(): Boolean =
         searchQuery.isNotBlank() || activeFilterCount() > 0
+}
+
+data class CleanupSummary(
+    val duplicateCount: Int = 0,
+    val duplicateBytes: Long = 0L,
+    val largeCount: Int = 0,
+    val largeBytes: Long = 0L,
+    val screenshotCount: Int = 0,
+    val screenshotBytes: Long = 0L
+) {
+    val totalActionableItems: Int
+        get() = duplicateCount + largeCount + screenshotCount
 }
 
 data class AppSettings(

@@ -42,19 +42,37 @@ object FilterQueryBuilder {
             }
         }
 
-        // 2. Unified Google Photos-Style Search Query
-        // Supports single names ("Rahul"), multiple people ("Rahul Priya"), or person + place/expression ("Rahul Delhi", "Rahul smiling")
-        val trimmedQuery = criteria.searchQuery.trim()
-        if (trimmedQuery.isNotEmpty()) {
-            val tokens = trimmedQuery
+        // 2. Unified Natural-Language & Multi-Token Offline Search Query
+        // Automatically parses smart phrases like "bills last month", "Rahul in Delhi", "yesterday screenshots", "favorites"
+        val parsedNatural = parseNaturalSearchQuery(criteria.searchQuery)
+        val effectiveQuery = parsedNatural.remainingQuery
+        if (parsedNatural.dateFromMillis != null) {
+            whereClauses.add("p.createdAt >= ?")
+            args.add(parsedNatural.dateFromMillis)
+        }
+        if (parsedNatural.dateToMillis != null) {
+            whereClauses.add("p.createdAt <= ?")
+            args.add(parsedNatural.dateToMillis)
+        }
+        if (parsedNatural.categories.isNotEmpty()) {
+            val catPlaceholders = parsedNatural.categories.joinToString(",") { "?" }
+            whereClauses.add("COALESCE(p.userOverrideCategory, p.category) IN ($catPlaceholders)")
+            parsedNatural.categories.forEach { args.add(it.dbValue) }
+        }
+        if (parsedNatural.favoritesOnly) {
+            whereClauses.add("p.isFavorite = 1")
+        }
+
+        if (effectiveQuery.isNotEmpty()) {
+            val tokens = effectiveQuery
                 .split(Regex("\\s+"))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
 
             if (tokens.size <= 1) {
-                val likeArg = "%$trimmedQuery%"
+                val likeArg = "%$effectiveQuery%"
                 val searchParts = mutableListOf<String>()
-                appendSingleTokenConditions(trimmedQuery, likeArg, searchParts, args)
+                appendSingleTokenConditions(effectiveQuery, likeArg, searchParts, args)
                 if (ftsMatchedIds.isNotEmpty()) {
                     val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
                     searchParts.add("p.id IN ($ftsPlaceholders)")
@@ -62,10 +80,9 @@ object FilterQueryBuilder {
                 }
                 whereClauses.add("(${searchParts.joinToString(" OR ")})")
             } else {
-                // Full-phrase match OR every individual word matches across person names, places, OCR, folders, or face keywords
                 val fullPhraseParts = mutableListOf<String>()
-                val fullLike = "%$trimmedQuery%"
-                appendSingleTokenConditions(trimmedQuery, fullLike, fullPhraseParts, args)
+                val fullLike = "%$effectiveQuery%"
+                appendSingleTokenConditions(effectiveQuery, fullLike, fullPhraseParts, args)
                 if (ftsMatchedIds.isNotEmpty()) {
                     val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
                     fullPhraseParts.add("p.id IN ($ftsPlaceholders)")
@@ -263,7 +280,17 @@ object FilterQueryBuilder {
         }
 
         // 12. Duplicate or Very Large Files (> 5 MB or matching size+dimensions signature)
-        if (criteria.onlyLargeOrDuplicates) {
+        if (criteria.onlyExactDuplicates) {
+            whereClauses.add(
+                """
+                (
+                    p.sizeHash != '' AND (
+                        SELECT COUNT(*) FROM indexed_photos p2 WHERE p2.sizeHash = p.sizeHash
+                    ) > 1
+                )
+                """.trimIndent()
+            )
+        } else if (criteria.onlyLargeOrDuplicates) {
             whereClauses.add(
                 """
                 (
@@ -276,6 +303,14 @@ object FilterQueryBuilder {
                 )
                 """.trimIndent()
             )
+        }
+
+        // 13. Favorites & Exclude Screenshots
+        if (criteria.favoritesOnly) {
+            whereClauses.add("p.isFavorite = 1")
+        }
+        if (criteria.excludeScreenshots) {
+            whereClauses.add("COALESCE(p.userOverrideCategory, p.category) != 'SCREENSHOT'")
         }
 
         val whereSql = if (whereClauses.isEmpty()) "" else " WHERE " + whereClauses.joinToString(" AND ")
@@ -373,6 +408,99 @@ object FilterQueryBuilder {
             "smiling", "smile", "happy" -> {
                 outParts.add("EXISTS (SELECT 1 FROM photo_faces pf_s WHERE pf_s.photoId = p.id AND pf_s.smilingProb >= 0.60)")
             }
+            "selfie", "selfies" -> {
+                outParts.add("(p.faceCount >= 1 AND EXISTS (SELECT 1 FROM photo_faces pf_c WHERE pf_c.photoId = p.id AND pf_c.faceAreaRatio >= 0.055))")
+            }
         }
+    }
+
+    private data class NaturalQueryParsed(
+        val remainingQuery: String,
+        val dateFromMillis: Long? = null,
+        val dateToMillis: Long? = null,
+        val categories: Set<com.example.domain.model.PhotoCategory> = emptySet(),
+        val favoritesOnly: Boolean = false
+    )
+
+    private fun parseNaturalSearchQuery(raw: String): NaturalQueryParsed {
+        var text = raw.trim()
+        if (text.isEmpty()) return NaturalQueryParsed("")
+
+        var fromMs: Long? = null
+        var toMs: Long? = null
+        val cats = mutableSetOf<com.example.domain.model.PhotoCategory>()
+        var favOnly = false
+
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance()
+
+        fun stripPhrase(pattern: Regex): Boolean {
+            if (pattern.containsMatchIn(text)) {
+                text = text.replace(pattern, " ").replace(Regex("\\s+"), " ").trim()
+                return true
+            }
+            return false
+        }
+
+        if (stripPhrase(Regex("\\b(today)\\b", RegexOption.IGNORE_CASE))) {
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            fromMs = cal.timeInMillis
+            toMs = now
+        } else if (stripPhrase(Regex("\\b(yesterday)\\b", RegexOption.IGNORE_CASE))) {
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            val startToday = cal.timeInMillis
+            fromMs = startToday - 24L * 3600L * 1000L
+            toMs = startToday - 1L
+        } else if (stripPhrase(Regex("\\b(last\\s+week|past\\s+week|this\\s+week)\\b", RegexOption.IGNORE_CASE))) {
+            fromMs = now - 7L * 24L * 3600L * 1000L
+            toMs = now
+        } else if (stripPhrase(Regex("\\b(last\\s+month|past\\s+month|this\\s+month)\\b", RegexOption.IGNORE_CASE))) {
+            fromMs = now - 31L * 24L * 3600L * 1000L
+            toMs = now
+        } else if (stripPhrase(Regex("\\b(this\\s+year)\\b", RegexOption.IGNORE_CASE))) {
+            cal.set(Calendar.MONTH, Calendar.JANUARY)
+            cal.set(Calendar.DAY_OF_MONTH, 1)
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            fromMs = cal.timeInMillis
+            toMs = now
+        }
+
+        if (stripPhrase(Regex("\\b(favorites?|favourites?|starred|liked)\\b", RegexOption.IGNORE_CASE))) {
+            favOnly = true
+        }
+        if (stripPhrase(Regex("\\b(screenshots?|ss)\\b", RegexOption.IGNORE_CASE))) {
+            cats.add(com.example.domain.model.PhotoCategory.SCREENSHOT)
+        }
+        if (stripPhrase(Regex("\\b(receipts?|bills?|invoices?)\\b", RegexOption.IGNORE_CASE))) {
+            cats.add(com.example.domain.model.PhotoCategory.RECEIPT_BILL)
+        }
+        if (stripPhrase(Regex("\\b(handwritten|notes?)\\b", RegexOption.IGNORE_CASE))) {
+            cats.add(com.example.domain.model.PhotoCategory.HANDWRITTEN_PAPER)
+        }
+        if (stripPhrase(Regex("\\b(whiteboards?)\\b", RegexOption.IGNORE_CASE))) {
+            cats.add(com.example.domain.model.PhotoCategory.WHITEBOARD)
+        }
+
+        // Strip common filler prepositions only when other words remain (e.g. "Rahul in Delhi" -> "Rahul Delhi")
+        val cleaned = text.replace(Regex("\\b(in|from|at|of|with|my|show|find)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        return NaturalQueryParsed(
+            remainingQuery = if (cleaned.isNotEmpty()) cleaned else text,
+            dateFromMillis = fromMs,
+            dateToMillis = toMs,
+            categories = cats,
+            favoritesOnly = favOnly
+        )
     }
 }
