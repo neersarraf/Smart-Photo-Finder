@@ -880,7 +880,13 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setChargingOnlyIndexing(enabled: Boolean) {
-        viewModelScope.launch { repository.setChargingOnlyIndexing(enabled) }
+        viewModelScope.launch {
+            repository.setChargingOnlyIndexing(enabled)
+            com.example.data.indexing.BackgroundIndexingScheduler.schedulePeriodicCatchUp(
+                context = getApplication(),
+                chargingOnly = enabled
+            )
+        }
     }
 
     fun setThemeMode(mode: ThemeMode) {

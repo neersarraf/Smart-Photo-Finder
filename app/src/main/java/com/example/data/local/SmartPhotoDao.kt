@@ -79,6 +79,44 @@ interface SmartPhotoDao {
     )
     suspend fun fastMarkCameraFacePhotosOcrDone(minFaces: Int): Int
 
+    /**
+     * Skips Face Detection on obvious screenshots (which rarely contain useful People portraits
+     * and instead clutter clusters with UI/social avatars), cutting thousands of photos from Stage 1
+     * in milliseconds while keeping them queued for crisp Stage 2 OCR.
+     */
+    @Query(
+        """
+        UPDATE indexed_photos
+        SET faceIndexed = 1, faceCount = 0
+        WHERE faceIndexed = 0
+          AND (
+              category = 'SCREENSHOT'
+              OR lower(folderName) LIKE '%screenshot%'
+              OR lower(fileName) LIKE 'screenshot%'
+              OR lower(fileName) LIKE 'screen_shot%'
+          )
+        """
+    )
+    suspend fun fastMarkObviousScreenshotsFaceDone(): Int
+
+    /**
+     * Skips tiny icons/stickers/thumbnails (<96px or <6KB) that contain neither recognizable faces
+     * nor readable document text.
+     */
+    @Query(
+        """
+        UPDATE indexed_photos
+        SET faceIndexed = 1, ocrIndexed = 1, isIndexed = 1
+        WHERE (faceIndexed = 0 OR ocrIndexed = 0)
+          AND (
+              (width > 0 AND width < 96)
+              OR (height > 0 AND height < 96)
+              OR (fileSizeBytes > 0 AND fileSizeBytes < 6144)
+          )
+        """
+    )
+    suspend fun fastMarkTinyImagesDone(): Int
+
     @Query("SELECT COUNT(*) FROM indexed_photos WHERE isIndexed = 0")
     suspend fun countUnindexedPhotos(): Int
 
@@ -123,20 +161,24 @@ interface SmartPhotoDao {
 
     @Query(
         """
-        SELECT COUNT(*) FROM indexed_photos p
-        WHERE p.sizeHash != '' AND (
-            SELECT COUNT(*) FROM indexed_photos p2 WHERE p2.sizeHash = p.sizeHash
-        ) > 1
+        SELECT COALESCE(SUM(cnt), 0) FROM (
+            SELECT COUNT(*) AS cnt FROM indexed_photos
+            WHERE sizeHash != ''
+            GROUP BY sizeHash
+            HAVING COUNT(*) > 1
+        )
         """
     )
     fun observeDuplicatePhotoCount(): Flow<Int>
 
     @Query(
         """
-        SELECT COALESCE(SUM(p.fileSizeBytes), 0) FROM indexed_photos p
-        WHERE p.sizeHash != '' AND (
-            SELECT COUNT(*) FROM indexed_photos p2 WHERE p2.sizeHash = p.sizeHash
-        ) > 1
+        SELECT COALESCE(SUM(totalBytes), 0) FROM (
+            SELECT SUM(fileSizeBytes) AS totalBytes FROM indexed_photos
+            WHERE sizeHash != ''
+            GROUP BY sizeHash
+            HAVING COUNT(*) > 1
+        )
         """
     )
     fun observeDuplicateTotalBytes(): Flow<Long>

@@ -118,6 +118,19 @@ object PermissionManager {
         context.startActivity(intent)
     }
 
+    fun openBatteryOptimizationSettings(context: Context) {
+        val opened = runCatching {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            openAppSettings(context)
+        }
+    }
+
     private fun isGranted(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 }

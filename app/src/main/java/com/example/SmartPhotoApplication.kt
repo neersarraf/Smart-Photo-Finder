@@ -19,6 +19,11 @@ class SmartPhotoApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         ensureMlKitAccelerationStore(this)
+        runCatching {
+            if (com.example.data.permissions.PermissionManager.snapshot(this).canScanGallery) {
+                com.example.data.indexing.BackgroundIndexingScheduler.schedulePeriodicCatchUp(this)
+            }
+        }
     }
 
     /**

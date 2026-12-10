@@ -164,6 +164,8 @@ fun IndexingProgressBanner(
     progress: IndexingProgress,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    hasNotificationPermission: Boolean = true,
+    onRequestNotificationPermission: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (!progress.isRunning && !progress.isPaused) return
@@ -182,16 +184,29 @@ fun IndexingProgressBanner(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    val etaSuffix = if (!progress.isPaused && progress.etaSeconds in 2..3600) {
-                        val mins = progress.etaSeconds / 60
+                    val speedSuffix = if (!progress.isPaused && progress.photosPerSecond >= 2f) {
+                        " · ${progress.photosPerSecond.toInt()}/s"
+                    } else ""
+                    val etaSuffix = if (!progress.isPaused && progress.etaSeconds in 2..14_400) {
+                        val hrs = progress.etaSeconds / 3600
+                        val mins = (progress.etaSeconds % 3600) / 60
                         val secs = progress.etaSeconds % 60
-                        if (mins > 0) " · ~${mins}m left" else " · ~${secs}s left"
+                        when {
+                            hrs > 0 -> " · ~${hrs}h ${mins}m left"
+                            mins > 0 -> " · ~${mins}m left"
+                            else -> " · ~${secs}s left"
+                        }
                     } else ""
                     Text(
                         text = if (progress.isPaused) {
                             "Paused"
                         } else {
-                            "Organizing photos$etaSuffix"
+                            val label = when (progress.stageNumber) {
+                                1 -> "Scanning faces"
+                                2 -> "Scanning text & docs"
+                                else -> "Organizing photos"
+                            }
+                            "$label$speedSuffix$etaSuffix"
                         },
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -200,7 +215,8 @@ fun IndexingProgressBanner(
                     )
                     Text(
                         text = if (progress.totalCount > 0) {
-                            "${progress.indexedCount} of ${progress.totalCount} photos"
+                            val pct = ((progress.indexedCount * 100L) / progress.totalCount).toInt().coerceIn(0, 100)
+                            "${progress.indexedCount} / ${progress.totalCount} ($pct%) · Runs in background"
                         } else {
                             progress.statusMessage
                         },
@@ -250,6 +266,37 @@ fun IndexingProgressBanner(
                             color = MaterialTheme.colorScheme.primary,
                             trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = if (progress.isPaused) {
+                                "Tap play anytime to continue in background"
+                            } else {
+                                "Safe to close app or lock screen — auto-resumes"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!hasNotificationPermission && onRequestNotificationPermission != null) {
+                            androidx.compose.material3.TextButton(
+                                onClick = onRequestNotificationPermission,
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.testTag("indexing_enable_notification_button")
+                            ) {
+                                Text(
+                                    text = "Show progress",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
                     }
                 }
             }

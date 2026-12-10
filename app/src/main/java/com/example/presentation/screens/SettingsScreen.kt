@@ -220,6 +220,32 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text("Background scanning", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Keeps scanning when closed or screen locked. Set battery to Unrestricted for huge galleries.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = { PermissionManager.openBatteryOptimizationSettings(context) },
+                        modifier = Modifier.testTag("settings_battery_optimization_button")
+                    ) {
+                        Text("Battery")
+                    }
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 12.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Extra folders", style = MaterialTheme.typography.titleSmall)
                         Text(
                             text = if (settings.customFolderUris.isEmpty()) {

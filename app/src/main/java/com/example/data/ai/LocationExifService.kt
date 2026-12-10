@@ -38,7 +38,12 @@ class LocationExifService(
     private val dao: SmartPhotoDao
 ) {
 
-    fun extractExif(uri: Uri, formatTag: String = "", folderName: String = ""): ExifMetadataResult {
+    fun extractExif(
+        uri: Uri,
+        formatTag: String = "",
+        folderName: String = "",
+        fastMode: Boolean = false
+    ): ExifMetadataResult {
         if (formatTag.equals("PNG", ignoreCase = true) ||
             formatTag.equals("WEBP", ignoreCase = true) ||
             formatTag.equals("GIF", ignoreCase = true)
@@ -50,9 +55,29 @@ class LocationExifService(
             return ExifMetadataResult()
         }
 
+        val isLikelyCameraFolder = lowerFolder.contains("camera") ||
+            lowerFolder.contains("dcim") ||
+            lowerFolder.contains("100andro") ||
+            lowerFolder.contains("100media") ||
+            lowerFolder.contains("gcam") ||
+            lowerFolder.contains("opencamera")
+
+        val hasMediaLoc = PermissionManager.snapshot(context).hasMediaLocation
+
+        // On Android 10+, without ACCESS_MEDIA_LOCATION Android redacts GPS EXIF tags anyway.
+        // In fastMode (large libraries), skip opening thousands of FUSE streams and infer camera status directly.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasMediaLoc && (fastMode || isLikelyCameraFolder)) {
+            return ExifMetadataResult(hasExifCamera = isLikelyCameraFolder)
+        }
+
+        // For massive libraries, only read full EXIF headers on actual Camera/DCIM folders
+        if (fastMode && !isLikelyCameraFolder) {
+            return ExifMetadataResult()
+        }
+
         val targetUri = if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            PermissionManager.snapshot(context).hasMediaLocation &&
+            hasMediaLoc &&
             uri.authority == MediaStore.AUTHORITY
         ) {
             try {
@@ -70,7 +95,7 @@ class LocationExifService(
                 val latLong = exif.latLong
                 val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
                 val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
-                val hasCamera = make.isNotEmpty() || model.isNotEmpty()
+                val hasCamera = isLikelyCameraFolder || make.isNotEmpty() || model.isNotEmpty()
                 val cameraLabel = listOf(make, model)
                     .filter { it.isNotEmpty() }
                     .distinct()
@@ -83,9 +108,9 @@ class LocationExifService(
                     hasExifCamera = hasCamera,
                     cameraMakeModel = cameraLabel
                 )
-            } ?: ExifMetadataResult()
+            } ?: ExifMetadataResult(hasExifCamera = isLikelyCameraFolder)
         } catch (_: Throwable) {
-            ExifMetadataResult()
+            ExifMetadataResult(hasExifCamera = isLikelyCameraFolder)
         }
     }
 

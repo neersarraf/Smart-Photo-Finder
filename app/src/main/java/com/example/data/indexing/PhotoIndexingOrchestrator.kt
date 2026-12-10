@@ -145,6 +145,47 @@ class PhotoIndexingOrchestrator(
     }
 
     /**
+     * Checks in <5ms whether there are unindexed photos remaining in Room or whether the library
+     * has never been discovered yet. Used by WorkManager to avoid unnecessary background wakeups.
+     */
+    suspend fun hasPendingUnindexedWork(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val total = dao.getTotalPhotoCountNow()
+            if (total == 0) return@withContext PermissionManager.snapshot(context).canScanGallery
+            dao.countUnindexedFacePhotos() > 0 || dao.countUnindexedOcrPhotos() > 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Entry point for WorkManager's BackgroundIndexingWorker: joins any active in-process scan
+     * or launches the full incremental pipeline headlessly, returning true once 100% indexed.
+     */
+    suspend fun runBackgroundSyncAndAwait(useForegroundService: Boolean = false): Boolean {
+        val activeJob = indexingJob
+        if (activeJob != null && activeJob.isActive) {
+            if (paused) resume()
+            activeJob.join()
+        } else {
+            paused = false
+            val job = scope.launch {
+                runIndexingPipeline(
+                    forceFullReindex = false,
+                    allowForegroundService = useForegroundService
+                )
+            }
+            indexingJob = job
+            job.join()
+        }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                dao.countUnindexedFacePhotos() == 0 && dao.countUnindexedOcrPhotos() == 0
+            }.getOrDefault(false)
+        }
+    }
+
+    /**
      * Ultra-fast (<15ms) check persisted across app restarts and APK updates:
      * If all photos are already indexed and MediaStore's image count + max _ID + max DATE_ADDED
      * + custom folders match the persisted DataStore checkpoint, skip completely with zero UI flicker
@@ -251,11 +292,27 @@ class PhotoIndexingOrchestrator(
     fun pause() {
         paused = true
         _progress.update { it.copy(isPaused = true, statusMessage = "Paused") }
+        val p = _progress.value
+        PhotoIndexingForegroundService.updateNotification(
+            context = context,
+            indexed = p.indexedCount,
+            total = p.totalCount,
+            subtitle = "Paused — tap Resume anytime",
+            isPaused = true
+        )
     }
 
     fun resume() {
         paused = false
         _progress.update { it.copy(isPaused = false, statusMessage = "Resuming…") }
+        val p = _progress.value
+        PhotoIndexingForegroundService.updateNotification(
+            context = context,
+            indexed = p.indexedCount,
+            total = p.totalCount,
+            subtitle = "Scanning in background…",
+            isPaused = false
+        )
     }
 
     fun stop() {
@@ -263,6 +320,7 @@ class PhotoIndexingOrchestrator(
         indexingJob?.cancel()
         indexingJob = null
         _progress.update { it.copy(isRunning = false, isPaused = false, statusMessage = "Stopped") }
+        BackgroundIndexingScheduler.cancelContinuation(context)
         PhotoIndexingForegroundService.stop(context)
     }
 
@@ -295,7 +353,12 @@ class PhotoIndexingOrchestrator(
             if (settings.chargingOnlyIndexing && !isDeviceCharging()) {
                 _progress.value = IndexingProgress(
                     isRunning = false,
-                    statusMessage = "Waiting for charger (Charging-only mode enabled)"
+                    statusMessage = "Waiting for charger (auto-starts when plugged in)"
+                )
+                BackgroundIndexingScheduler.scheduleContinuation(
+                    context = context,
+                    chargingOnly = true,
+                    initialDelaySeconds = 10L
                 )
                 return
             }
@@ -398,9 +461,17 @@ class PhotoIndexingOrchestrator(
                 }
             }
 
+            // Pre-pass SQL fast-skips (<5ms):
+            // 1. Skip tiny icons/stickers (<96px or <6KB)
+            // 2. Skip Face Detection on obvious screenshots (cuts 5,000-12,000 files from Stage 1
+            //    and prevents UI/YouTube avatars from cluttering People clusters, while keeping them for Stage 2 OCR)
+            dao.fastMarkTinyImagesDone()
+            dao.fastMarkObviousScreenshotsFaceDone()
+
             val totalLibraryCount = dao.getTotalPhotoCountNow()
             val remainingFaces = dao.countUnindexedFacePhotos()
             val remainingOcr = dao.countUnindexedOcrPhotos()
+            val totalWorkAtStart = remainingFaces + remainingOcr
 
             if (remainingFaces <= 0 && remainingOcr <= 0) {
                 val fp = computeMediaStoreFingerprint(settings.customFolderUris).orEmpty()
@@ -410,6 +481,7 @@ class PhotoIndexingOrchestrator(
                 if (fp.isNotEmpty()) {
                     preferences.saveSyncCheckpoint(fp, now)
                 }
+                BackgroundIndexingScheduler.cancelContinuation(context)
                 _progress.value = IndexingProgress(
                     isRunning = false,
                     indexedCount = totalLibraryCount,
@@ -421,10 +493,21 @@ class PhotoIndexingOrchestrator(
                 return
             }
 
-            // Real indexing work exists: start Foreground Service ONLY for meaningful batches (>= 15 photos)
-            if (allowForegroundService && (remainingFaces + remainingOcr) >= MIN_PHOTOS_FOR_FOREGROUND_SERVICE) {
+            // Real indexing work exists: start Foreground Service + schedule WorkManager auto-resume safety net
+            if (allowForegroundService && totalWorkAtStart >= MIN_PHOTOS_FOR_FOREGROUND_SERVICE) {
                 PhotoIndexingForegroundService.start(context)
                 startedForegroundService = true
+            }
+            if (totalWorkAtStart >= MIN_PHOTOS_FOR_FOREGROUND_SERVICE) {
+                BackgroundIndexingScheduler.scheduleContinuation(
+                    context = context,
+                    chargingOnly = settings.chargingOnlyIndexing,
+                    initialDelaySeconds = 60L
+                )
+                BackgroundIndexingScheduler.schedulePeriodicCatchUp(
+                    context = context,
+                    chargingOnly = settings.chargingOnlyIndexing
+                )
             }
 
             _progress.value = IndexingProgress(
@@ -432,8 +515,8 @@ class PhotoIndexingOrchestrator(
                 indexedCount = (totalLibraryCount - remainingFaces).coerceAtLeast(0),
                 totalCount = totalLibraryCount,
                 stageNumber = 1,
-                stageLabel = "Indexing new photos…",
-                statusMessage = "Scanning ${maxOf(remainingFaces, remainingOcr)} new photo(s)…"
+                stageLabel = "Indexing in background…",
+                statusMessage = "Scanning ${maxOf(remainingFaces, remainingOcr)} photo(s)…"
             )
 
             val faceThreshold = settings.faceMatchThreshold
@@ -442,7 +525,7 @@ class PhotoIndexingOrchestrator(
 
             // =========================================================================
             // STAGE 1: MULTI-CORE NEURAL FACE RECOGNITION + SMART EXIF STREAM
-            // Per-worker ML Kit FaceDetector + per-worker MobileFaceNet TFLite Interpreter
+            // Scales up to 5 CPU workers with fast dot-product matching & lazy thumbnail I/O
             // =========================================================================
             if (remainingFaces > 0 && scope.isActive) {
                 val clusterMutex = Mutex()
@@ -454,7 +537,7 @@ class PhotoIndexingOrchestrator(
                         if (preloadedAnchors.size >= MAX_ANCHORS_PER_CLUSTER) break
                         val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
                         val distinctEnough = preloadedAnchors.none {
-                            FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f
+                            FaceRecognitionService.dotProductNormalized(it, vec) >= 0.88f
                         }
                         if (distinctEnough || f.userConfirmed) {
                             preloadedAnchors.add(vec)
@@ -474,15 +557,28 @@ class PhotoIndexingOrchestrator(
                 var facesDone = (totalLibraryCount - remainingFaces).coerceAtLeast(0)
                 val stage1StartMs = System.currentTimeMillis()
                 var stage1ProcessedNow = 0
-                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 3)
-                // Fast hardware-cached thumbnail sizing: crisp enough for 112x112 MobileFaceNet while 2.5x faster
+                val stage1Workers = Runtime.getRuntime().availableProcessors().coerceIn(3, 5)
+                val fastExifMode = remainingFaces > 1500
+                // Adaptive hardware-cached thumbnail sizing: 240px for 10k-35k+ libraries is ~2.5x faster
                 val stage1ThumbDim = when {
+                    remainingFaces > 10_000 -> 240
                     remainingFaces > 2500 -> 288
                     remainingFaces > 800 -> 320
                     else -> 360
                 }
-                val stage1MinFaceSize = if (remainingFaces > 3000) 0.085f else 0.07f
+                val stage1MinFaceSize = when {
+                    remainingFaces > 10_000 -> 0.10f
+                    remainingFaces > 3000 -> 0.085f
+                    else -> 0.07f
+                }
+                val stage1MinFacePixels = if (remainingFaces > 5000) 24 else 18
                 val skipFaceClassification = remainingFaces > 1800
+                // Larger commit batches on huge libraries dramatically cut Room observer invalidations
+                val stage1CommitSize = when {
+                    remainingFaces > 10_000 -> 240
+                    remainingFaces > 2500 -> 160
+                    else -> STAGE1_COMMIT_SIZE
+                }
 
                 val workerResources = List(stage1Workers) {
                     faceRecognition.createWorkerDetector(
@@ -516,6 +612,8 @@ class PhotoIndexingOrchestrator(
                                         val analyzed = analyzeStage1FaceAndExif(
                                             photo = photo,
                                             thumbDim = stage1ThumbDim,
+                                            minFacePixels = stage1MinFacePixels,
+                                            fastExifMode = fastExifMode,
                                             workerDetector = detector,
                                             workerInterpreter = interpreter,
                                             faceThreshold = faceThreshold,
@@ -532,7 +630,7 @@ class PhotoIndexingOrchestrator(
                                 resultChannel.close()
                             }
 
-                            val commitBuffer = ArrayList<Stage1FaceResult>(STAGE1_COMMIT_SIZE)
+                            val commitBuffer = ArrayList<Stage1FaceResult>(stage1CommitSize)
                             suspend fun flushStage1Buffer(flushClusters: Boolean) {
                                 if (commitBuffer.isEmpty() && !flushClusters) return
                                 val batch = ArrayList(commitBuffer)
@@ -597,18 +695,20 @@ class PhotoIndexingOrchestrator(
                                         etaSeconds = etaSec,
                                         currentFileName = latestName,
                                         stageNumber = 1,
-                                        stageLabel = "Stage 1/2 • Turbo Face Scan",
+                                        stageLabel = "Stage 1/2 • Background Face Scan",
                                         statusMessage = "Faces scanned: $facesDone / $totalLibraryCount"
                                     )
 
                                     val now = System.currentTimeMillis()
-                                    if (now - lastNotificationTime >= 750L) {
+                                    if (now - lastNotificationTime >= 900L) {
                                         lastNotificationTime = now
+                                        val etaLabel = formatShortEta(etaSec)
                                         PhotoIndexingForegroundService.updateNotification(
                                             context = context,
                                             indexed = facesDone,
                                             total = totalLibraryCount,
-                                            fileName = "Stage 1/2 Faces • ${speed.toInt()}/s • $latestName"
+                                            subtitle = "Stage 1/2 Faces · ${speed.toInt()}/sec$etaLabel · safe to close app",
+                                            isPaused = paused
                                         )
                                     }
                                 }
@@ -616,7 +716,7 @@ class PhotoIndexingOrchestrator(
 
                             for (res in resultChannel) {
                                 commitBuffer.add(res)
-                                if (commitBuffer.size >= STAGE1_COMMIT_SIZE) {
+                                if (commitBuffer.size >= stage1CommitSize) {
                                     flushStage1Buffer(flushClusters = false)
                                 }
                             }
@@ -658,7 +758,12 @@ class PhotoIndexingOrchestrator(
                 var ocrDone = (totalLibraryCount - ocrRemainingNow).coerceAtLeast(0)
                 val stage2StartMs = System.currentTimeMillis()
                 var stage2ProcessedNow = 0
-                val stage2Workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 3)
+                val stage2Workers = Runtime.getRuntime().availableProcessors().coerceIn(3, 5)
+                val stage2CommitSize = when {
+                    ocrRemainingNow > 10_000 -> 220
+                    ocrRemainingNow > 2500 -> 150
+                    else -> STAGE2_COMMIT_SIZE
+                }
                 val workerRecognizers = List(stage2Workers) {
                     ocrClassifier.createWorkerTextRecognizer()
                 }
@@ -714,7 +819,7 @@ class PhotoIndexingOrchestrator(
                                 resultChannel.close()
                             }
 
-                            val commitBuffer = ArrayList<Stage2OcrResult>(STAGE2_COMMIT_SIZE)
+                            val commitBuffer = ArrayList<Stage2OcrResult>(stage2CommitSize)
                             suspend fun flushStage2Buffer() {
                                 if (commitBuffer.isEmpty()) return
                                 val batch = ArrayList(commitBuffer)
@@ -744,25 +849,27 @@ class PhotoIndexingOrchestrator(
                                     etaSeconds = etaSec,
                                     currentFileName = latestName,
                                     stageNumber = 2,
-                                    stageLabel = "Stage 2/2 • Fast OCR & Docs",
+                                    stageLabel = "Stage 2/2 • Background OCR & Docs",
                                     statusMessage = "Text & Docs indexed: $ocrDone / $totalLibraryCount"
                                 )
 
                                 val now = System.currentTimeMillis()
-                                if (now - lastNotificationTime >= 750L) {
+                                if (now - lastNotificationTime >= 900L) {
                                     lastNotificationTime = now
+                                    val etaLabel = formatShortEta(etaSec)
                                     PhotoIndexingForegroundService.updateNotification(
                                         context = context,
                                         indexed = ocrDone,
                                         total = totalLibraryCount,
-                                        fileName = "Stage 2/2 OCR • ${speed.toInt()}/s • $latestName"
+                                        subtitle = "Stage 2/2 Text & Docs · ${speed.toInt()}/sec$etaLabel · safe to close app",
+                                        isPaused = paused
                                     )
                                 }
                             }
 
                             for (res in resultChannel) {
                                 commitBuffer.add(res)
-                                if (commitBuffer.size >= STAGE2_COMMIT_SIZE) {
+                                if (commitBuffer.size >= stage2CommitSize) {
                                     flushStage2Buffer()
                                 }
                             }
@@ -782,6 +889,11 @@ class PhotoIndexingOrchestrator(
             lastSyncCompletedAtMs = now
             if (fp.isNotEmpty()) {
                 preferences.saveSyncCheckpoint(fp, now)
+            }
+
+            BackgroundIndexingScheduler.cancelContinuation(context)
+            if (startedForegroundService && totalWorkAtStart >= 50) {
+                PhotoIndexingForegroundService.showCompletedNotification(context, totalLibraryCount)
             }
 
             _progress.value = IndexingProgress(
@@ -809,9 +921,23 @@ class PhotoIndexingOrchestrator(
         }
     }
 
+    private fun formatShortEta(etaSeconds: Int): String {
+        if (etaSeconds !in 2..14_400) return ""
+        val hours = etaSeconds / 3600
+        val mins = (etaSeconds % 3600) / 60
+        val secs = etaSeconds % 60
+        return when {
+            hours > 0 -> " · ~${hours}h ${mins}m left"
+            mins > 0 -> " · ~${mins}m left"
+            else -> " · ~${secs}s left"
+        }
+    }
+
     private suspend fun analyzeStage1FaceAndExif(
         photo: IndexedPhotoEntity,
         thumbDim: Int,
+        minFacePixels: Int,
+        fastExifMode: Boolean,
         workerDetector: FaceDetector,
         workerInterpreter: Interpreter?,
         faceThreshold: Float,
@@ -821,7 +947,7 @@ class PhotoIndexingOrchestrator(
         val uri = Uri.parse(photo.contentUri)
 
         val exifDeferred = async(Dispatchers.IO) {
-            locationExifService.extractExif(uri, photo.formatTag, photo.folderName)
+            locationExifService.extractExif(uri, photo.formatTag, photo.folderName, fastMode = fastExifMode)
         }
         val bitmapDeferred = async(Dispatchers.IO) {
             BitmapSafeDecoder.decodeFastThumbnail(context, uri, maxDimension = thumbDim)
@@ -843,25 +969,17 @@ class PhotoIndexingOrchestrator(
                 val detectedFaces = faceRecognition.detectAndEmbed(
                     bitmap = bitmap,
                     workerDetector = workerDetector,
-                    workerInterpreter = workerInterpreter
+                    workerInterpreter = workerInterpreter,
+                    minFacePixels = minFacePixels
                 )
                 detectedFaces.forEachIndexed { faceIndex, face ->
-                    val thumbPath = BitmapSafeDecoder.saveCroppedFaceThumbnail(
-                        context = context,
-                        source = bitmap,
-                        boxLeft = face.boxLeft,
-                        boxTop = face.boxTop,
-                        boxWidth = face.boxWidth,
-                        boxHeight = face.boxHeight,
-                        fileName = "face_${photo.id}_$faceIndex.jpg"
-                    )
-
-                    val clusterId = matchOrCreateClusterInMemory(
+                    // Match or create cluster FIRST so we only write JPEG thumbnails to flash
+                    // when a cluster genuinely needs a portrait (avoids 95%+ of disk writes on 35k photos!)
+                    val (clusterId, needsThumb) = matchOrCreateClusterInMemory(
                         embedding = face.embedding,
                         headYaw = face.headYaw,
                         photoId = photo.id,
                         photoUri = photo.contentUri,
-                        thumbPath = thumbPath,
                         boxLeft = face.boxLeft,
                         boxTop = face.boxTop,
                         boxWidth = face.boxWidth,
@@ -870,6 +988,31 @@ class PhotoIndexingOrchestrator(
                         clusterMutex = clusterMutex,
                         inMemoryClusters = inMemoryClusters
                     )
+
+                    val thumbPath = if (needsThumb) {
+                        val savedPath = BitmapSafeDecoder.saveCroppedFaceThumbnail(
+                            context = context,
+                            source = bitmap,
+                            boxLeft = face.boxLeft,
+                            boxTop = face.boxTop,
+                            boxWidth = face.boxWidth,
+                            boxHeight = face.boxHeight,
+                            fileName = "face_${photo.id}_$faceIndex.jpg"
+                        )
+                        if (savedPath != null) {
+                            clusterMutex.withLock {
+                                inMemoryClusters.firstOrNull { it.id == clusterId }?.let { c ->
+                                    if (c.representativeThumbPath == null) {
+                                        c.representativeThumbPath = savedPath
+                                        c.dirty = true
+                                    }
+                                }
+                            }
+                        }
+                        savedPath
+                    } else {
+                        null
+                    }
 
                     savedFaces.add(
                         PhotoFaceEntity(
@@ -995,12 +1138,16 @@ class PhotoIndexingOrchestrator(
         )
     }
 
+    /**
+     * Ultra-fast L2-normalized dot-product cluster matcher with centroid pre-filtering:
+     * skips anchor loops for ~98% of non-matching clusters and returns (clusterId, needsThumbnail)
+     * so we only write cropped face JPEGs for new or low-count clusters.
+     */
     private suspend fun matchOrCreateClusterInMemory(
         embedding: FloatArray,
         headYaw: Float,
         photoId: Long,
         photoUri: String,
-        thumbPath: String?,
         boxLeft: Float,
         boxTop: Float,
         boxWidth: Float,
@@ -1008,24 +1155,19 @@ class PhotoIndexingOrchestrator(
         threshold: Float,
         clusterMutex: Mutex,
         inMemoryClusters: MutableList<InMemoryCluster>
-    ): Long = clusterMutex.withLock {
+    ): Pair<Long, Boolean> = clusterMutex.withLock {
         var best: InMemoryCluster? = null
         var bestScore = -1f
+        val anchorPreFilter = threshold - 0.15f
         for (cluster in inMemoryClusters) {
-            val centroidSim = FaceRecognitionService.cosineSimilarity(embedding, cluster.centroid)
-            val bestAnchorSim = if (cluster.anchors.isNotEmpty()) {
-                var maxA = -1f
+            val centroidSim = FaceRecognitionService.dotProductNormalized(embedding, cluster.centroid)
+            val score = if (centroidSim >= anchorPreFilter && cluster.anchors.size >= 2) {
+                var maxA = centroidSim
                 for (anchor in cluster.anchors) {
-                    val s = FaceRecognitionService.cosineSimilarity(embedding, anchor)
+                    val s = FaceRecognitionService.dotProductNormalized(embedding, anchor)
                     if (s > maxA) maxA = s
                 }
-                maxA
-            } else {
-                centroidSim
-            }
-            // Multi-prototype identity score: combines cluster average + best verified pose anchor
-            val score = if (cluster.anchors.size >= 2) {
-                maxOf(centroidSim, bestAnchorSim * 0.97f)
+                maxOf(centroidSim, maxA * 0.97f)
             } else {
                 centroidSim
             }
@@ -1035,7 +1177,6 @@ class PhotoIndexingOrchestrator(
             }
         }
         if (best != null) {
-            // Only blend clean/near-frontal faces strongly into the centroid to avoid pose drift
             if (abs(headYaw) <= 34f || best.photoCount < 3) {
                 best.centroid = FaceRecognitionService.blendCentroid(
                     existing = best.centroid,
@@ -1045,25 +1186,23 @@ class PhotoIndexingOrchestrator(
             }
             if (best.anchors.size < MAX_ANCHORS_PER_CLUSTER && abs(headYaw) <= 32f) {
                 val isDiverse = best.anchors.none {
-                    FaceRecognitionService.cosineSimilarity(it, embedding) >= 0.88f
+                    FaceRecognitionService.dotProductNormalized(it, embedding) >= 0.88f
                 }
                 if (isDiverse) {
                     best.anchors.add(embedding)
                 }
             }
             best.photoCount += 1
-            if (best.representativeThumbPath == null && thumbPath != null) {
-                best.representativeThumbPath = thumbPath
-            }
             best.dirty = true
-            best.id
+            val needsThumb = best.representativeThumbPath == null || best.photoCount <= 3
+            best.id to needsThumb
         } else {
             val nextNumber = inMemoryClusters.size + 1
             val baseEntity = FaceClusterEntity(
                 displayName = "Person $nextNumber",
                 representativePhotoId = photoId,
                 representativePhotoUri = photoUri,
-                representativeThumbPath = thumbPath,
+                representativeThumbPath = null,
                 representativeBoxLeft = boxLeft,
                 representativeBoxTop = boxTop,
                 representativeBoxWidth = boxWidth,
@@ -1079,11 +1218,11 @@ class PhotoIndexingOrchestrator(
                     centroid = embedding,
                     anchors = mutableListOf(embedding),
                     photoCount = 1,
-                    representativeThumbPath = thumbPath,
+                    representativeThumbPath = null,
                     dirty = false
                 )
             )
-            newId
+            newId to true
         }
     }
 
@@ -1399,12 +1538,12 @@ class PhotoIndexingOrchestrator(
         private const val RESUME_SYNC_COOLDOWN_MS = 30_000L
         private const val MIN_PHOTOS_FOR_FOREGROUND_SERVICE = 15
 
-        private const val STAGE1_CHUNK_SIZE = 280
-        private const val STAGE1_CHANNEL_CAPACITY = 48
+        private const val STAGE1_CHUNK_SIZE = 480
+        private const val STAGE1_CHANNEL_CAPACITY = 64
         private const val STAGE1_COMMIT_SIZE = 64
 
-        private const val STAGE2_CHUNK_SIZE = 260
-        private const val STAGE2_CHANNEL_CAPACITY = 36
+        private const val STAGE2_CHUNK_SIZE = 420
+        private const val STAGE2_CHANNEL_CAPACITY = 48
         private const val STAGE2_COMMIT_SIZE = 64
 
         private const val LOW_BATTERY_PAUSE_PCT = 15

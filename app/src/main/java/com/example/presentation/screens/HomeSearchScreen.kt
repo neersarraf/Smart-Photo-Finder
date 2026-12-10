@@ -312,6 +312,12 @@ fun HomeSearchScreen(
         onRefreshPermissions()
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        onRefreshPermissions()
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 50)
     ) { uris ->
@@ -980,6 +986,10 @@ fun HomeSearchScreen(
             progress = indexingProgress,
             onPause = onPauseIndexing,
             onResume = onResumeIndexing,
+            hasNotificationPermission = permissions.hasNotifications,
+            onRequestNotificationPermission = PermissionManager.notificationPermissionIfNeeded()?.let { perm ->
+                { notificationPermissionLauncher.launch(perm) }
+            },
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
         )
 
