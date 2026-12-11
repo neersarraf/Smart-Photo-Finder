@@ -139,7 +139,12 @@ data class FaceClusterEntity(
         return id == other.id &&
             displayName == other.displayName &&
             contactId == other.contactId &&
+            representativePhotoUri == other.representativePhotoUri &&
             representativeThumbPath == other.representativeThumbPath &&
+            representativeBoxLeft == other.representativeBoxLeft &&
+            representativeBoxTop == other.representativeBoxTop &&
+            representativeBoxWidth == other.representativeBoxWidth &&
+            representativeBoxHeight == other.representativeBoxHeight &&
             photoCount == other.photoCount &&
             isPinned == other.isPinned &&
             isHidden == other.isHidden
@@ -217,6 +222,10 @@ data class FaceWithPhotoMetaRow(
     val photoUri: String,
     val clusterId: Long?,
     val faceThumbPath: String?,
+    val boxLeft: Float = 0f,
+    val boxTop: Float = 0f,
+    val boxWidth: Float = 1f,
+    val boxHeight: Float = 1f,
     @ColumnInfo(typeAffinity = ColumnInfo.BLOB)
     val embeddingBlob: ByteArray,
     val headYaw: Float = 0f,

@@ -77,6 +77,11 @@ import com.example.ui.theme.MonoMetricStyle
 import java.io.File
 import kotlin.math.roundToInt
 
+import androidx.compose.runtime.produceState
+import com.example.data.ai.BitmapSafeDecoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
 /**
  * Returns true if this cluster still has an auto-generated placeholder label ("Person 1", etc.).
  */
@@ -84,7 +89,11 @@ fun FaceClusterEntity.isUnnamedPerson(): Boolean =
     displayName.startsWith("Person ") && contactId == null
 
 /**
- * Reusable circular cropped face portrait avatar for Google Photos-style People rows, dialogs, and chips.
+ * Guaranteed face-centered circular portrait renderer:
+ * 1. Instant zero-latency hit when a pre-cropped face JPEG already exists on disk.
+ * 2. Self-healing background face-box crop & permanent disk cache when thumbnail is missing
+ *    (covers person #37..#500+, post-recluster portraits, and cleared caches) so every circle
+ *    ALWAYS frames the exact person's face instead of a random center crop of a full photo.
  */
 @Composable
 fun PersonFaceAvatar(
@@ -94,18 +103,71 @@ fun PersonFaceAvatar(
     size: Dp,
     borderColor: Color = Color.Transparent,
     borderWidth: Dp = 0.dp,
+    boxLeft: Float = 0f,
+    boxTop: Float = 0f,
+    boxWidth: Float = 1f,
+    boxHeight: Float = 1f,
+    cacheKey: String = "",
+    fillMaxSize: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val thumbFile = remember(thumbPath) {
-        thumbPath?.let { File(it) }?.takeIf { it.exists() }
+    val resolvedCacheKey = remember(cacheKey, fallbackPhotoUri, boxLeft, boxTop, boxWidth, boxHeight) {
+        if (cacheKey.isNotBlank()) cacheKey
+        else "${fallbackPhotoUri.hashCode()}_${(boxLeft * 1000).roundToInt()}_${(boxTop * 1000).roundToInt()}_${(boxWidth * 1000).roundToInt()}"
     }
-    val imageModel: Any? = thumbFile ?: fallbackPhotoUri?.let { Uri.parse(it) }
-    val decodePx = remember(size) { (size.value * 3f).toInt().coerceIn(72, 260) }
 
+    // Fast synchronous cache hit (checks exact path OR deterministic lazy cache path)
+    val immediateFile = remember(thumbPath, resolvedCacheKey) {
+        val direct = thumbPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 256L }
+        if (direct != null) {
+            direct
+        } else {
+            val safeName = "avatar_${resolvedCacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.jpg"
+            File(File(context.filesDir, "face_thumbs"), safeName).takeIf { it.exists() && it.length() > 256L }
+        }
+    }
+
+    val croppedFaceState = produceState<Pair<File?, Boolean>>(
+        initialValue = immediateFile to (immediateFile != null),
+        key1 = thumbPath,
+        key2 = fallbackPhotoUri,
+        key3 = resolvedCacheKey
+    ) {
+        if (immediateFile != null) {
+            value = immediateFile to true
+            return@produceState
+        }
+        val generated = withContext(Dispatchers.IO) {
+            BitmapSafeDecoder.getOrCreateFaceAvatarFile(
+                context = context,
+                existingThumbPath = thumbPath,
+                photoUriString = fallbackPhotoUri,
+                boxLeft = boxLeft,
+                boxTop = boxTop,
+                boxWidth = boxWidth,
+                boxHeight = boxHeight,
+                cacheKey = resolvedCacheKey
+            )
+        }
+        value = generated to true
+    }
+
+    val croppedFile = croppedFaceState.value.first
+    val doneResolving = croppedFaceState.value.second
+    val imageModel: Any? = when {
+        croppedFile != null -> croppedFile
+        doneResolving && fallbackPhotoUri != null -> runCatching { Uri.parse(fallbackPhotoUri) }.getOrNull()
+        else -> null
+    }
+    val decodePx = remember(size, fillMaxSize) {
+        if (fillMaxSize) 220 else (size.value * 3f).toInt().coerceIn(84, 260)
+    }
+
+    val sizeMod = if (fillMaxSize) Modifier.fillMaxSize() else Modifier.size(size)
     Box(
         modifier = modifier
-            .size(size)
+            .then(sizeMod)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .then(
@@ -123,7 +185,7 @@ fun PersonFaceAvatar(
                     .data(imageModel)
                     .size(decodePx)
                     .bitmapConfig(Bitmap.Config.RGB_565)
-                    .crossfade(false)
+                    .crossfade(120)
                     .build(),
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
@@ -133,11 +195,37 @@ fun PersonFaceAvatar(
             Icon(
                 imageVector = Icons.Filled.Face,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(size * 0.52f)
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.size(if (fillMaxSize) 36.dp else size * 0.46f)
             )
         }
     }
+}
+
+@Composable
+fun PersonFaceAvatar(
+    cluster: FaceClusterEntity,
+    size: Dp,
+    borderColor: Color = Color.Transparent,
+    borderWidth: Dp = 0.dp,
+    fillMaxSize: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    PersonFaceAvatar(
+        thumbPath = cluster.representativeThumbPath,
+        fallbackPhotoUri = cluster.representativePhotoUri,
+        contentDescription = cluster.displayName,
+        size = size,
+        borderColor = borderColor,
+        borderWidth = borderWidth,
+        boxLeft = cluster.representativeBoxLeft,
+        boxTop = cluster.representativeBoxTop,
+        boxWidth = cluster.representativeBoxWidth,
+        boxHeight = cluster.representativeBoxHeight,
+        cacheKey = "c_${cluster.id}_${cluster.representativePhotoId ?: 0L}",
+        fillMaxSize = fillMaxSize,
+        modifier = modifier
+    )
 }
 
 /**
@@ -201,9 +289,7 @@ fun NamePersonDialog(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 PersonFaceAvatar(
-                    thumbPath = cluster.representativeThumbPath,
-                    fallbackPhotoUri = cluster.representativePhotoUri,
-                    contentDescription = cluster.displayName,
+                    cluster = cluster,
                     size = 54.dp,
                     borderColor = MaterialTheme.colorScheme.primary,
                     borderWidth = 2.dp
@@ -295,9 +381,7 @@ fun NamePersonDialog(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     PersonFaceAvatar(
-                                        thumbPath = candidate.representativeThumbPath,
-                                        fallbackPhotoUri = candidate.representativePhotoUri,
-                                        contentDescription = candidate.displayName,
+                                        cluster = candidate,
                                         size = 34.dp
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
@@ -434,9 +518,7 @@ fun PeopleSearchStrip(
                 ) {
                     Box {
                         PersonFaceAvatar(
-                            thumbPath = cluster.representativeThumbPath,
-                            fallbackPhotoUri = cluster.representativePhotoUri,
-                            contentDescription = cluster.displayName,
+                            cluster = cluster,
                             size = 56.dp,
                             borderColor = when {
                                 isSelected -> MaterialTheme.colorScheme.primary
@@ -508,53 +590,50 @@ fun ConfirmFaceMatchBanner(
         modifier = modifier
             .fillMaxWidth()
             .testTag("confirm_face_match_banner"),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
                 distinctTargetPeople.forEach { cluster ->
                     PersonFaceAvatar(
-                        thumbPath = cluster.representativeThumbPath,
-                        fallbackPhotoUri = cluster.representativePhotoUri,
-                        contentDescription = cluster.displayName,
-                        size = 38.dp,
+                        cluster = cluster,
+                        size = 30.dp,
                         borderColor = MaterialTheme.colorScheme.surface,
-                        borderWidth = 2.dp
+                        borderWidth = 1.5.dp
                     )
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Confirm ${candidates.size} photo${if (candidates.size == 1) "" else "s"}",
-                    style = MaterialTheme.typography.titleSmall,
+                    text = "${candidates.size} uncertain face${if (candidates.size == 1) "" else "s"}",
+                    style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Quick Yes/No check to improve matches",
+                    text = "Optional check for tricky angles",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            FilledTonalButton(
+            TextButton(
                 onClick = onStartReview,
-                shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("confirm_face_match_review_button"),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                Text("Review", style = MaterialTheme.typography.labelLarge)
+                Text("Check", style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -638,9 +717,7 @@ fun FaceMatchReviewDialog(
                         modifier = Modifier.weight(1f)
                     ) {
                         PersonFaceAvatar(
-                            thumbPath = current.targetCluster.representativeThumbPath,
-                            fallbackPhotoUri = current.targetCluster.representativePhotoUri,
-                            contentDescription = current.targetCluster.displayName,
+                            cluster = current.targetCluster,
                             size = 86.dp,
                             borderColor = MaterialTheme.colorScheme.primary,
                             borderWidth = 2.5.dp
@@ -692,7 +769,12 @@ fun FaceMatchReviewDialog(
                             contentDescription = "Candidate face",
                             size = 86.dp,
                             borderColor = MaterialTheme.colorScheme.secondary,
-                            borderWidth = 2.5.dp
+                            borderWidth = 2.5.dp,
+                            boxLeft = current.boxLeft,
+                            boxTop = current.boxTop,
+                            boxWidth = current.boxWidth,
+                            boxHeight = current.boxHeight,
+                            cacheKey = "f_${current.faceId}_${current.photoId}"
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(

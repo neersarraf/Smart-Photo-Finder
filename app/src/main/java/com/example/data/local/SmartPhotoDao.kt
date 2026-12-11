@@ -341,6 +341,7 @@ interface SmartPhotoDao {
         """
         SELECT f.id AS faceId, f.photoId AS photoId, p.contentUri AS photoUri,
                f.clusterId AS clusterId, f.faceThumbPath AS faceThumbPath,
+               f.boxLeft AS boxLeft, f.boxTop AS boxTop, f.boxWidth AS boxWidth, f.boxHeight AS boxHeight,
                f.embeddingBlob AS embeddingBlob, f.headYaw AS headYaw,
                f.userConfirmed AS userConfirmed
         FROM photo_faces f
@@ -390,7 +391,7 @@ interface SmartPhotoDao {
         UPDATE face_clusters
         SET centroidBlob = :centroidBlob,
             photoCount = :photoCount,
-            representativeThumbPath = COALESCE(representativeThumbPath, :representativeThumbPath)
+            representativeThumbPath = COALESCE(:representativeThumbPath, representativeThumbPath)
         WHERE id = :clusterId
         """
     )

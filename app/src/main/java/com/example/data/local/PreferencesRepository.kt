@@ -59,11 +59,12 @@ class PreferencesRepository(private val context: Context) {
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
         val savedThreshold = prefs[Keys.FACE_THRESHOLD]
         val savedClusterVer = prefs[Keys.FACE_CLUSTERING_VERSION] ?: 0
-        // Calibrate MobileFaceNet threshold to 0.68f (zero stranger mixing + high same-person recall)
+        // Calibrate MobileFaceNet threshold to 0.60f (auto-groups clear matches across poses/lighting
+        // while anti-chaining centroid floor + same-photo guard keep unrelated people strictly separate)
         val effectiveThreshold = when {
-            savedThreshold == null -> 0.68f
-            savedClusterVer < 4 && (savedThreshold <= 0.65f || savedThreshold == 0.72f) -> 0.68f
-            else -> savedThreshold.coerceIn(0.58f, 0.86f)
+            savedThreshold == null -> 0.60f
+            savedClusterVer < 5 && (savedThreshold >= 0.67f || savedThreshold <= 0.57f) -> 0.60f
+            else -> savedThreshold.coerceIn(0.54f, 0.86f)
         }
         AppSettings(
             faceMatchThreshold = effectiveThreshold,
@@ -121,7 +122,7 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setFaceMatchThreshold(threshold: Float) {
         runCatching {
-            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.58f, 0.88f) }
+            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.54f, 0.86f) }
         }
     }
 

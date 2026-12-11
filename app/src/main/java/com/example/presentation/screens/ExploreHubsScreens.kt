@@ -107,6 +107,7 @@ import com.example.presentation.components.ConfirmFaceMatchBanner
 import com.example.presentation.components.ContactPickerDialog
 import com.example.presentation.components.FaceMatchReviewDialog
 import com.example.presentation.components.NamePersonDialog
+import com.example.presentation.components.PersonFaceAvatar
 import com.example.presentation.components.isUnnamedPerson
 import com.example.presentation.components.categoryAccentColor
 import com.example.presentation.components.categoryIcon
@@ -153,6 +154,7 @@ fun PeopleScreen(
     val haptic = LocalHapticFeedback.current
     var searchPeopleQuery by remember { mutableStateOf("") }
     var peopleTabFilter by remember { mutableStateOf(PeopleTabFilter.ALL) }
+    var showSinglePhotoFaces by remember { mutableStateOf(false) }
     var multiSelectMode by remember { mutableStateOf(false) }
     var pickExcludeMode by remember { mutableStateOf(false) }
     var includedClusterIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -180,15 +182,36 @@ fun PeopleScreen(
         }
     }
 
-    val activeClusters = remember(clusters) { clusters.filter { !it.isHidden } }
+    val allActiveClusters = remember(clusters) { clusters.filter { !it.isHidden } }
+    val recurringActiveClusters = remember(allActiveClusters) {
+        allActiveClusters.filter { it.photoCount >= 2 || !it.isUnnamedPerson() || it.isPinned }
+    }
+    val singlePhotoNoiseCount = remember(allActiveClusters, recurringActiveClusters) {
+        (allActiveClusters.size - recurringActiveClusters.size).coerceAtLeast(0)
+    }
+    // Always fall back to showing all faces if the gallery only has 1-photo detections so far
+    val effectiveShowSingle = showSinglePhotoFaces || recurringActiveClusters.isEmpty()
+    val activeClusters = if (effectiveShowSingle) allActiveClusters else recurringActiveClusters
     val hiddenCount = remember(clusters) { clusters.count { it.isHidden } }
     val namedCount = remember(activeClusters) { activeClusters.count { !it.isUnnamedPerson() } }
     val unnamedCount = remember(activeClusters) { activeClusters.count { it.isUnnamedPerson() } }
 
-    val visibleClusters = remember(clusters, searchPeopleQuery, showHiddenClusters, peopleTabFilter) {
+    val visibleClusters = remember(
+        clusters,
+        searchPeopleQuery,
+        showHiddenClusters,
+        peopleTabFilter,
+        effectiveShowSingle
+    ) {
         val q = searchPeopleQuery.trim().lowercase()
         clusters.filter { cluster ->
             val hiddenOk = if (showHiddenClusters) cluster.isHidden else !cluster.isHidden
+            val noiseOk = showHiddenClusters ||
+                effectiveShowSingle ||
+                q.isNotEmpty() ||
+                cluster.photoCount >= 2 ||
+                !cluster.isUnnamedPerson() ||
+                cluster.isPinned
             val tabOk = if (showHiddenClusters) {
                 true
             } else {
@@ -201,7 +224,7 @@ fun PeopleScreen(
             val queryOk = q.isEmpty() ||
                 cluster.displayName.lowercase().contains(q) ||
                 cluster.contactName?.lowercase()?.contains(q) == true
-            hiddenOk && tabOk && queryOk
+            hiddenOk && noiseOk && tabOk && queryOk
         }
     }
     val hasSelection = includedClusterIds.isNotEmpty() || excludedClusterIds.isNotEmpty()
@@ -266,11 +289,18 @@ fun PeopleScreen(
                                     }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(12.dp),
+                                    modifier = Modifier.padding(10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Text(target.displayName, style = MaterialTheme.typography.titleMedium)
+                                    PersonFaceAvatar(cluster = target, size = 36.dp)
+                                    Text(
+                                        target.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                     Text(
                                         "${target.photoCount} photos",
                                         style = MonoMetricStyle,
@@ -538,6 +568,24 @@ fun PeopleScreen(
                                 label = { Text("Unnamed ($unnamedCount)") },
                                 modifier = Modifier.testTag("people_tab_unnamed")
                             )
+                        }
+                        if (singlePhotoNoiseCount > 0 && recurringActiveClusters.isNotEmpty()) {
+                            item {
+                                FilterChip(
+                                    selected = showSinglePhotoFaces,
+                                    onClick = { showSinglePhotoFaces = !showSinglePhotoFaces },
+                                    shape = RoundedCornerShape(999.dp),
+                                    border = null,
+                                    colors = subtleChipColors,
+                                    label = {
+                                        Text(
+                                            if (showSinglePhotoFaces) "Showing 1-photo ($singlePhotoNoiseCount)"
+                                            else "+$singlePhotoNoiseCount 1-photo"
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("people_toggle_single_photo_chip")
+                                )
+                            }
                         }
                     }
                 }
@@ -847,20 +895,11 @@ private fun SimilarPersonSuggestionCard(
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
                 listOf(suggestion.target, suggestion.source).forEach { c ->
-                    val thumb = c.representativeThumbPath?.let { File(it) }?.takeIf { it.exists() }
-                    val model: Any? = thumb ?: c.representativePhotoUri?.let { Uri.parse(it) }
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(model)
-                            .size(120)
-                            .bitmapConfig(Bitmap.Config.RGB_565)
-                            .build(),
-                        contentDescription = c.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .border(2.dp, MaterialTheme.colorScheme.secondary, CircleShape)
+                    PersonFaceAvatar(
+                        cluster = c,
+                        size = 40.dp,
+                        borderColor = MaterialTheme.colorScheme.secondary,
+                        borderWidth = 2.dp
                     )
                 }
             }
@@ -906,13 +945,8 @@ private fun PersonCircleItem(
     onTogglePin: () -> Unit,
     onToggleHide: () -> Unit
 ) {
-    val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
     val isUnnamed = cluster.displayName.startsWith("Person ") && cluster.contactId == null
-    val thumbFile = remember(cluster.representativeThumbPath) {
-        cluster.representativeThumbPath?.let { File(it) }?.takeIf { it.exists() }
-    }
-    val imageModel: Any? = thumbFile ?: cluster.representativePhotoUri?.let { Uri.parse(it) }
 
     val borderColor = when {
         isIncluded -> MaterialTheme.colorScheme.primary
@@ -934,42 +968,13 @@ private fun PersonCircleItem(
                 .fillMaxWidth()
                 .aspectRatio(1f)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .then(
-                        if (borderWidth > 0.dp) {
-                            Modifier.border(width = borderWidth, color = borderColor, shape = CircleShape)
-                        } else {
-                            Modifier
-                        }
-                    )
-            ) {
-                if (imageModel != null) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(imageModel)
-                            .size(220)
-                            .bitmapConfig(Bitmap.Config.RGB_565)
-                            .crossfade(false)
-                            .build(),
-                        contentDescription = cluster.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.Face,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(44.dp)
-                    )
-                }
-            }
+            PersonFaceAvatar(
+                cluster = cluster,
+                size = 96.dp,
+                borderColor = borderColor,
+                borderWidth = borderWidth,
+                fillMaxSize = true
+            )
 
             if (cluster.isPinned) {
                 Icon(

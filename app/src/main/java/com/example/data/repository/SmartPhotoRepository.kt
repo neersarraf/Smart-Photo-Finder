@@ -62,6 +62,10 @@ data class FaceMatchCandidate(
     val photoId: Long,
     val photoUri: String,
     val faceThumbPath: String?,
+    val boxLeft: Float = 0f,
+    val boxTop: Float = 0f,
+    val boxWidth: Float = 1f,
+    val boxHeight: Float = 1f,
     val currentClusterId: Long?,
     val targetCluster: FaceClusterEntity,
     val similarity: Float
@@ -107,7 +111,10 @@ class SmartPhotoRepository(
         )
     }
 
-    fun observeFilteredPhotos(criteria: PhotoFilterCriteria): Flow<List<IndexedPhotoEntity>> = flow {
+    fun observeFilteredPhotos(
+        criteria: PhotoFilterCriteria,
+        limit: Int? = null
+    ): Flow<List<IndexedPhotoEntity>> = flow {
         val ftsIds = if (criteria.searchQuery.isNotBlank()) {
             withContext(Dispatchers.IO) {
                 database.searchFtsPhotoIds(criteria.searchQuery)
@@ -115,7 +122,7 @@ class SmartPhotoRepository(
         } else {
             emptyList()
         }
-        emitAll(dao.observeFilteredPhotos(FilterQueryBuilder.buildPhotosQuery(criteria, ftsIds)))
+        emitAll(dao.observeFilteredPhotos(FilterQueryBuilder.buildPhotosQuery(criteria, ftsIds, limit)))
     }
 
     fun observeFilteredCount(criteria: PhotoFilterCriteria): Flow<Int> = flow {
@@ -317,9 +324,10 @@ class SmartPhotoRepository(
     }
 
     /**
-     * Silently auto-merges high-confidence (>=85%) matches without asking the user:
-     * 1) Pulls unnamed faces whose multi-prototype similarity to a named person is >= 0.85f
-     * 2) Merges duplicate unnamed clusters whose centroid similarity is >= 0.85f
+     * Automatically merges clear high-confidence (>=72%) matches without bothering the user:
+     * 1) Pulls unnamed faces whose multi-prototype similarity to a named person is >= 0.72f
+     *    (with hard centroid floor & same-photo must-not-link protection)
+     * 2) Merges duplicate unnamed clusters whose centroid similarity is >= 0.72f and never co-occur in a photo.
      * Always respects user rejections and never merges two differently named people.
      */
     suspend fun autoMergeHighConfidenceMatches(
@@ -341,10 +349,16 @@ class SmartPhotoRepository(
             .map { "${it.faceId}_${it.clusterId}" }
             .toHashSet()
 
+        val photosByCluster = HashMap<Long, HashSet<Long>>(allClusters.size * 2)
+        for (f in allFaces) {
+            val cid = f.clusterId ?: continue
+            photosByCluster.getOrPut(cid) { HashSet() }.add(f.photoId)
+        }
+
         val affectedClusterIds = mutableSetOf<Long>()
         var mergedFacesCount = 0
 
-        // Pass 1: Silently pull >=85% matching unnamed faces into named people
+        // Pass 1: Automatically pull >=72% matching unnamed faces into named people
         if (namedTargets.isNotEmpty() && allFaces.isNotEmpty()) {
             val facesByCluster = allFaces.groupBy { it.clusterId }
             val targetPrototypes = namedTargets.associate { cluster ->
@@ -353,7 +367,7 @@ class SmartPhotoRepository(
                 val clusterFaces = facesByCluster[cluster.id].orEmpty()
                     .sortedByDescending { if (it.userConfirmed) 2 else 1 }
                 for (f in clusterFaces) {
-                    if (anchors.size >= 9) break
+                    if (anchors.size >= 7) break
                     val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
                     if (f.userConfirmed || anchors.none { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f }) {
                         anchors.add(vec)
@@ -375,10 +389,12 @@ class SmartPhotoRepository(
                 for (target in namedTargets) {
                     if (face.clusterId == target.id) continue
                     if ("${face.faceId}_${target.id}" in rejectedPairs) continue
+                    // Same-photo must-not-link guard
+                    if (face.photoId in photosByCluster[target.id].orEmpty()) continue
+
                     val prototypes = targetPrototypes[target.id] ?: continue
-                    // Hard centroid floor: prototypes[0] is the cluster centroid
                     val centroidSim = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[0])
-                    if (centroidSim < autoMergeThreshold - 0.04f) continue
+                    if (centroidSim < autoMergeThreshold - 0.05f) continue
                     var maxSim = centroidSim
                     for (idx in 1 until prototypes.size) {
                         val s = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[idx])
@@ -391,6 +407,7 @@ class SmartPhotoRepository(
                 }
                 if (bestTargetId != null) {
                     dao.reassignSingleFace(face.faceId, bestTargetId)
+                    photosByCluster.getOrPut(bestTargetId) { HashSet() }.add(face.photoId)
                     affectedClusterIds.add(bestTargetId)
                     face.clusterId?.let { affectedClusterIds.add(it) }
                     mergedFacesCount++
@@ -398,7 +415,7 @@ class SmartPhotoRepository(
             }
         }
 
-        // Pass 2: Strictly non-transitive duplicate cluster merge at >=85% (never two differently named people)
+        // Pass 2: Strictly non-transitive duplicate cluster merge at >=72% with same-photo guard
         if (targetClusterId == null) {
             val freshClusters = dao.getAllFaceClusters()
                 .filter { !it.isHidden && it.photoCount > 0 }
@@ -411,6 +428,8 @@ class SmartPhotoRepository(
                 if (a.id in absorbed) continue
                 val vecA = vectors[a.id] ?: continue
                 val aNamed = !a.displayName.startsWith("Person ") || !a.contactName.isNullOrBlank()
+                val photosA = photosByCluster[a.id].orEmpty()
+
                 for (j in i + 1 until freshClusters.size) {
                     val b = freshClusters[j]
                     if (b.id in absorbed) continue
@@ -419,6 +438,9 @@ class SmartPhotoRepository(
                     val vecB = vectors[b.id] ?: continue
                     val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
                     if (sim >= autoMergeThreshold) {
+                        val photosB = photosByCluster[b.id].orEmpty()
+                        if (photosA.any { it in photosB }) continue
+
                         val (keepId, dropId) = when {
                             aNamed && !bNamed -> a.id to b.id
                             bNamed && !aNamed -> b.id to a.id
@@ -427,6 +449,7 @@ class SmartPhotoRepository(
                         dao.reassignFacesToCluster(dropId, keepId)
                         dao.deleteClusterById(dropId)
                         absorbed.add(dropId)
+                        photosByCluster.getOrPut(keepId) { HashSet() }.addAll(photosB)
                         affectedClusterIds.add(keepId)
                         mergedFacesCount++
                         if (dropId == a.id) break
@@ -446,17 +469,17 @@ class SmartPhotoRepository(
     }
 
     /**
-     * Computes strictly borderline face match candidates (below 85% auto-merge ceiling)
-     * for named people using multi-prototype neural similarity against unnamed clusters.
-     * High-confidence matches (>=85%) are silently auto-merged instead of prompting.
+     * Computes ONLY rare, genuinely uncertain edge-case face matches (e.g. heavy sunglasses,
+     * tough lighting, extreme angles in the narrow [threshold - 0.09, threshold) band).
+     * Clear matches (>= threshold) are handled automatically and NEVER spammed for confirmation.
      */
     suspend fun computeBorderlineMatchCandidates(
         targetClusterId: Long? = null,
-        maxCandidates: Int = 30
+        maxCandidates: Int = 12
     ): List<FaceMatchCandidate> = withContext(Dispatchers.Default) {
-        val threshold = preferences.settingsFlow.first().faceMatchThreshold
-        val minBorderline = (threshold - 0.14f).coerceIn(0.46f, 0.72f)
-        val maxBorderlineExclusive = AUTO_MERGE_HIGH_CONFIDENCE
+        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.56f, 0.84f)
+        val minBorderline = (threshold - 0.09f).coerceIn(0.49f, 0.62f)
+        val maxBorderlineExclusive = threshold
 
         val allClusters = dao.getAllFaceClusters().filter { !it.isHidden && it.photoCount > 0 }
         if (allClusters.isEmpty()) return@withContext emptyList()
@@ -473,6 +496,11 @@ class SmartPhotoRepository(
         if (allFaces.isEmpty()) return@withContext emptyList()
 
         val facesByCluster = allFaces.groupBy { it.clusterId }
+        val photosByCluster = HashMap<Long, HashSet<Long>>(allClusters.size * 2)
+        for (f in allFaces) {
+            val cid = f.clusterId ?: continue
+            photosByCluster.getOrPut(cid) { HashSet() }.add(f.photoId)
+        }
         val rejectedPairs = dao.getAllFaceRejections()
             .map { "${it.faceId}_${it.clusterId}" }
             .toHashSet()
@@ -483,7 +511,7 @@ class SmartPhotoRepository(
             val clusterFaces = facesByCluster[cluster.id].orEmpty()
                 .sortedByDescending { if (it.userConfirmed) 2 else 1 }
             for (f in clusterFaces) {
-                if (anchors.size >= 9) break
+                if (anchors.size >= 6) break
                 val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
                 if (f.userConfirmed || anchors.none { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f }) {
                     anchors.add(vec)
@@ -507,10 +535,15 @@ class SmartPhotoRepository(
             for (target in namedTargets) {
                 if (face.clusterId == target.id) continue
                 if ("${face.faceId}_${target.id}" in rejectedPairs) continue
+                if (face.photoId in photosByCluster[target.id].orEmpty()) continue
+
                 val prototypes = targetPrototypes[target.id] ?: continue
-                var maxProtoSim = -1f
-                for (proto in prototypes) {
-                    val s = FaceRecognitionService.cosineSimilarity(faceVec, proto)
+                val centroidSim = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[0])
+                if (centroidSim < minBorderline - 0.03f) continue
+
+                var maxProtoSim = centroidSim
+                for (idx in 1 until prototypes.size) {
+                    val s = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[idx])
                     if (s > maxProtoSim) maxProtoSim = s
                 }
                 if (maxProtoSim >= minBorderline && maxProtoSim < maxBorderlineExclusive && maxProtoSim > bestSim) {
@@ -526,6 +559,10 @@ class SmartPhotoRepository(
                         photoId = face.photoId,
                         photoUri = face.photoUri,
                         faceThumbPath = face.faceThumbPath,
+                        boxLeft = face.boxLeft,
+                        boxTop = face.boxTop,
+                        boxWidth = face.boxWidth,
+                        boxHeight = face.boxHeight,
                         currentClusterId = face.clusterId,
                         targetCluster = bestTarget,
                         similarity = bestSim
@@ -534,7 +571,20 @@ class SmartPhotoRepository(
             }
         }
 
-        matches.sortedByDescending { it.similarity }.take(maxCandidates)
+        // Cap per person to 4 so rare edge checks stay quick and never feel repetitive
+        val perPersonCounts = HashMap<Long, Int>()
+        matches
+            .sortedByDescending { it.similarity }
+            .filter { cand ->
+                val count = perPersonCounts[cand.targetCluster.id] ?: 0
+                if (count < 4) {
+                    perPersonCounts[cand.targetCluster.id] = count + 1
+                    true
+                } else {
+                    false
+                }
+            }
+            .take(maxCandidates)
     }
 
     /**
@@ -611,9 +661,9 @@ class SmartPhotoRepository(
     fun computeSimilarClusterSuggestions(
         clusters: List<FaceClusterEntity>,
         dismissedPairs: Set<String>,
-        minSimilarity: Float = 0.72f
+        minSimilarity: Float = 0.65f
     ): List<SimilarClusterSuggestion> {
-        val visible = clusters.filter { !it.isHidden && it.photoCount > 0 }.take(60)
+        val visible = clusters.filter { !it.isHidden && it.photoCount >= 2 }.take(50)
         if (visible.size < 2) return emptyList()
         val vectors = visible.associate { it.id to FaceRecognitionService.fromByteArray(it.centroidBlob) }
         val suggestions = mutableListOf<SimilarClusterSuggestion>()
@@ -626,7 +676,7 @@ class SmartPhotoRepository(
                 val vecA = vectors[a.id] ?: continue
                 val vecB = vectors[b.id] ?: continue
                 val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
-                // Strictly below 85% auto-merge ceiling; >=85% clusters merge silently without asking
+                // Only suggest genuinely borderline pairs below the 72% auto-merge ceiling
                 if (sim >= minSimilarity && sim < AUTO_MERGE_HIGH_CONFIDENCE) {
                     val aNamed = !a.displayName.startsWith("Person ")
                     val bNamed = !b.displayName.startsWith("Person ")
@@ -640,7 +690,7 @@ class SmartPhotoRepository(
                 }
             }
         }
-        return suggestions.sortedByDescending { it.similarity }.take(5)
+        return suggestions.sortedByDescending { it.similarity }.take(3)
     }
 
     suspend fun loadContacts(query: String = ""): List<DeviceContact> =
@@ -660,7 +710,7 @@ class SmartPhotoRepository(
         val primaryEmbedding = primaryFace.embedding
         val storedFaces = dao.getAllFaces()
         val photoBestScore = mutableMapOf<Long, Float>()
-        val matchFloor = maxOf(threshold - 0.04f, 0.66f)
+        val matchFloor = maxOf(threshold - 0.02f, 0.58f)
         for (face in storedFaces) {
             val storedVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
             val sim = FaceRecognitionService.cosineSimilarity(primaryEmbedding, storedVec)
@@ -750,7 +800,7 @@ class SmartPhotoRepository(
         )
 
     companion object {
-        const val AUTO_MERGE_HIGH_CONFIDENCE = 0.85f
+        const val AUTO_MERGE_HIGH_CONFIDENCE = 0.72f
 
         @Volatile
         private var INSTANCE: SmartPhotoRepository? = null

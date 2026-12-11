@@ -424,9 +424,7 @@ fun AdvancedFilterBottomSheet(
                                         },
                                         leadingIcon = {
                                             PersonFaceAvatar(
-                                                thumbPath = cluster.representativeThumbPath,
-                                                fallbackPhotoUri = cluster.representativePhotoUri,
-                                                contentDescription = cluster.displayName,
+                                                cluster = cluster,
                                                 size = 22.dp,
                                                 borderColor = when {
                                                     isIncluded -> MaterialTheme.colorScheme.primary

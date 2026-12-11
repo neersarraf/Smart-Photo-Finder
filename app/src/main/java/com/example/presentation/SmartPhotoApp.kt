@@ -134,6 +134,7 @@ private fun SmartPhotoLoadedContent(
     val draftCriteria by viewModel.draftCriteria.collectAsStateWithLifecycle()
     val draftMatchCount by viewModel.draftMatchCount.collectAsStateWithLifecycle()
     val filteredPhotos by viewModel.filteredPhotos.collectAsStateWithLifecycle()
+    val filteredMatchCount by viewModel.filteredMatchCount.collectAsStateWithLifecycle()
     val categoryCounts by viewModel.categoryCounts.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val places by viewModel.places.collectAsStateWithLifecycle()
@@ -344,6 +345,8 @@ private fun SmartPhotoLoadedContent(
                                     ?.takeIf { it.tagName != settings.dismissedUpdateTag }
                                 HomeSearchScreen(
                                     photos = filteredPhotos,
+                                    totalFilteredCount = filteredMatchCount,
+                                    onLoadMorePhotos = viewModel::loadMorePhotos,
                                     totalPhotoCount = totalPhotoCount,
                                     faceClusters = faceClusters,
                                     borderlineCandidates = borderlineCandidates,

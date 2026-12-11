@@ -109,6 +109,7 @@ import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.NamePersonDialog
 import com.example.presentation.components.PartialAccessBanner
 import com.example.presentation.components.PeopleSearchStrip
+import com.example.presentation.components.PersonFaceAvatar
 import com.example.presentation.components.UpdateAvailableBanner
 import com.example.presentation.components.categoryAccentColor
 import com.example.presentation.components.categoryIcon
@@ -255,7 +256,9 @@ fun HomeSearchScreen(
     onFindSimilarByPhotoId: (Long) -> Unit = {},
     onRemovePhotosFromPerson: (List<Long>, Long) -> Unit = { _, _ -> },
     onOpenCleanupMode: (String) -> Unit = {},
-    onShowMessage: (String) -> Unit = {}
+    onShowMessage: (String) -> Unit = {},
+    totalFilteredCount: Int = photos.size,
+    onLoadMorePhotos: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -269,6 +272,12 @@ fun HomeSearchScreen(
 
     val activeVisibleClusters = remember(faceClusters) {
         faceClusters.filter { !it.isHidden }
+    }
+    val homeStripClusters = remember(activeVisibleClusters) {
+        val recurring = activeVisibleClusters.filter {
+            it.photoCount >= 2 || !it.isUnnamedPerson() || it.isPinned
+        }
+        if (recurring.isNotEmpty()) recurring else activeVisibleClusters
     }
     val matchingPeopleSuggestions = remember(activeVisibleClusters, criteria.searchQuery) {
         val q = criteria.searchQuery.trim().lowercase()
@@ -812,20 +821,11 @@ fun HomeSearchScreen(
                         if (activePeople.isNotEmpty()) {
                             Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
                                 activePeople.take(3).forEach { person ->
-                                    val thumb = person.representativeThumbPath?.let { java.io.File(it) }?.takeIf { it.exists() }
-                                    val model: Any? = thumb ?: person.representativePhotoUri?.let { Uri.parse(it) }
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(model)
-                                            .size(96)
-                                            .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                                            .build(),
-                                        contentDescription = person.displayName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .border(1.5.dp, MaterialTheme.colorScheme.background, CircleShape)
+                                    PersonFaceAvatar(
+                                        cluster = person,
+                                        size = 34.dp,
+                                        borderColor = MaterialTheme.colorScheme.background,
+                                        borderWidth = 1.5.dp
                                     )
                                 }
                             }
@@ -858,7 +858,8 @@ fun HomeSearchScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             val subParts = buildList {
-                                add("${photos.size} photo${if (photos.size == 1) "" else "s"}")
+                                val displayedCount = maxOf(photos.size, totalFilteredCount)
+                                add("$displayedCount photo${if (displayedCount == 1) "" else "s"}")
                                 if (criteria.selectedClusterIds.size > 1) {
                                     add(if (criteria.peopleMatchAll) "Together" else "Any")
                                 }
@@ -933,7 +934,7 @@ fun HomeSearchScreen(
                         } else if (singlePerson != null && singlePersonCandidates.isNotEmpty()) {
                             item {
                                 FilterChip(
-                                    selected = true,
+                                    selected = false,
                                     onClick = { reviewClusterId = singlePerson.id },
                                     shape = RoundedCornerShape(999.dp),
                                     leadingIcon = {
@@ -943,7 +944,7 @@ fun HomeSearchScreen(
                                             modifier = Modifier.size(15.dp)
                                         )
                                     },
-                                    label = { Text("Review +${singlePersonCandidates.size}") },
+                                    label = { Text("Check ${singlePersonCandidates.size} uncertain") },
                                     modifier = Modifier.testTag("active_person_confirm_matches_chip")
                                 )
                             }
@@ -1080,6 +1081,23 @@ fun HomeSearchScreen(
                 }
             }
 
+            // Smooth windowed pagination: automatically loads next 600 photos as user approaches end
+            val shouldLoadMore by remember(gridState, photos.size, totalFilteredCount) {
+                derivedStateOf {
+                    val layoutInfo = gridState.layoutInfo
+                    val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                    val totalGridItems = layoutInfo.totalItemsCount
+                    totalGridItems > 0 &&
+                        lastVisible >= totalGridItems - 36 &&
+                        photos.size < totalFilteredCount
+                }
+            }
+            LaunchedEffect(shouldLoadMore) {
+                if (shouldLoadMore) {
+                    onLoadMorePhotos()
+                }
+            }
+
             BoxWithConstraints(modifier = Modifier.weight(1f)) {
                 val columns = when {
                     maxWidth >= 840.dp -> 5
@@ -1108,9 +1126,9 @@ fun HomeSearchScreen(
                                 clusters = if (matchingPeopleSuggestions.isNotEmpty()) {
                                     matchingPeopleSuggestions
                                 } else {
-                                    activeVisibleClusters.take(16)
+                                    homeStripClusters.take(16)
                                 },
-                                totalDistinctPeople = activeVisibleClusters.size,
+                                totalDistinctPeople = homeStripClusters.size,
                                 isSearchSuggestionMode = matchingPeopleSuggestions.isNotEmpty(),
                                 selectedClusterIds = criteria.selectedClusterIds,
                                 onSelectPerson = { onSelectPersonCluster(it.id) },
@@ -1131,7 +1149,7 @@ fun HomeSearchScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             val countText = if (criteria.hasAnyActiveFilters()) {
-                                "${photos.size} matching"
+                                "${maxOf(photos.size, totalFilteredCount)} matching"
                             } else {
                                 "$totalPhotoCount photos"
                             }

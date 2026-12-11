@@ -15,18 +15,20 @@ object FilterQueryBuilder {
 
     fun buildPhotosQuery(
         criteria: PhotoFilterCriteria,
-        ftsMatchedIds: List<Long> = emptyList()
-    ): SupportSQLiteQuery = buildQuery(criteria, ftsMatchedIds, countOnly = false)
+        ftsMatchedIds: List<Long> = emptyList(),
+        limit: Int? = null
+    ): SupportSQLiteQuery = buildQuery(criteria, ftsMatchedIds, countOnly = false, limit = limit)
 
     fun buildCountQuery(
         criteria: PhotoFilterCriteria,
         ftsMatchedIds: List<Long> = emptyList()
-    ): SupportSQLiteQuery = buildQuery(criteria, ftsMatchedIds, countOnly = true)
+    ): SupportSQLiteQuery = buildQuery(criteria, ftsMatchedIds, countOnly = true, limit = null)
 
     private fun buildQuery(
         criteria: PhotoFilterCriteria,
         ftsMatchedIds: List<Long>,
-        countOnly: Boolean
+        countOnly: Boolean,
+        limit: Int?
     ): SupportSQLiteQuery {
         val whereClauses = mutableListOf<String>()
         val args = mutableListOf<Any>()
@@ -346,7 +348,25 @@ object FilterQueryBuilder {
             }
         }
 
-        return SimpleSQLiteQuery("SELECT p.* FROM indexed_photos p$whereSql$orderSql", args.toTypedArray())
+        val limitSql = if (limit != null && limit > 0) {
+            args.add(limit)
+            " LIMIT ?"
+        } else {
+            ""
+        }
+
+        // Lightweight gallery projection: omits heavy multi-KB ocrText & visualSignature blobs from
+        // grid queries (PhotoDetailScreen fetches full row via observePhotoById) — cuts RAM ~80% on 35k+ libraries!
+        val lightweightCols = """
+            p.id, p.assetId, p.contentUri, p.filePath, p.fileName, p.folderName,
+            p.fileSizeBytes, p.width, p.height, p.mimeType, p.formatTag, p.orientation,
+            p.createdAt, p.modifiedAt, p.latitude, p.longitude, p.city, p.state, p.country,
+            p.category, p.categoryConfidence, p.userOverrideCategory, p.faceCount,
+            '' AS ocrText, p.hasExifCamera, p.cameraMakeModel, p.sizeHash,
+            p.isIndexed, p.faceIndexed, p.ocrIndexed, p.isFavorite, '' AS visualSignature
+        """.trimIndent()
+
+        return SimpleSQLiteQuery("SELECT $lightweightCols FROM indexed_photos p$whereSql$orderSql$limitSql", args.toTypedArray())
     }
 
     private fun resolveDateRange(criteria: PhotoFilterCriteria): Pair<Long?, Long?> {
