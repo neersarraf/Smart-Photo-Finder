@@ -33,15 +33,19 @@ class BackgroundIndexingWorker(
         }
 
         val repository = SmartPhotoRepository.getInstance(applicationContext)
+        // If Foreground Service is already actively scanning in this process, never hijack its notification
+        val currentProgress = repository.indexingProgress.value
+        if (currentProgress.isRunning && !currentProgress.isPaused) {
+            return Result.success()
+        }
+
         val settings = runCatching { repository.settingsFlow.first() }.getOrNull()
         val hasPending = repository.indexer.hasPendingUnindexedWork()
         if (!hasPending) {
             return Result.success()
         }
 
-        // Promote to a foreground worker when permitted so Android gives full background runtime.
-        // On Android 12+ background launches, catch ForegroundServiceStartNotAllowedException
-        // gracefully and still run quietly within WorkManager's background window.
+        // Promote to a foreground worker using its own distinct notification ID (4104)
         runCatching {
             PhotoIndexingForegroundService.ensureNotificationChannel(applicationContext)
             val notification = PhotoIndexingForegroundService.buildNotification(
@@ -53,13 +57,13 @@ class BackgroundIndexingWorker(
             )
             val foregroundInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ForegroundInfo(
-                    PhotoIndexingForegroundService.NOTIFICATION_ID,
+                    WORKER_NOTIFICATION_ID,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 )
             } else {
                 ForegroundInfo(
-                    PhotoIndexingForegroundService.NOTIFICATION_ID,
+                    WORKER_NOTIFICATION_ID,
                     notification
                 )
             }
@@ -73,7 +77,6 @@ class BackgroundIndexingWorker(
             if (completedAll) {
                 Result.success()
             } else if (settings?.chargingOnlyIndexing == true) {
-                // Retry automatically next time the charger is plugged in
                 Result.retry()
             } else {
                 Result.retry()
@@ -81,6 +84,10 @@ class BackgroundIndexingWorker(
         } catch (_: Throwable) {
             Result.retry()
         }
+    }
+
+    companion object {
+        private const val WORKER_NOTIFICATION_ID = 4104
     }
 }
 

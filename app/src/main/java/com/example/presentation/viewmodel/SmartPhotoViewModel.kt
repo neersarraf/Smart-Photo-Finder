@@ -283,16 +283,15 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                 repository.faceClusters.catch { emit(emptyList()) },
                 repository.indexingProgress.map { it.isRunning }.distinctUntilChanged()
             ) { _, isRunning -> isRunning }
-                .debounce(700L)
+                .debounce(900L)
                 .collect { isRunning ->
                     // Never compete with active scanning for CPU/SQLite bandwidth
                     if (!isRunning) {
                         try {
-                            withContext(Dispatchers.IO) {
-                                repository.autoMergeHighConfidenceMatches()
-                                val candidates = repository.computeBorderlineMatchCandidates()
-                                _borderlineCandidates.value = candidates
+                            val candidates = withContext(Dispatchers.IO) {
+                                repository.computeBorderlineMatchCandidates()
                             }
+                            _borderlineCandidates.value = candidates
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {

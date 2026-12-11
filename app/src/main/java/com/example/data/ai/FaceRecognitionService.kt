@@ -62,7 +62,7 @@ class FaceRecognitionService(private val context: Context) {
     private val modelLock = Any()
     @Volatile
     private var modelBufferLoaded: Boolean = false
-    private var mappedModelBuffer: MappedByteBuffer? = null
+    private var modelByteBuffer: ByteBuffer? = null
 
     private val defaultInterpreterLock = Any()
     @Volatile
@@ -70,7 +70,7 @@ class FaceRecognitionService(private val context: Context) {
     private var defaultInterpreter: Interpreter? = null
 
     val isUsingMobileFaceNetTflite: Boolean
-        get() = getOrLoadModelBuffer() != null
+        get() = getOrLoadDefaultInterpreter() != null
 
     /**
      * Creates an independent ML Kit FaceDetector instance per parallel worker coroutine.
@@ -121,14 +121,14 @@ class FaceRecognitionService(private val context: Context) {
         }
     }
 
-    private fun getOrLoadModelBuffer(): MappedByteBuffer? {
-        if (modelBufferLoaded) return mappedModelBuffer
+    private fun getOrLoadModelBuffer(): ByteBuffer? {
+        if (modelBufferLoaded) return modelByteBuffer
         return synchronized(modelLock) {
             if (!modelBufferLoaded) {
-                mappedModelBuffer = loadModelAssetBuffer()
+                modelByteBuffer = loadModelAssetBuffer()
                 modelBufferLoaded = true
             }
-            mappedModelBuffer
+            modelByteBuffer
         }
     }
 
@@ -143,12 +143,27 @@ class FaceRecognitionService(private val context: Context) {
         }
     }
 
-    private fun loadModelAssetBuffer(): MappedByteBuffer? {
-        return try {
-            context.assets.openFd(MODEL_ASSET_PATH).use { afd ->
+    private fun loadModelAssetBuffer(): ByteBuffer? {
+        // Fast path: zero-copy memory-mapped asset descriptor (when uncompressed in APK)
+        try {
+            return context.assets.openFd(MODEL_ASSET_PATH).use { afd ->
                 FileInputStream(afd.fileDescriptor).use { fis ->
                     fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
                 }
+            }
+        } catch (_: Throwable) {
+            // Fallback path for compressed/split APKs: read into a Direct ByteBuffer
+        }
+        return try {
+            context.assets.open(MODEL_ASSET_PATH).use { input ->
+                val bytes = input.readBytes()
+                if (bytes.size < 100_000) return null
+                ByteBuffer.allocateDirect(bytes.size)
+                    .order(ByteOrder.nativeOrder())
+                    .apply {
+                        put(bytes)
+                        rewind()
+                    }
             }
         } catch (_: Throwable) {
             null
@@ -161,75 +176,91 @@ class FaceRecognitionService(private val context: Context) {
         workerInterpreter: Interpreter? = null,
         minFacePixels: Int = 18
     ): List<DetectedFaceEmbedding> {
-        val activeDetector = workerDetector ?: detector
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val faces = try {
-            activeDetector.process(inputImage).await()
-        } catch (_: Throwable) {
-            emptyList()
+        // Defensively guarantee software ARGB_8888 bitmap so ML Kit, Canvas alignment, and getPixels never fail
+        val isHardware = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            bitmap.config == Bitmap.Config.HARDWARE
+        val softwareBitmap = if (isHardware || bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return emptyList()
+        } else {
+            bitmap
         }
-        if (faces.isEmpty()) return emptyList()
+        val shouldRecycleSoftwareCopy = softwareBitmap !== bitmap
 
-        val imgW = bitmap.width.toFloat().coerceAtLeast(1f)
-        val imgH = bitmap.height.toFloat().coerceAtLeast(1f)
-        val activeInterpreter = workerInterpreter ?: getOrLoadDefaultInterpreter()
-        val useDedicatedLock = workerInterpreter == null
-
-        val inputDims = resolveInputDimensions(activeInterpreter)
-
-        return faces.mapNotNull { face ->
-            val box = face.boundingBox
-            if (box.width() < minFacePixels || box.height() < minFacePixels) return@mapNotNull null
-            // Reject extreme side-profiles / heavily tilted faces whose embeddings collide across people
-            if (abs(face.headEulerAngleY) > 42f || abs(face.headEulerAngleZ) > 38f) return@mapNotNull null
-
-            val alignedFace = cropAndAlignFace(
-                source = bitmap,
-                face = face,
-                targetW = inputDims.first,
-                targetH = inputDims.second
-            ) ?: return@mapNotNull null
-
-            var isNeural = false
-            val rawEmbedding = try {
-                val neural = if (activeInterpreter != null) {
-                    runTfliteEmbedding(
-                        interpreter = activeInterpreter,
-                        alignedFace = alignedFace,
-                        inW = inputDims.first,
-                        inH = inputDims.second,
-                        synchronizeOnDefault = useDedicatedLock
-                    )
-                } else {
-                    null
-                }
-                if (neural != null) {
-                    isNeural = true
-                    neural
-                } else {
-                    computeLandmarkAppearanceEmbedding(face, alignedFace)
-                }
-            } finally {
-                if (alignedFace !== bitmap) alignedFace.recycle()
+        return try {
+            val activeDetector = workerDetector ?: detector
+            val inputImage = InputImage.fromBitmap(softwareBitmap, 0)
+            val faces = try {
+                activeDetector.process(inputImage).await()
+            } catch (_: Throwable) {
+                emptyList()
             }
+            if (faces.isEmpty()) return emptyList()
 
-            val normW = (box.width() / imgW).coerceIn(0.01f, 1f)
-            val normH = (box.height() / imgH).coerceIn(0.01f, 1f)
+            val imgW = softwareBitmap.width.toFloat().coerceAtLeast(1f)
+            val imgH = softwareBitmap.height.toFloat().coerceAtLeast(1f)
+            val activeInterpreter = workerInterpreter ?: getOrLoadDefaultInterpreter()
+            val useDedicatedLock = workerInterpreter == null
+            val inputDims = resolveInputDimensions(activeInterpreter)
 
-            DetectedFaceEmbedding(
-                boxLeft = (box.left / imgW).coerceIn(0f, 1f),
-                boxTop = (box.top / imgH).coerceIn(0f, 1f),
-                boxWidth = normW,
-                boxHeight = normH,
-                embedding = normalizeL2(rawEmbedding),
-                smilingProb = face.smilingProbability ?: -1f,
-                leftEyeOpenProb = face.leftEyeOpenProbability ?: -1f,
-                rightEyeOpenProb = face.rightEyeOpenProbability ?: -1f,
-                headYaw = face.headEulerAngleY,
-                headRoll = face.headEulerAngleZ,
-                faceAreaRatio = (normW * normH).coerceIn(0f, 1f),
-                isNeuralEmbedding = isNeural
-            )
+            faces.mapNotNull { face ->
+                val box = face.boundingBox
+                if (box.width() < minFacePixels || box.height() < minFacePixels) return@mapNotNull null
+                // Reject extreme side-profiles / heavily tilted faces whose embeddings collide across people
+                if (abs(face.headEulerAngleY) > 40f || abs(face.headEulerAngleZ) > 36f) return@mapNotNull null
+
+                val alignedFace = cropAndAlignFace(
+                    source = softwareBitmap,
+                    face = face,
+                    targetW = inputDims.first,
+                    targetH = inputDims.second
+                ) ?: return@mapNotNull null
+
+                var isNeural = false
+                val rawEmbedding = try {
+                    if (activeInterpreter != null) {
+                        val neural = runTfliteEmbedding(
+                            interpreter = activeInterpreter,
+                            alignedFace = alignedFace,
+                            inW = inputDims.first,
+                            inH = inputDims.second,
+                            synchronizeOnDefault = useDedicatedLock
+                        )
+                        if (neural != null) {
+                            isNeural = true
+                            neural
+                        } else {
+                            // Never poison neural clusters with a fake fallback vector on a transient failure
+                            null
+                        }
+                    } else {
+                        computeLandmarkAppearanceEmbedding(face, alignedFace)
+                    }
+                } finally {
+                    if (alignedFace !== softwareBitmap) alignedFace.recycle()
+                } ?: return@mapNotNull null
+
+                val normW = (box.width() / imgW).coerceIn(0.01f, 1f)
+                val normH = (box.height() / imgH).coerceIn(0.01f, 1f)
+
+                DetectedFaceEmbedding(
+                    boxLeft = (box.left / imgW).coerceIn(0f, 1f),
+                    boxTop = (box.top / imgH).coerceIn(0f, 1f),
+                    boxWidth = normW,
+                    boxHeight = normH,
+                    embedding = normalizeL2(rawEmbedding),
+                    smilingProb = face.smilingProbability ?: -1f,
+                    leftEyeOpenProb = face.leftEyeOpenProbability ?: -1f,
+                    rightEyeOpenProb = face.rightEyeOpenProbability ?: -1f,
+                    headYaw = face.headEulerAngleY,
+                    headRoll = face.headEulerAngleZ,
+                    faceAreaRatio = (normW * normH).coerceIn(0f, 1f),
+                    isNeuralEmbedding = isNeural
+                )
+            }
+        } finally {
+            if (shouldRecycleSoftwareCopy) {
+                softwareBitmap.recycle()
+            }
         }
     }
 
@@ -291,35 +322,24 @@ class FaceRecognitionService(private val context: Context) {
         val cropSide = max(box.width(), box.height()) * 1.04f
         if (cropSide < 8f) return null
 
+        // Always use aspect-preserving affine Matrix + Canvas so edge faces never get stretched/squished
         return try {
-            if (abs(rollDegrees) < 2.5f) {
-                val half = cropSide * 0.5f
-                val left = (cx - half).roundToInt().coerceIn(0, source.width - 1)
-                val top = (cy - half).roundToInt().coerceIn(0, source.height - 1)
-                val right = (cx + half).roundToInt().coerceIn(left + 1, source.width)
-                val bottom = (cy + half).roundToInt().coerceIn(top + 1, source.height)
-                val w = right - left
-                val h = bottom - top
-                if (w < 8 || h < 8) return null
-                val crop = Bitmap.createBitmap(source, left, top, w, h)
-                val resized = Bitmap.createScaledBitmap(crop, targetW, targetH, true)
-                if (resized !== crop) crop.recycle()
-                resized
-            } else {
-                val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(out)
-                val scaleX = targetW.toFloat() / cropSide
-                val scaleY = targetH.toFloat() / cropSide
-                val matrix = Matrix().apply {
-                    postTranslate(-cx, -cy)
+            val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawColor(Color.rgb(128, 128, 128))
+            val scaleX = targetW.toFloat() / cropSide
+            val scaleY = targetH.toFloat() / cropSide
+            val matrix = Matrix().apply {
+                postTranslate(-cx, -cy)
+                if (abs(rollDegrees) >= 1.5f) {
                     postRotate(-rollDegrees)
-                    postScale(scaleX, scaleY)
-                    postTranslate(targetW * 0.5f, targetH * 0.5f)
                 }
-                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-                canvas.drawBitmap(source, matrix, paint)
-                out
+                postScale(scaleX, scaleY)
+                postTranslate(targetW * 0.5f, targetH * 0.5f)
             }
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+            canvas.drawBitmap(source, matrix, paint)
+            out
         } catch (_: Throwable) {
             cropFaceFallback(source, box, targetW, targetH)
         }
@@ -563,9 +583,27 @@ class FaceRecognitionService(private val context: Context) {
         const val MODEL_ASSET_PATH = "models/mobilefacenet.tflite"
         const val INPUT_SIZE = 112
         const val EMBEDDING_DIM = 192
-        const val NEURAL_ENGINE_VERSION = 2
-        const val CLUSTERING_PURITY_VERSION = 3
-        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.72f
+        const val NEURAL_ENGINE_VERSION = 3
+        const val CLUSTERING_PURITY_VERSION = 4
+        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.68f
+
+        /**
+         * Mathematically detects whether a stored 192-D embedding came from the legacy geometric
+         * landmark fallback instead of real MobileFaceNet TFLite inference.
+         * Because CONTOUR_MODE_NONE leaves indices 58..63 permanently 0.0f in the fallback,
+         * 6 consecutive exact zeros at [58..63] uniquely identify fallback vectors.
+         */
+        fun isLegacyFallbackEmbedding(vector: FloatArray): Boolean {
+            if (vector.size != EMBEDDING_DIM) return true
+            var normSq = 0f
+            for (v in vector) normSq += v * v
+            if (normSq < 1e-4f) return true
+            var zeroTail = 0
+            for (i in 58..63) {
+                if (vector[i] == 0f) zeroTail++
+            }
+            return zeroTail == 6
+        }
 
         fun normalizeL2(vector: FloatArray): FloatArray {
             var sumSq = 0.0

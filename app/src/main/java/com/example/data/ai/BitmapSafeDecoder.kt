@@ -34,9 +34,18 @@ object BitmapSafeDecoder {
                     null
                 )
                 if (thumb.width > 0 && thumb.height > 0) {
-                    return thumb
+                    val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        thumb.config == Bitmap.Config.HARDWARE
+                    if (isHardware || thumb.config != Bitmap.Config.ARGB_8888) {
+                        val softwareCopy = thumb.copy(Bitmap.Config.ARGB_8888, false)
+                        thumb.recycle()
+                        if (softwareCopy != null) return softwareCopy
+                    } else {
+                        return thumb
+                    }
+                } else {
+                    thumb.recycle()
                 }
-                thumb.recycle()
             } catch (_: Throwable) {
                 // Fall through to downscaled stream decoder
             }

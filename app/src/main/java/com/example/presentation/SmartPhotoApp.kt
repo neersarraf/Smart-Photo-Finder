@@ -190,8 +190,18 @@ private fun SmartPhotoLoadedContent(
         }
 
         fun navigateToTab(route: Any) {
+            if (route == HomeSearchRoute) {
+                val popped = navController.popBackStack<HomeSearchRoute>(inclusive = false)
+                if (!popped) {
+                    navController.navigate(HomeSearchRoute) {
+                        popUpTo(0) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                }
+                return
+            }
             navController.navigate(route) {
-                popUpTo(navController.graph.findStartDestination().id) {
+                popUpTo<HomeSearchRoute> {
                     saveState = true
                 }
                 launchSingleTop = true

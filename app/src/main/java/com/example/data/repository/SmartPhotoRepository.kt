@@ -149,6 +149,7 @@ class SmartPhotoRepository(
             context = context,
             reference = ref,
             allPhotos = allPhotos,
+            database = database,
             dao = dao,
             ocrClassifier = ocrClassifier
         )
@@ -160,6 +161,7 @@ class SmartPhotoRepository(
             context = context,
             referenceUri = uri,
             allPhotos = allPhotos,
+            database = database,
             dao = dao,
             ocrClassifier = ocrClassifier
         )

@@ -3,11 +3,20 @@ package com.example.data.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import com.example.data.local.FtsRecord
 import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.SmartPhotoDao
+import com.example.data.local.SmartPhotoDatabase
 import com.example.domain.model.PhotoCategory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.min
@@ -23,12 +32,13 @@ data class SimilarSearchResult(
  * 100% On-Device Hybrid Similarity Engine for Screenshots, Documents, and Photos.
  *
  * Combines:
- * 1) Smart Document/Screenshot Template Detection (Marksheets, UPI Payments, Receipts, Tickets,
- *    ID Cards, Admit Cards, Chats, Study Notes)
- * 2) OCR Keyword TF-IDF Cosine Similarity (ignores boilerplate stopwords & random digits so
- *    different semesters/dates of the same document type still rank together)
- * 3) Compact 64-bit structural dHash + 6-channel color/brightness layout signature (lazily cached
- *    in Room so repeated lookups are instant, and works even on text-light screenshots & photos)
+ * 1) Smart Document/Screenshot Template Detection (Marksheets, Admit Cards, UPI Payments,
+ *    Receipts, Tickets, ID Cards, Study Notes, Chats) with Cross-Topic Guard so unrelated
+ *    document types never pollute results.
+ * 2) Parallel On-Demand ML Kit OCR Turbo-Scan: if the user runs Find Similar on a screenshot
+ *    (like a marksheet) before full background indexing finishes, scans up to 240 unindexed
+ *    screenshots/docs in parallel (~2-4s) and caches OCR + FTS + visual signatures in Room.
+ * 3) OCR Keyword TF-IDF Cosine Similarity + 64-bit structural dHash & 6-channel color layout.
  */
 object SimilarPhotoEngine {
 
@@ -40,24 +50,27 @@ object SimilarPhotoEngine {
         MARKSHEET(
             label = "Marksheets & Results",
             strongTerms = setOf(
-                "marksheet", "marks", "grade", "grades", "cgpa", "sgpa", "gpa", "semester",
-                "transcript", "examination", "result", "division", "percentage", "cbse", "icse",
-                "university", "board", "roll", "enrollment", "enrolment", "subject", "subjects",
-                "obtained", "practical", "theory", "credits", "credit", "passed", "pass", "distinction",
-                "matriculation", "intermediate", "bachelor", "degree", "diploma", "college", "school"
+                "marksheet", "marks", "grade", "grades", "cgpa", "sgpa", "gpa", "semester", "sem",
+                "transcript", "examination", "exam", "result", "results", "division", "percentage",
+                "percent", "cbse", "icse", "bseb", "upmsp", "rbse", "ncert", "university", "board",
+                "roll", "enrollment", "enrolment", "registration", "subject", "subjects", "obtained",
+                "practical", "theory", "credits", "credit", "passed", "pass", "distinction",
+                "matriculation", "intermediate", "bachelor", "degree", "diploma", "college", "school",
+                "ssc", "hsc", "scorecard", "percentile", "aggregate", "btech", "bsc", "bcom", "bca", "mca"
             ),
             supportingTerms = setOf(
                 "total", "max", "min", "code", "name", "student", "father", "mother", "year",
-                "internal", "external", "status", "remark", "remarks", "certificate", "statement"
+                "internal", "external", "status", "remark", "remarks", "certificate", "statement",
+                "fail", "seat", "paper", "session"
             )
         ),
         ADMIT_CARD(
             label = "Admit Cards & Hall Tickets",
             strongTerms = setOf(
-                "admit", "hall", "ticket", "invigilator", "reporting", "examination", "centre",
-                "center", "candidate", "roll", "shift", "timing", "gate", "instructions", "entrance"
+                "admit", "hall", "invigilator", "reporting", "examination", "centre", "center",
+                "candidate", "roll", "shift", "timing", "gate", "instructions", "entrance", "venue"
             ),
-            supportingTerms = setOf("date", "time", "venue", "signature", "photo", "id")
+            supportingTerms = setOf("date", "time", "signature", "photo", "ticket", "exam")
         ),
         UPI_PAYMENT(
             label = "UPI & Bank Payments",
@@ -82,7 +95,7 @@ object SimilarPhotoEngine {
             strongTerms = setOf(
                 "pnr", "boarding", "flight", "train", "irctc", "coach", "berth", "seat",
                 "departure", "arrival", "airline", "indigo", "vistara", "express", "passenger",
-                "ticket", "booking", "check", "terminal", "baggage", "itinerary", "hotel", "checkin"
+                "ticket", "booking", "terminal", "baggage", "itinerary", "hotel", "checkin"
             ),
             supportingTerms = setOf("confirmed", "cnf", "rac", "date", "time", "from", "gate")
         ),
@@ -122,10 +135,14 @@ object SimilarPhotoEngine {
         "dcim", "camera", "pictures", "android", "com", "www", "http", "https"
     )
 
+    private const val MAX_ON_DEMAND_OCR_CANDIDATES = 240
+    private const val MAX_LAZY_VISUAL_CANDIDATES = 140
+
     suspend fun findSimilarToPhoto(
         context: Context,
         reference: IndexedPhotoEntity,
         allPhotos: List<IndexedPhotoEntity>,
+        database: SmartPhotoDatabase,
         dao: SmartPhotoDao,
         ocrClassifier: OcrDocumentClassifierService
     ): SimilarSearchResult = withContext(Dispatchers.Default) {
@@ -136,41 +153,78 @@ object SimilarPhotoEngine {
             )
         }
 
-        // Ensure reference has OCR text if it wasn't OCR-indexed yet
+        // Ensure reference has OCR text if it wasn't OCR-indexed yet, and persist it
         var refText = reference.ocrText
-        if (refText.isBlank() && !reference.ocrIndexed) {
+        var refCategory = reference.effectiveCategory
+        var refSig = reference.visualSignature
+        if ((refText.isBlank() && !reference.ocrIndexed) || refSig.length != 28) {
             val bmp = BitmapSafeDecoder.decodeFastThumbnail(context, Uri.parse(reference.contentUri), maxDimension = 960)
             if (bmp != null) {
                 try {
-                    refText = ocrClassifier.analyze(
-                        bitmap = bmp,
-                        fileName = reference.fileName,
-                        folderName = reference.folderName,
-                        formatTag = reference.formatTag,
-                        width = reference.width,
-                        height = reference.height,
-                        hasExifCamera = reference.hasExifCamera,
-                        skipImageLabeling = true
-                    ).extractedText
+                    if (refSig.length != 28) {
+                        refSig = computeVisualSignatureFromBitmap(bmp)
+                    }
+                    if (refText.isBlank() && !reference.ocrIndexed) {
+                        val analyzed = ocrClassifier.analyze(
+                            bitmap = bmp,
+                            fileName = reference.fileName,
+                            folderName = reference.folderName,
+                            formatTag = reference.formatTag,
+                            width = reference.width.takeIf { it > 0 } ?: bmp.width,
+                            height = reference.height.takeIf { it > 0 } ?: bmp.height,
+                            hasExifCamera = reference.hasExifCamera,
+                            skipImageLabeling = true
+                        )
+                        refText = analyzed.extractedText
+                        if (reference.userOverrideCategory == null) {
+                            refCategory = analyzed.category
+                        }
+                        runCatching {
+                            dao.updateOnDemandOcrAndVisual(
+                                photoId = reference.id,
+                                category = analyzed.category.dbValue,
+                                categoryConfidence = analyzed.confidence,
+                                ocrText = refText,
+                                visualSignature = refSig
+                            )
+                            if (refText.isNotEmpty()) {
+                                database.upsertFtsBatch(
+                                    listOf(
+                                        FtsRecord(
+                                            photoId = reference.id,
+                                            fileName = reference.fileName,
+                                            folderName = reference.folderName,
+                                            city = reference.city.orEmpty(),
+                                            country = reference.country.orEmpty(),
+                                            ocrText = refText
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    } else if (refSig.length == 28 && reference.visualSignature != refSig) {
+                        runCatching { dao.updateVisualSignature(reference.id, refSig) }
+                    }
                 } finally {
                     bmp.recycle()
                 }
             }
         }
 
-        val refSig = ensureVisualSignature(context, reference, dao)
         rankSimilarPhotos(
             context = context,
             refPhotoId = reference.id,
             refText = refText,
-            refCategory = reference.effectiveCategory,
+            refCategory = refCategory,
             refWidth = reference.width,
             refHeight = reference.height,
             refFolder = reference.folderName,
             refSig = refSig,
             refDisplayLabel = reference.fileName,
             allPhotos = allPhotos,
-            dao = dao
+            database = database,
+            dao = dao,
+            ocrClassifier = ocrClassifier
         )
     }
 
@@ -178,11 +232,34 @@ object SimilarPhotoEngine {
         context: Context,
         referenceUri: Uri,
         allPhotos: List<IndexedPhotoEntity>,
+        database: SmartPhotoDatabase,
         dao: SmartPhotoDao,
         ocrClassifier: OcrDocumentClassifierService
     ): SimilarSearchResult = withContext(Dispatchers.Default) {
         if (allPhotos.isEmpty()) {
             return@withContext SimilarSearchResult(emptyList(), "No indexed photos to compare yet")
+        }
+
+        // Read actual display name & size from Picker / Content URI
+        var displayName = ""
+        var fileSize = 0L
+        withContext(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.query(
+                    referenceUri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nIdx >= 0) displayName = c.getString(nIdx).orEmpty()
+                        if (sIdx >= 0) fileSize = c.getLong(sIdx)
+                    }
+                }
+            }
         }
 
         val bitmap = BitmapSafeDecoder.decodeFastThumbnail(context, referenceUri, maxDimension = 960)
@@ -191,37 +268,74 @@ object SimilarPhotoEngine {
         val refWidth = bitmap.width
         val refHeight = bitmap.height
         val refSig = computeVisualSignatureFromBitmap(bitmap)
+
+        // Match picker URI back to indexed library photo (exact URI, MediaStore ID suffix, or name+size)
+        val uriStr = referenceUri.toString()
+        val trailingMediaId = referenceUri.lastPathSegment?.toLongOrNull()
+        val matchingIndexed = allPhotos.firstOrNull { it.contentUri == uriStr }
+            ?: trailingMediaId?.let { id -> allPhotos.firstOrNull { it.assetId == "ms:$id" } }
+            ?: if (fileSize > 0L && displayName.isNotBlank()) {
+                allPhotos.firstOrNull {
+                    it.fileSizeBytes == fileSize && it.fileName.equals(displayName, ignoreCase = true)
+                }
+            } else {
+                null
+            }
+
+        val effectiveName = matchingIndexed?.fileName ?: displayName.ifBlank { "Selected Photo" }
+        val effectiveFolder = matchingIndexed?.folderName.orEmpty()
+        val effectiveFormat = matchingIndexed?.formatTag
+            ?: if (effectiveName.endsWith(".png", ignoreCase = true)) "PNG" else "JPG"
+
         val docAnalysis = try {
             ocrClassifier.analyze(
                 bitmap = bitmap,
-                fileName = "Reference",
-                folderName = "Screenshots",
-                formatTag = "PNG",
-                width = refWidth,
-                height = refHeight,
-                hasExifCamera = false,
+                fileName = effectiveName,
+                folderName = effectiveFolder,
+                formatTag = effectiveFormat,
+                width = matchingIndexed?.width?.takeIf { it > 0 } ?: refWidth,
+                height = matchingIndexed?.height?.takeIf { it > 0 } ?: refHeight,
+                hasExifCamera = matchingIndexed?.hasExifCamera ?: false,
                 skipImageLabeling = true
             )
         } finally {
             bitmap.recycle()
         }
 
-        // Check if this URI already corresponds to an indexed photo so we put it first if present
-        val uriStr = referenceUri.toString()
-        val matchingIndexed = allPhotos.firstOrNull { it.contentUri == uriStr }
+        // Persist OCR & visual signature onto matched reference photo if it wasn't indexed yet
+        if (matchingIndexed != null && (!matchingIndexed.ocrIndexed || matchingIndexed.visualSignature.length != 28)) {
+            runCatching {
+                dao.updateOnDemandOcrAndVisual(
+                    photoId = matchingIndexed.id,
+                    category = docAnalysis.category.dbValue,
+                    categoryConfidence = docAnalysis.confidence,
+                    ocrText = docAnalysis.extractedText,
+                    visualSignature = refSig
+                )
+            }
+        }
+
+        val resolvedCategory = when {
+            matchingIndexed != null && matchingIndexed.userOverrideCategory != null -> matchingIndexed.effectiveCategory
+            docAnalysis.category != PhotoCategory.PHOTO -> docAnalysis.category
+            matchingIndexed != null -> matchingIndexed.effectiveCategory
+            else -> docAnalysis.category
+        }
 
         rankSimilarPhotos(
             context = context,
             refPhotoId = matchingIndexed?.id,
-            refText = docAnalysis.extractedText,
-            refCategory = matchingIndexed?.effectiveCategory ?: docAnalysis.category,
-            refWidth = matchingIndexed?.width ?: refWidth,
-            refHeight = matchingIndexed?.height ?: refHeight,
-            refFolder = matchingIndexed?.folderName ?: "",
+            refText = docAnalysis.extractedText.ifBlank { matchingIndexed?.ocrText.orEmpty() },
+            refCategory = resolvedCategory,
+            refWidth = matchingIndexed?.width?.takeIf { it > 0 } ?: refWidth,
+            refHeight = matchingIndexed?.height?.takeIf { it > 0 } ?: refHeight,
+            refFolder = effectiveFolder,
             refSig = refSig,
-            refDisplayLabel = matchingIndexed?.fileName ?: "Selected Photo",
+            refDisplayLabel = effectiveName,
             allPhotos = allPhotos,
-            dao = dao
+            database = database,
+            dao = dao,
+            ocrClassifier = ocrClassifier
         )
     }
 
@@ -236,22 +350,156 @@ object SimilarPhotoEngine {
         refSig: String,
         refDisplayLabel: String,
         allPhotos: List<IndexedPhotoEntity>,
-        dao: SmartPhotoDao
+        database: SmartPhotoDatabase,
+        dao: SmartPhotoDao,
+        ocrClassifier: OcrDocumentClassifierService
     ): SimilarSearchResult {
         val refTokens = tokenizeForSimilarity(refText)
         val refTopicPair = detectDominantTopic(refTokens)
         val refTopic = refTopicPair?.first
         val refTopicStrength = refTopicPair?.second ?: 0f
         val refHasRichText = refTokens.size >= 4
-        val refIsDocOrScreen = refCategory.isDocumentType || refCategory == PhotoCategory.SCREENSHOT
+        val refIsDocOrScreen = refCategory.isDocumentType ||
+            refCategory == PhotoCategory.SCREENSHOT ||
+            refTopic != null ||
+            refTokens.size >= 8
         val refAspect = if (refHeight > 0) refWidth.toFloat() / refHeight.toFloat() else 0f
 
-        // Compute inverse document frequency across library so rare domain words (e.g., "marksheet", "sgpa", "cbse") weigh more
+        // On-demand parallel OCR turbo-scan: if user selects a screenshot/marksheet/doc while
+        // other screenshots haven't finished Stage 2 OCR yet, scan them right now in parallel
+        // and cache results into Room + FTS5 so Find Similar works immediately on 35k libraries!
+        val freshlyOcredText = ConcurrentHashMap<Long, String>()
+        val freshlyComputedSigs = ConcurrentHashMap<Long, String>()
+        val freshlyUpdatedCategories = ConcurrentHashMap<Long, PhotoCategory>()
+
+        if (refIsDocOrScreen || refHasRichText) {
+            val unindexedPriority = allPhotos
+                .asSequence()
+                .filter { p -> p.id != refPhotoId && !p.ocrIndexed && p.ocrText.isBlank() }
+                .mapNotNull { p ->
+                    val folderLower = p.folderName.lowercase()
+                    val nameLower = p.fileName.lowercase()
+                    val isScreenshot = p.effectiveCategory == PhotoCategory.SCREENSHOT ||
+                        folderLower.contains("screenshot") ||
+                        nameLower.startsWith("screenshot") ||
+                        nameLower.startsWith("screen_shot")
+                    val isDocFolder = p.effectiveCategory.isDocumentType ||
+                        folderLower.contains("whatsapp") ||
+                        folderLower.contains("download") ||
+                        folderLower.contains("doc") ||
+                        folderLower.contains("scan") ||
+                        folderLower.contains("note") ||
+                        folderLower.contains("telegram")
+                    val sameFolder = refFolder.isNotBlank() && refFolder.equals(p.folderName, ignoreCase = true)
+                    val aspectClose = isAspectClose(refAspect, p.width, p.height)
+
+                    val priority = when {
+                        isScreenshot && (refCategory == PhotoCategory.SCREENSHOT || sameFolder) -> 0
+                        isScreenshot -> 1
+                        isDocFolder && aspectClose -> 2
+                        sameFolder -> 3
+                        isDocFolder -> 4
+                        else -> -1
+                    }
+                    if (priority >= 0) p to priority else null
+                }
+                .sortedWith(compareBy<Pair<IndexedPhotoEntity, Int>> { it.second }.thenByDescending { it.first.createdAt })
+                .take(MAX_ON_DEMAND_OCR_CANDIDATES)
+                .map { it.first }
+                .toList()
+
+            if (unindexedPriority.isNotEmpty()) {
+                val ftsBatch = java.util.Collections.synchronizedList(mutableListOf<FtsRecord>())
+                val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                val recognizers = List(workerCount) { ocrClassifier.createWorkerTextRecognizer() }
+                try {
+                    coroutineScope {
+                        val channel = Channel<IndexedPhotoEntity>(capacity = 32)
+                        val producer = launch(Dispatchers.IO) {
+                            for (p in unindexedPriority) channel.send(p)
+                            channel.close()
+                        }
+                        val workers = recognizers.map { recognizer ->
+                            launch(Dispatchers.Default) {
+                                for (cand in channel) {
+                                    val bmp = withContext(Dispatchers.IO) {
+                                        BitmapSafeDecoder.decodeFastThumbnail(
+                                            context,
+                                            Uri.parse(cand.contentUri),
+                                            maxDimension = 512
+                                        )
+                                    } ?: continue
+                                    try {
+                                        val sig = if (cand.visualSignature.length == 28) {
+                                            cand.visualSignature
+                                        } else {
+                                            computeVisualSignatureFromBitmap(bmp)
+                                        }
+                                        val analyzed = ocrClassifier.analyze(
+                                            bitmap = bmp,
+                                            fileName = cand.fileName,
+                                            folderName = cand.folderName,
+                                            formatTag = cand.formatTag,
+                                            width = cand.width.takeIf { it > 0 } ?: bmp.width,
+                                            height = cand.height.takeIf { it > 0 } ?: bmp.height,
+                                            hasExifCamera = cand.hasExifCamera,
+                                            faceCount = cand.faceCount,
+                                            workerTextRecognizer = recognizer,
+                                            skipImageLabeling = true
+                                        )
+                                        if (sig.isNotEmpty()) freshlyComputedSigs[cand.id] = sig
+                                        if (analyzed.extractedText.isNotBlank()) {
+                                            freshlyOcredText[cand.id] = analyzed.extractedText
+                                        }
+                                        if (cand.userOverrideCategory == null) {
+                                            freshlyUpdatedCategories[cand.id] = analyzed.category
+                                        }
+                                        runCatching {
+                                            dao.updateOnDemandOcrAndVisual(
+                                                photoId = cand.id,
+                                                category = analyzed.category.dbValue,
+                                                categoryConfidence = analyzed.confidence,
+                                                ocrText = analyzed.extractedText,
+                                                visualSignature = sig
+                                            )
+                                        }
+                                        if (analyzed.extractedText.isNotEmpty()) {
+                                            ftsBatch.add(
+                                                FtsRecord(
+                                                    photoId = cand.id,
+                                                    fileName = cand.fileName,
+                                                    folderName = cand.folderName,
+                                                    city = cand.city.orEmpty(),
+                                                    country = cand.country.orEmpty(),
+                                                    ocrText = analyzed.extractedText
+                                                )
+                                            )
+                                        }
+                                    } finally {
+                                        bmp.recycle()
+                                    }
+                                }
+                            }
+                        }
+                        producer.join()
+                        workers.joinAll()
+                    }
+                } finally {
+                    recognizers.forEach { runCatching { it.close() } }
+                }
+                if (ftsBatch.isNotEmpty()) {
+                    runCatching { database.upsertFtsBatch(ftsBatch) }
+                }
+            }
+        }
+
+        // Compute inverse document frequency across all OCR'd photos (cached + freshly scanned)
         val docFreq = HashMap<String, Int>(256)
         val candidateTokensMap = HashMap<Long, Map<String, Int>>(allPhotos.size)
         for (p in allPhotos) {
-            if (p.ocrText.isNotBlank()) {
-                val tMap = tokenizeForSimilarity(p.ocrText)
+            val text = p.ocrText.ifBlank { freshlyOcredText[p.id].orEmpty() }
+            if (text.isNotBlank()) {
+                val tMap = tokenizeForSimilarity(text)
                 if (tMap.isNotEmpty()) {
                     candidateTokensMap[p.id] = tMap
                     for (term in tMap.keys) {
@@ -262,62 +510,24 @@ object SimilarPhotoEngine {
         }
         val totalDocs = (candidateTokensMap.size + 1).toFloat()
 
-        // First pass: fast metadata + text + cached visual scoring
-        val preliminary = mutableListOf<Pair<IndexedPhotoEntity, Float>>()
+        // Schedule lazy visual signatures for same-bucket candidates still missing a signature
         val needVisualCompute = mutableListOf<IndexedPhotoEntity>()
-
-        for (candidate in allPhotos) {
-            if (candidate.id == refPhotoId) continue
-
-            val candTokens = candidateTokensMap[candidate.id].orEmpty()
-            val candIsDocOrScreen = candidate.effectiveCategory.isDocumentType ||
-                candidate.effectiveCategory == PhotoCategory.SCREENSHOT
-
-            val textSim = if (refHasRichText && candTokens.isNotEmpty()) {
-                computeWeightedCosine(refTokens, candTokens, docFreq, totalDocs)
-            } else {
-                0f
-            }
-
-            val topicSim = if (refTopic != null && candTokens.isNotEmpty()) {
-                scoreTopicMatch(refTopic, candTokens)
-            } else {
-                0f
-            }
-
-            // Visual similarity if signature already cached
-            val cachedVisualSim = if (refSig.isNotEmpty() && candidate.visualSignature.isNotEmpty()) {
-                compareVisualSignatures(refSig, candidate.visualSignature)
-            } else {
-                -1f
-            }
-
-            // If we don't have a cached signature yet and either text is sparse or candidate is plausibly related, schedule lazy visual signature
-            if (cachedVisualSim < 0f && refSig.isNotEmpty()) {
+        if (refSig.isNotEmpty()) {
+            for (candidate in allPhotos) {
+                if (candidate.id == refPhotoId) continue
+                if (candidate.visualSignature.length == 28 || freshlyComputedSigs.containsKey(candidate.id)) continue
+                val candCategory = freshlyUpdatedCategories[candidate.id] ?: candidate.effectiveCategory
+                val candIsDocOrScreen = candCategory.isDocumentType || candCategory == PhotoCategory.SCREENSHOT
                 val sameBucket = (refIsDocOrScreen == candIsDocOrScreen) ||
-                    (refCategory == candidate.effectiveCategory) ||
+                    (refCategory == candCategory) ||
                     (refFolder.isNotBlank() && refFolder.equals(candidate.folderName, ignoreCase = true))
-                if (sameBucket && needVisualCompute.size < 90) {
+                if (sameBucket) {
                     needVisualCompute.add(candidate)
+                    if (needVisualCompute.size >= MAX_LAZY_VISUAL_CANDIDATES) break
                 }
             }
-
-            val visualSim = if (cachedVisualSim >= 0f) cachedVisualSim else 0f
-            val combined = combineSimilarityScore(
-                refHasRichText = refHasRichText,
-                refTopicStrength = refTopicStrength,
-                textSim = textSim,
-                topicSim = topicSim,
-                visualSim = visualSim,
-                sameCategory = candidate.effectiveCategory == refCategory,
-                bothDocOrScreen = refIsDocOrScreen && candIsDocOrScreen,
-                aspectClose = isAspectClose(refAspect, candidate.width, candidate.height)
-            )
-            preliminary.add(candidate to combined)
         }
 
-        // Compute visual signatures lazily for up to 90 un-cached photos in the same bucket (takes ~250ms total)
-        val freshlyComputedSigs = HashMap<Long, String>(needVisualCompute.size)
         for (cand in needVisualCompute) {
             val sig = ensureVisualSignature(context, cand, dao)
             if (sig.isNotEmpty()) {
@@ -325,12 +535,13 @@ object SimilarPhotoEngine {
             }
         }
 
-        // Final pass incorporating freshly computed visual signatures
+        // Final ranking pass with Cross-Topic Guard
         val scored = mutableListOf<Pair<Long, Float>>()
-        for ((cand, _) in preliminary) {
+        for (cand in allPhotos) {
+            if (cand.id == refPhotoId) continue
             val candTokens = candidateTokensMap[cand.id].orEmpty()
-            val candIsDocOrScreen = cand.effectiveCategory.isDocumentType ||
-                cand.effectiveCategory == PhotoCategory.SCREENSHOT
+            val candCategory = freshlyUpdatedCategories[cand.id] ?: cand.effectiveCategory
+            val candIsDocOrScreen = candCategory.isDocumentType || candCategory == PhotoCategory.SCREENSHOT
 
             val textSim = if (refHasRichText && candTokens.isNotEmpty()) {
                 computeWeightedCosine(refTokens, candTokens, docFreq, totalDocs)
@@ -342,6 +553,21 @@ object SimilarPhotoEngine {
             } else {
                 0f
             }
+
+            // Cross-Topic Guard: if reference is a Marksheet and candidate is clearly a UPI payment or Chat, reject!
+            val candDominantTopic = if (refTopic != null && candTokens.size >= 4) {
+                detectDominantTopic(candTokens)
+            } else {
+                null
+            }
+            val conflictingTopic = refTopic != null &&
+                candDominantTopic != null &&
+                candDominantTopic.first != refTopic &&
+                candDominantTopic.second >= 0.48f &&
+                topicSim < 0.25f
+
+            if (conflictingTopic) continue
+
             val candSig = cand.visualSignature.ifEmpty { freshlyComputedSigs[cand.id].orEmpty() }
             val visualSim = if (refSig.isNotEmpty() && candSig.isNotEmpty()) {
                 compareVisualSignatures(refSig, candSig)
@@ -355,19 +581,26 @@ object SimilarPhotoEngine {
                 textSim = textSim,
                 topicSim = topicSim,
                 visualSim = visualSim,
-                sameCategory = cand.effectiveCategory == refCategory,
+                sameCategory = candCategory == refCategory,
                 bothDocOrScreen = refIsDocOrScreen && candIsDocOrScreen,
                 aspectClose = isAspectClose(refAspect, cand.width, cand.height)
             )
 
-            // Precision gate: prevent unrelated photos from creeping in
-            val minThreshold = when {
-                refTopic != null && refTopicStrength >= 0.45f -> 0.30f
-                refHasRichText -> 0.28f
-                else -> 0.56f
+            // Precision gate:
+            // - For a detected topic (e.g. Marksheet), require either strong topic match OR strong text+visual match
+            val passed = when {
+                refTopic != null && refTopicStrength >= 0.42f -> {
+                    topicSim >= 0.36f || (score >= 0.32f && (topicSim >= 0.20f || textSim >= 0.24f || visualSim >= 0.72f))
+                }
+                refHasRichText -> {
+                    score >= 0.28f && (textSim >= 0.16f || visualSim >= 0.68f)
+                }
+                else -> {
+                    score >= 0.56f
+                }
             }
 
-            if (score >= minThreshold) {
+            if (passed) {
                 scored.add(cand.id to score)
             }
         }
@@ -375,7 +608,7 @@ object SimilarPhotoEngine {
         val rankedIds = buildList {
             if (refPhotoId != null) add(refPhotoId)
             scored.sortedByDescending { it.second }
-                .take(80)
+                .take(100)
                 .forEach { add(it.first) }
         }
 
@@ -407,10 +640,10 @@ object SimilarPhotoEngine {
             (if (aspectClose) 0.04f else 0f)
 
         return when {
-            refTopicStrength >= 0.45f -> {
+            refTopicStrength >= 0.42f -> {
                 // Document/template screenshot (e.g., Marksheet, UPI, Receipt, Admit Card)
                 // Template match + OCR similarity dominate so different semesters/merchants still match cleanly
-                (topicSim * 0.52f + textSim * 0.30f + visualSim * 0.18f + structuralBonus).coerceIn(0f, 1f)
+                (topicSim * 0.56f + textSim * 0.28f + visualSim * 0.16f + structuralBonus).coerceIn(0f, 1f)
             }
             refHasRichText -> {
                 // Text-rich screenshot or note without a specific predefined template
@@ -530,7 +763,20 @@ object SimilarPhotoEngine {
      * - 12 hex chars (6 bytes): avg R, avg G, avg B, avg Luma, avg Saturation, light-pixel ratio
      */
     fun computeVisualSignatureFromBitmap(bitmap: Bitmap): String {
-        val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            bitmap.config == Bitmap.Config.HARDWARE
+        val softwareSource = if (isHardware || bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return ""
+        } else {
+            bitmap
+        }
+        val recycleSource = softwareSource !== bitmap
+        val scaled = try {
+            Bitmap.createScaledBitmap(softwareSource, 9, 8, true)
+        } catch (_: Throwable) {
+            if (recycleSource) softwareSource.recycle()
+            return ""
+        }
         return try {
             val pixels = IntArray(9 * 8)
             scaled.getPixels(pixels, 0, 9, 0, 0, 9, 8)
@@ -595,7 +841,8 @@ object SimilarPhotoEngine {
         } catch (_: Throwable) {
             ""
         } finally {
-            if (scaled !== bitmap) scaled.recycle()
+            if (scaled !== softwareSource) scaled.recycle()
+            if (recycleSource) softwareSource.recycle()
         }
     }
 

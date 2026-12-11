@@ -63,6 +63,36 @@ interface SmartPhotoDao {
 
     @Query(
         """
+        SELECT * FROM indexed_photos
+        WHERE ocrIndexed = 0
+          AND (
+              category = 'SCREENSHOT'
+              OR lower(folderName) LIKE '%screenshot%'
+              OR lower(fileName) LIKE 'screenshot%'
+              OR lower(fileName) LIKE 'screen_shot%'
+          )
+        ORDER BY createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getUnindexedScreenshotOcrBatch(limit: Int): List<IndexedPhotoEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM indexed_photos
+        WHERE ocrIndexed = 0
+          AND (
+              category = 'SCREENSHOT'
+              OR lower(folderName) LIKE '%screenshot%'
+              OR lower(fileName) LIKE 'screenshot%'
+              OR lower(fileName) LIKE 'screen_shot%'
+          )
+        """
+    )
+    suspend fun countUnindexedScreenshotOcr(): Int
+
+    @Query(
+        """
         UPDATE indexed_photos
         SET ocrIndexed = 1, isIndexed = 1
         WHERE ocrIndexed = 0
@@ -152,6 +182,26 @@ interface SmartPhotoDao {
 
     @Query("UPDATE indexed_photos SET visualSignature = :signature WHERE id = :photoId")
     suspend fun updateVisualSignature(photoId: Long, signature: String)
+
+    @Query(
+        """
+        UPDATE indexed_photos
+        SET category = :category,
+            categoryConfidence = :categoryConfidence,
+            ocrText = :ocrText,
+            visualSignature = CASE WHEN :visualSignature != '' THEN :visualSignature ELSE visualSignature END,
+            ocrIndexed = 1,
+            isIndexed = CASE WHEN faceIndexed = 1 THEN 1 ELSE isIndexed END
+        WHERE id = :photoId
+        """
+    )
+    suspend fun updateOnDemandOcrAndVisual(
+        photoId: Long,
+        category: String,
+        categoryConfidence: Float,
+        ocrText: String,
+        visualSignature: String
+    )
 
     @Query("SELECT * FROM indexed_photos ORDER BY createdAt DESC")
     suspend fun getAllPhotosSnapshot(): List<IndexedPhotoEntity>
@@ -277,6 +327,9 @@ interface SmartPhotoDao {
 
     @Query("SELECT length(embeddingBlob) FROM photo_faces LIMIT 1")
     suspend fun getSampleFaceEmbeddingBytes(): Int?
+
+    @Query("SELECT embeddingBlob FROM photo_faces LIMIT :limit")
+    suspend fun getSampleFaceEmbeddings(limit: Int = 12): List<ByteArray>
 
     @Query("SELECT * FROM photo_faces WHERE id = :faceId LIMIT 1")
     suspend fun getFaceById(faceId: Long): PhotoFaceEntity?

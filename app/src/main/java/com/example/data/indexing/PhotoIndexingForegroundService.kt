@@ -33,9 +33,15 @@ class PhotoIndexingForegroundService : Service() {
     private var promotedToForeground: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeInstance = this
         ensureNotificationChannel(this)
         val action = intent?.action
 
@@ -95,6 +101,7 @@ class PhotoIndexingForegroundService : Service() {
             }
 
             ACTION_STOP -> {
+                stoppedByUser = true
                 releaseWakeLockSafely()
                 runCatching {
                     BackgroundIndexingScheduler.cancelContinuation(applicationContext)
@@ -163,9 +170,24 @@ class PhotoIndexingForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        val userStopped = stoppedByUser
         releaseWakeLockSafely()
         promotedToForeground = false
         serviceRequested = false
+        if (!userStopped) {
+            runCatching {
+                val indexer = SmartPhotoRepository.getInstance(applicationContext).indexer
+                if (indexer.progress.value.isRunning && !indexer.progress.value.isPaused) {
+                    BackgroundIndexingScheduler.scheduleContinuation(
+                        context = applicationContext,
+                        initialDelaySeconds = 5L
+                    )
+                }
+            }
+        }
         super.onDestroy()
     }
 
@@ -241,9 +263,16 @@ class PhotoIndexingForegroundService : Service() {
         private var serviceRequested: Boolean = false
 
         @Volatile
+        private var stoppedByUser: Boolean = false
+
+        @Volatile
+        private var activeInstance: PhotoIndexingForegroundService? = null
+
+        @Volatile
         private var lastWakeRefreshMs: Long = 0L
 
         fun start(context: Context) {
+            stoppedByUser = false
             if (serviceRequested) return
             try {
                 val intent = Intent(context.applicationContext, PhotoIndexingForegroundService::class.java).apply {
@@ -267,19 +296,13 @@ class PhotoIndexingForegroundService : Service() {
         ) {
             if (!serviceRequested) return
             try {
-                // Periodically refresh WakeLock every 8 minutes while actively scanning
+                // Refresh WakeLock safely in-process every 8 minutes (no background startService crash on Android 12+)
                 val now = System.currentTimeMillis()
-                if (!isPaused && now - lastWakeRefreshMs >= 8L * 60L * 1000L) {
+                if (isPaused) {
+                    activeInstance?.releaseWakeLockSafely()
+                } else if (now - lastWakeRefreshMs >= 8L * 60L * 1000L) {
                     lastWakeRefreshMs = now
-                    val refreshIntent = Intent(context.applicationContext, PhotoIndexingForegroundService::class.java).apply {
-                        action = ACTION_UPDATE
-                        putExtra(EXTRA_INDEXED, indexed)
-                        putExtra(EXTRA_TOTAL, total)
-                        putExtra(EXTRA_SUBTITLE, subtitle)
-                        putExtra(EXTRA_PAUSED, false)
-                    }
-                    runCatching { context.applicationContext.startService(refreshIntent) }
-                    return
+                    activeInstance?.acquireOrRefreshWakeLock()
                 }
                 notifyProgress(context, indexed, total, subtitle, isPaused)
             } catch (_: Throwable) {

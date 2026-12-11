@@ -198,6 +198,10 @@ class PhotoIndexingOrchestrator(
             val totalInDb = dao.getTotalPhotoCountNow()
             if (totalInDb <= 0) return@withContext false
 
+            if (preferences.getFaceEngineVersion() < FaceRecognitionService.NEURAL_ENGINE_VERSION) {
+                return@withContext false
+            }
+
             val pendingFaces = dao.countUnindexedFacePhotos()
             val pendingOcr = dao.countUnindexedOcrPhotos()
             if (pendingFaces > 0 || pendingOcr > 0) return@withContext false
@@ -379,22 +383,31 @@ class PhotoIndexingOrchestrator(
                     preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
                 }
                 preferences.setFaceClusteringVersion(FaceRecognitionService.CLUSTERING_PURITY_VERSION)
-            } else if (faceRecognition.isUsingMobileFaceNetTflite &&
-                savedFaceVersion < FaceRecognitionService.NEURAL_ENGINE_VERSION
-            ) {
-                // Never wipe already-scanned neural faces or user-named people on app updates!
+            } else if (faceRecognition.isUsingMobileFaceNetTflite) {
+                // Check mathematically whether any stored faces came from the broken legacy geometric
+                // fallback (which mixes all people together). If stored faces are already genuine
+                // MobileFaceNet embeddings, NEVER wipe or re-scan them on app updates!
                 val totalExistingPhotos = dao.getTotalPhotoCountNow()
-                val namedClusters = dao.countNamedClustersNow()
-                val sampleEmbBytes = dao.getSampleFaceEmbeddingBytes()
-                val alreadyHasNeuralData = sampleEmbBytes == FaceRecognitionService.EMBEDDING_DIM * 4
-                if (totalExistingPhotos > 0 && namedClusters == 0 && !alreadyHasNeuralData && dao.getFaceCountNow() > 0) {
+                val existingFaceCount = dao.getFaceCountNow()
+                val sampleBlobs = if (existingFaceCount > 0) dao.getSampleFaceEmbeddings(12) else emptyList()
+                val hasLegacyFallbackFaces = sampleBlobs.any { blob ->
+                    FaceRecognitionService.isLegacyFallbackEmbedding(
+                        FaceRecognitionService.fromByteArray(blob)
+                    )
+                }
+                if (totalExistingPhotos > 0 && existingFaceCount > 0 && hasLegacyFallbackFaces) {
+                    // Only reset face indexing — keep all photos, OCR text, EXIF & locations intact!
                     dao.resetFaceIndexingOnly()
                     dao.deleteAllFaces()
                     dao.deleteAllClusters()
                     dao.deleteAllFaceRejections()
                     BitmapSafeDecoder.clearFaceThumbnailCache(context)
+                    preferences.clearSyncCheckpoint()
+                    lastSyncedMediaFingerprint = null
                 }
-                preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
+                if (savedFaceVersion < FaceRecognitionService.NEURAL_ENGINE_VERSION) {
+                    preferences.setFaceEngineVersion(FaceRecognitionService.NEURAL_ENGINE_VERSION)
+                }
             }
 
             if (!forceFullReindex) {
@@ -500,21 +513,139 @@ class PhotoIndexingOrchestrator(
                 return
             }
 
-            // Real indexing work exists: start Foreground Service + schedule WorkManager auto-resume safety net
+            // Real indexing work exists: start Foreground Service + schedule periodic catch-up
+            // (WorkManager immediate continuation is handed off on swipe-away / timeout / destroy
+            // so it never clashes with the active Foreground Service notification)
             if (allowForegroundService && totalWorkAtStart >= MIN_PHOTOS_FOR_FOREGROUND_SERVICE) {
                 PhotoIndexingForegroundService.start(context)
                 startedForegroundService = true
             }
             if (totalWorkAtStart >= MIN_PHOTOS_FOR_FOREGROUND_SERVICE) {
-                BackgroundIndexingScheduler.scheduleContinuation(
-                    context = context,
-                    chargingOnly = settings.chargingOnlyIndexing,
-                    initialDelaySeconds = 60L
-                )
                 BackgroundIndexingScheduler.schedulePeriodicCatchUp(
                     context = context,
                     chargingOnly = settings.chargingOnlyIndexing
                 )
+            }
+
+            val faceThreshold = settings.faceMatchThreshold
+            var lastNotificationTime = 0L
+            val pipelineStartMs = System.currentTimeMillis()
+
+            // =========================================================================
+            // FAST PRE-PASS: SCREENSHOTS OCR FIRST (15-30s)
+            // Runs before 35,000+ camera photos so Screenshots search & Find Similar
+            // Marksheets/Receipts/UPI work almost immediately!
+            // =========================================================================
+            val remainingScreenshotOcr = dao.countUnindexedScreenshotOcr()
+            if (remainingScreenshotOcr > 0 && scope.isActive) {
+                var ssDone = 0
+                val ssStartMs = System.currentTimeMillis()
+                val ssWorkers = Runtime.getRuntime().availableProcessors().coerceIn(3, 5)
+                val ssRecognizers = List(ssWorkers) { ocrClassifier.createWorkerTextRecognizer() }
+                val ssThumbDim = if (remainingScreenshotOcr > 2000) 384 else 480
+                _progress.value = IndexingProgress(
+                    isRunning = true,
+                    indexedCount = 0,
+                    totalCount = remainingScreenshotOcr,
+                    stageNumber = 1,
+                    stageLabel = "Screenshots • Reading text…",
+                    statusMessage = "Indexing $remainingScreenshotOcr screenshots first…"
+                )
+                try {
+                    while (scope.isActive) {
+                        waitIfPausedOrLowBattery()
+                        val chunk = dao.getUnindexedScreenshotOcrBatch(STAGE2_CHUNK_SIZE)
+                        if (chunk.isEmpty()) break
+
+                        coroutineScope {
+                            val inputChannel = Channel<IndexedPhotoEntity>(capacity = STAGE2_CHANNEL_CAPACITY)
+                            val resultChannel = Channel<Stage2OcrResult>(capacity = STAGE2_CHANNEL_CAPACITY)
+
+                            val producer = launch(Dispatchers.IO) {
+                                for (photo in chunk) {
+                                    waitIfPausedOrLowBattery()
+                                    inputChannel.send(photo)
+                                }
+                                inputChannel.close()
+                            }
+
+                            val workers = ssRecognizers.map { recognizer ->
+                                launch(Dispatchers.Default) {
+                                    for (photo in inputChannel) {
+                                        waitIfPausedOrLowBattery()
+                                        val analyzed = analyzeStage2OcrAndDocs(
+                                            photo = photo,
+                                            thumbDim = ssThumbDim,
+                                            workerTextRecognizer = recognizer,
+                                            skipImageLabeling = true
+                                        )
+                                        resultChannel.send(analyzed)
+                                    }
+                                }
+                            }
+
+                            val closer = launch {
+                                workers.joinAll()
+                                resultChannel.close()
+                            }
+
+                            val commitBuffer = ArrayList<Stage2OcrResult>(STAGE2_COMMIT_SIZE)
+                            suspend fun flushSsBuffer() {
+                                if (commitBuffer.isEmpty()) return
+                                val batch = ArrayList(commitBuffer)
+                                commitBuffer.clear()
+                                database.withTransaction {
+                                    dao.updatePhotos(batch.map { it.updatedPhoto })
+                                }
+                                val ftsUpdates = batch.mapNotNull { it.ftsRecord }
+                                if (ftsUpdates.isNotEmpty()) {
+                                    database.upsertFtsBatch(ftsUpdates)
+                                }
+                                ssDone = (ssDone + batch.size).coerceAtMost(remainingScreenshotOcr)
+                                val elapsedSec = ((System.currentTimeMillis() - ssStartMs) / 1000f).coerceAtLeast(0.25f)
+                                val speed = ssDone / elapsedSec
+                                val rem = (remainingScreenshotOcr - ssDone).coerceAtLeast(0)
+                                val etaSec = if (speed > 0.5f) (rem / speed).toInt() else -1
+                                _progress.value = IndexingProgress(
+                                    isRunning = true,
+                                    isPaused = paused,
+                                    indexedCount = ssDone,
+                                    totalCount = remainingScreenshotOcr,
+                                    photosPerSecond = speed,
+                                    etaSeconds = etaSec,
+                                    currentFileName = batch.lastOrNull()?.updatedPhoto?.fileName.orEmpty(),
+                                    stageNumber = 1,
+                                    stageLabel = "Screenshots OCR",
+                                    statusMessage = "Screenshots indexed: $ssDone / $remainingScreenshotOcr"
+                                )
+                                val now = System.currentTimeMillis()
+                                if (now - lastNotificationTime >= 900L) {
+                                    lastNotificationTime = now
+                                    val etaLabel = formatShortEta(etaSec)
+                                    PhotoIndexingForegroundService.updateNotification(
+                                        context = context,
+                                        indexed = ssDone,
+                                        total = remainingScreenshotOcr,
+                                        subtitle = "Screenshots OCR · ${speed.toInt()}/sec$etaLabel · safe to close app",
+                                        isPaused = paused
+                                    )
+                                }
+                            }
+
+                            for (res in resultChannel) {
+                                commitBuffer.add(res)
+                                if (commitBuffer.size >= STAGE2_COMMIT_SIZE) {
+                                    flushSsBuffer()
+                                }
+                            }
+                            flushSsBuffer()
+                            producer.join()
+                            closer.join()
+                        }
+                    }
+                } finally {
+                    ssRecognizers.forEach { runCatching { it.close() } }
+                }
             }
 
             _progress.value = IndexingProgress(
@@ -523,12 +654,8 @@ class PhotoIndexingOrchestrator(
                 totalCount = totalLibraryCount,
                 stageNumber = 1,
                 stageLabel = "Indexing in background…",
-                statusMessage = "Scanning ${maxOf(remainingFaces, remainingOcr)} photo(s)…"
+                statusMessage = "Scanning ${maxOf(remainingFaces, dao.countUnindexedOcrPhotos())} photo(s)…"
             )
-
-            val faceThreshold = settings.faceMatchThreshold
-            var lastNotificationTime = 0L
-            val pipelineStartMs = System.currentTimeMillis()
 
             // =========================================================================
             // STAGE 1: MULTI-CORE NEURAL FACE RECOGNITION + SMART EXIF STREAM
@@ -1099,9 +1226,13 @@ class PhotoIndexingOrchestrator(
         var docCategory = photo.category
         var docConfidence = photo.categoryConfidence
         var ocrText = photo.ocrText
+        var visualSig = photo.visualSignature
 
         if (bitmap != null) {
             try {
+                if (visualSig.length != 28) {
+                    visualSig = com.example.data.ai.SimilarPhotoEngine.computeVisualSignatureFromBitmap(bitmap)
+                }
                 val docResult = ocrClassifier.analyze(
                     bitmap = bitmap,
                     fileName = photo.fileName,
@@ -1126,8 +1257,9 @@ class PhotoIndexingOrchestrator(
             category = docCategory,
             categoryConfidence = docConfidence,
             ocrText = ocrText,
+            visualSignature = visualSig,
             ocrIndexed = true,
-            isIndexed = true
+            isIndexed = photo.faceIndexed
         )
 
         return Stage2OcrResult(
@@ -1169,7 +1301,7 @@ class PhotoIndexingOrchestrator(
         clusterMutex: Mutex,
         inMemoryClusters: MutableList<InMemoryCluster>
     ): Pair<Long, Boolean> = clusterMutex.withLock {
-        val effectiveThreshold = threshold.coerceIn(0.66f, 0.88f)
+        val effectiveThreshold = threshold.coerceIn(0.62f, 0.86f)
         val hardCentroidFloor = effectiveThreshold - 0.04f
 
         var best: InMemoryCluster? = null
@@ -1327,7 +1459,7 @@ class PhotoIndexingOrchestrator(
     suspend fun reclusterStoredFacesCleanly(thresholdOverride: Float? = null): Int = reclusterMutex.withLock {
         withContext(Dispatchers.Default) {
             val rawThreshold = thresholdOverride ?: preferences.settingsFlow.first().faceMatchThreshold
-            val effectiveThreshold = rawThreshold.coerceIn(0.66f, 0.88f)
+            val effectiveThreshold = rawThreshold.coerceIn(0.62f, 0.86f)
             val hardCentroidFloor = effectiveThreshold - 0.04f
 
             val allFaces = dao.getAllFaces()

@@ -59,11 +59,11 @@ class PreferencesRepository(private val context: Context) {
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
         val savedThreshold = prefs[Keys.FACE_THRESHOLD]
         val savedClusterVer = prefs[Keys.FACE_CLUSTERING_VERSION] ?: 0
-        // Upgrade legacy overly-loose 0.62 default automatically to strict 0.72 anti-mixing default
+        // Calibrate MobileFaceNet threshold to 0.68f (zero stranger mixing + high same-person recall)
         val effectiveThreshold = when {
-            savedThreshold == null -> 0.72f
-            savedClusterVer < 3 && savedThreshold <= 0.65f -> 0.72f
-            else -> savedThreshold.coerceIn(0.58f, 0.88f)
+            savedThreshold == null -> 0.68f
+            savedClusterVer < 4 && (savedThreshold <= 0.65f || savedThreshold == 0.72f) -> 0.68f
+            else -> savedThreshold.coerceIn(0.58f, 0.86f)
         }
         AppSettings(
             faceMatchThreshold = effectiveThreshold,
