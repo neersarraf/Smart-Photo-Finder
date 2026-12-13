@@ -13,7 +13,8 @@ data class FtsRecord(
     val folderName: String,
     val city: String,
     val country: String,
-    val ocrText: String
+    val ocrText: String,
+    val aiTags: String = ""
 )
 
 @Database(
@@ -24,7 +25,7 @@ data class FtsRecord(
         FaceRejectionEntity::class,
         LocationCacheEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -36,9 +37,10 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
         folderName: String,
         city: String,
         country: String,
-        ocrText: String
+        ocrText: String,
+        aiTags: String = ""
     ) {
-        upsertFtsBatch(listOf(FtsRecord(photoId, fileName, folderName, city, country, ocrText)))
+        upsertFtsBatch(listOf(FtsRecord(photoId, fileName, folderName, city, country, ocrText, aiTags)))
     }
 
     fun upsertFtsBatch(records: List<FtsRecord>) {
@@ -49,7 +51,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
         try {
             val deleteStmt = db.compileStatement("DELETE FROM photo_ocr_fts WHERE rowid = ?")
             val insertStmt = db.compileStatement(
-                "INSERT INTO photo_ocr_fts(rowid, fileName, folderName, city, country, ocrText) VALUES (?, ?, ?, ?, ?, ?)"
+                "INSERT INTO photo_ocr_fts(rowid, fileName, folderName, city, country, ocrText, aiTags) VALUES (?, ?, ?, ?, ?, ?, ?)"
             )
             for (r in records) {
                 deleteStmt.bindLong(1, r.photoId)
@@ -62,6 +64,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                 insertStmt.bindString(4, r.city)
                 insertStmt.bindString(5, r.country)
                 insertStmt.bindString(6, r.ocrText)
+                insertStmt.bindString(7, r.aiTags)
                 insertStmt.executeInsert()
                 insertStmt.clearBindings()
             }
@@ -201,6 +204,15 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "indexed_photos", "aiTags", "TEXT NOT NULL DEFAULT ''")
+                // Recreate FTS virtual table with aiTags column on next open
+                db.execSQL("DROP TABLE IF EXISTS photo_ocr_fts")
+                ftsInitialized = false
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -208,7 +220,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                     SmartPhotoDatabase::class.java,
                     "smart_photo_finder.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
@@ -253,6 +265,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                             city,
                             country,
                             ocrText,
+                            aiTags,
                             tokenize='unicode61'
                         )
                         """.trimIndent()
@@ -266,6 +279,7 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                             city,
                             country,
                             ocrText,
+                            aiTags,
                             tokenize=unicode61
                         )
                         """.trimIndent()

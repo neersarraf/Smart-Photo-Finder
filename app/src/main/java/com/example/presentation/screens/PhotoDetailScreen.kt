@@ -92,6 +92,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
+import com.example.data.ai.PhotoSceneTagService
 import com.example.data.local.FaceClusterEntity
 import com.example.data.local.FaceWithClusterRow
 import com.example.data.local.IndexedPhotoEntity
@@ -102,6 +103,7 @@ import com.example.presentation.components.CategoryBadgePill
 import com.example.presentation.components.ContactPickerDialog
 import com.example.presentation.components.MediaActionHelper
 import com.example.presentation.components.NamePersonDialog
+import com.example.presentation.components.PersonFaceAvatar
 import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 import kotlinx.coroutines.flow.Flow
@@ -121,6 +123,9 @@ fun PhotoDetailScreen(
     onBack: () -> Unit,
     onToggleFavorite: (Long, Boolean) -> Unit,
     onFindSimilar: (Long) -> Unit,
+    onFindPersonInPhoto: (Long) -> Unit = {},
+    onEnsurePhotoAnalyzed: (Long) -> Unit = {},
+    onSearchByTag: (String) -> Unit = {},
     onOverrideCategory: (Long, PhotoCategory) -> Unit,
     onFilterByCluster: (Long) -> Unit,
     onRenameCluster: (Long, String) -> Unit = { _, _ -> },
@@ -181,6 +186,13 @@ fun PhotoDetailScreen(
 
     LaunchedEffect(pagerState.currentPage) {
         isCurrentPageZoomed = false
+    }
+
+    // Trigger fast on-demand offline AI face + scene recognition when opening an unanalyzed photo
+    LaunchedEffect(photo.id) {
+        if (!photo.faceIndexed || photo.aiTags.isBlank()) {
+            onEnsurePhotoAnalyzed(photo.id)
+        }
     }
 
     val contactsPermLauncher = rememberLauncherForActivityResult(
@@ -519,14 +531,13 @@ fun PhotoDetailScreen(
                             ) {
                                 if (faces.isNotEmpty()) {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("People", style = MaterialTheme.typography.titleSmall)
+                                        Text("People · Tap to see all photos", style = MaterialTheme.typography.titleSmall)
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             faces.forEach { face ->
                                                 val label = face.contactName ?: face.displayName ?: "Person"
-                                                val thumbFile = face.faceThumbPath?.let { java.io.File(it) }?.takeIf { it.exists() }
                                                 Surface(
                                                     shape = RoundedCornerShape(999.dp),
                                                     color = MaterialTheme.colorScheme.surfaceVariant
@@ -536,33 +547,28 @@ fun PhotoDetailScreen(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(7.dp)
                                                     ) {
-                                                        if (thumbFile != null) {
-                                                            AsyncImage(
-                                                                model = ImageRequest.Builder(context)
-                                                                    .data(thumbFile)
-                                                                    .size(96)
-                                                                    .build(),
-                                                                contentDescription = label,
-                                                                contentScale = ContentScale.Crop,
-                                                                modifier = Modifier
-                                                                    .size(28.dp)
-                                                                    .background(MaterialTheme.colorScheme.surface, CircleShape)
-                                                                    .graphicsLayer { clip = true; shape = CircleShape }
-                                                            )
-                                                        } else {
-                                                            Icon(
-                                                                imageVector = Icons.Filled.Face,
-                                                                contentDescription = null,
-                                                                tint = MaterialTheme.colorScheme.primary,
-                                                                modifier = Modifier.size(20.dp)
-                                                            )
-                                                        }
-                                                        Text(
-                                                            text = label,
-                                                            style = MaterialTheme.typography.labelLarge,
+                                                        PersonFaceAvatar(
+                                                            thumbPath = face.faceThumbPath,
+                                                            fallbackPhotoUri = photo.contentUri,
+                                                            contentDescription = label,
+                                                            size = 30.dp,
+                                                            boxLeft = face.boxLeft,
+                                                            boxTop = face.boxTop,
+                                                            boxWidth = face.boxWidth,
+                                                            boxHeight = face.boxHeight,
+                                                            cacheKey = "df_${face.faceId}_${photo.id}",
                                                             modifier = Modifier.clickable {
                                                                 face.clusterId?.let(onFilterByCluster)
                                                             }
+                                                        )
+                                                        Text(
+                                                            text = label,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            modifier = Modifier
+                                                                .clickable {
+                                                                    face.clusterId?.let(onFilterByCluster)
+                                                                }
+                                                                .testTag("detail_person_pill_${face.faceId}")
                                                         )
                                                         if (face.clusterId != null) {
                                                             val clusterObj = allClusters.firstOrNull { it.id == face.clusterId }
@@ -587,6 +593,48 @@ fun PhotoDetailScreen(
                                                             modifier = Modifier.clickable {
                                                                 reassignFaceTarget = face
                                                             }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val aiTagList = remember(photo.aiTags) {
+                                    PhotoSceneTagService.parseTags(photo.aiTags)
+                                }
+                                if (aiTagList.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("AI Recognized · Tap to search", style = MaterialTheme.typography.titleSmall)
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            aiTagList.forEach { tag ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .clickable { onSearchByTag(tag) }
+                                                        .testTag("detail_ai_tag_${tag.lowercase().replace(' ', '_')}")
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.AutoAwesome,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                        Text(
+                                                            text = tag,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = MaterialTheme.colorScheme.onSecondaryContainer
                                                         )
                                                     }
                                                 }
@@ -663,7 +711,7 @@ fun PhotoDetailScreen(
                     }
                 }
 
-                // Sleek 5-item Bottom Action Bar (Edit · Similar · Share · Info · Delete)
+                // Flagship Bottom Action Bar (Person · Similar · Edit · Share · Info · Delete)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -675,17 +723,20 @@ fun PhotoDetailScreen(
                             }
                         )
                         .navigationBarsPadding()
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val barTint = if (detailsExpanded) MaterialTheme.colorScheme.onSurface else Color.White
                     LightboxActionItem(
-                        icon = Icons.Filled.AutoAwesome,
-                        label = "Edit",
+                        icon = Icons.Filled.Face,
+                        label = "Person",
                         tint = barTint,
-                        testTag = "detail_open_studio_button",
-                        onClick = { onOpenPhotoStudio(photo.id) }
+                        isBusy = isFindingSimilar,
+                        testTag = "detail_find_person_button",
+                        onClick = {
+                            if (!isFindingSimilar) onFindPersonInPhoto(photo.id)
+                        }
                     )
                     LightboxActionItem(
                         icon = Icons.Filled.FilterNone,
@@ -696,6 +747,13 @@ fun PhotoDetailScreen(
                         onClick = {
                             if (!isFindingSimilar) onFindSimilar(photo.id)
                         }
+                    )
+                    LightboxActionItem(
+                        icon = Icons.Filled.AutoAwesome,
+                        label = "Edit",
+                        tint = barTint,
+                        testTag = "detail_open_studio_button",
+                        onClick = { onOpenPhotoStudio(photo.id) }
                     )
                     LightboxActionItem(
                         icon = Icons.Filled.Share,

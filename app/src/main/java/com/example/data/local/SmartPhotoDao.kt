@@ -203,6 +203,24 @@ interface SmartPhotoDao {
         visualSignature: String
     )
 
+    @Query("UPDATE indexed_photos SET aiTags = :aiTags WHERE id = :photoId")
+    suspend fun updateOnDemandAiTags(photoId: Long, aiTags: String)
+
+    @Query(
+        """
+        UPDATE indexed_photos
+        SET faceCount = :faceCount,
+            faceIndexed = 1,
+            aiTags = CASE WHEN :aiTags != '' THEN :aiTags ELSE aiTags END,
+            isIndexed = CASE WHEN ocrIndexed = 1 THEN 1 ELSE isIndexed END
+        WHERE id = :photoId
+        """
+    )
+    suspend fun updateOnDemandFaceAndTags(photoId: Long, faceCount: Int, aiTags: String)
+
+    @Query("SELECT aiTags FROM indexed_photos WHERE aiTags != '' ORDER BY createdAt DESC LIMIT :limit")
+    fun observeRecentAiTags(limit: Int = 800): Flow<List<String>>
+
     @Query("SELECT * FROM indexed_photos ORDER BY createdAt DESC")
     suspend fun getAllPhotosSnapshot(): List<IndexedPhotoEntity>
 
@@ -254,7 +272,7 @@ interface SmartPhotoDao {
     @Query("DELETE FROM indexed_photos WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
 
-    @Query("UPDATE indexed_photos SET isIndexed = 0, faceIndexed = 0, ocrIndexed = 0, ocrText = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0, visualSignature = ''")
+    @Query("UPDATE indexed_photos SET isIndexed = 0, faceIndexed = 0, ocrIndexed = 0, ocrText = '', aiTags = '', faceCount = 0, category = 'PHOTO', categoryConfidence = 0, visualSignature = ''")
     suspend fun resetAllIndexingFlags()
 
     @Query("UPDATE indexed_photos SET faceIndexed = 0, faceCount = 0")

@@ -59,7 +59,8 @@ data class IndexedPhotoEntity(
     val faceIndexed: Boolean = false,
     val ocrIndexed: Boolean = false,
     val isFavorite: Boolean = false,
-    val visualSignature: String = ""
+    val visualSignature: String = "",
+    val aiTags: String = ""
 ) {
     val effectiveCategory: PhotoCategory
         get() = PhotoCategory.fromDb(userOverrideCategory ?: category)

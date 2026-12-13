@@ -254,6 +254,8 @@ fun HomeSearchScreen(
     onClearRecentSearches: () -> Unit = {},
     onFindSimilarByUri: (Uri) -> Unit = {},
     onFindSimilarByPhotoId: (Long) -> Unit = {},
+    onFindPersonByUri: (Uri) -> Unit = {},
+    topSceneTags: List<String> = emptyList(),
     onRemovePhotosFromPerson: (List<Long>, Long) -> Unit = { _, _ -> },
     onOpenCleanupMode: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {},
@@ -340,6 +342,12 @@ fun HomeSearchScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) onFindSimilarByUri(uri)
+    }
+
+    val personReferencePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onFindPersonByUri(uri)
     }
 
     if (showCleanupSheet) {
@@ -607,6 +615,47 @@ fun HomeSearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    item(key = "find_person_by_photo_action") {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                if (!visualSearchBusy) {
+                                    personReferencePicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                if (visualSearchBusy) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Face,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            },
+                            label = {
+                                Text(
+                                    text = if (visualSearchBusy) "Finding…" else "Find Person",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
+                                labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                iconColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier.testTag("quick_chip_find_person")
+                        )
+                    }
+
                     item(key = "find_similar_action") {
                         FilterChip(
                             selected = criteria.visualMatchedPhotoIds != null,
@@ -768,6 +817,37 @@ fun HomeSearchScreen(
                             ) {
                                 Text("Clear", style = MaterialTheme.typography.labelMedium)
                             }
+                        }
+                    }
+                }
+
+                // Auto-Recognized Offline AI Scene Chips (shown when search field is focused and empty)
+                if (searchFocused && criteria.searchQuery.isBlank() && topSceneTags.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.testTag("home_ai_scene_suggestions_row")
+                    ) {
+                        items(topSceneTags, key = { "scene_$it" }) { tag ->
+                            InputChip(
+                                selected = false,
+                                onClick = {
+                                    onSearchQueryChange(tag)
+                                    onCommitSearchHistory(tag)
+                                    focusManager.clearFocus()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                },
+                                label = { Text(tag, style = MaterialTheme.typography.labelMedium) },
+                                modifier = Modifier.testTag("scene_chip_${tag.lowercase().replace(' ', '_')}")
+                            )
                         }
                     }
                 }

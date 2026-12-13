@@ -63,6 +63,7 @@ import com.example.presentation.navigation.PhotoDetailRoute
 import com.example.presentation.navigation.PhotoStudioRoute
 import com.example.presentation.navigation.PlacesRoute
 import com.example.presentation.navigation.SettingsRoute
+import com.example.presentation.components.PickFaceToSearchDialog
 import com.example.presentation.screens.AdvancedFilterBottomSheet
 import com.example.presentation.screens.CameraSearchScreen
 import com.example.presentation.screens.DocumentsHubScreen
@@ -152,6 +153,8 @@ private fun SmartPhotoLoadedContent(
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
+    val topSceneTags by viewModel.topSceneTags.collectAsStateWithLifecycle()
+    val pendingFacePickChoices by viewModel.pendingFacePickChoices.collectAsStateWithLifecycle()
     val cleanupSummary by viewModel.cleanupSummary.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -225,6 +228,14 @@ private fun SmartPhotoLoadedContent(
                     showFilterSheet = false
                 },
                 onDismiss = { showFilterSheet = false }
+            )
+        }
+
+        if (pendingFacePickChoices.isNotEmpty()) {
+            PickFaceToSearchDialog(
+                faces = pendingFacePickChoices,
+                onSelectFace = viewModel::selectFaceChoiceToSearch,
+                onDismiss = viewModel::dismissFacePickChoices
             )
         }
 
@@ -401,6 +412,8 @@ private fun SmartPhotoLoadedContent(
                                     onClearRecentSearches = viewModel::clearRecentSearches,
                                     onFindSimilarByUri = { uri -> viewModel.findSimilarToGalleryUri(uri) },
                                     onFindSimilarByPhotoId = { photoId -> viewModel.findSimilarToPhoto(photoId) },
+                                    onFindPersonByUri = { uri -> viewModel.runGalleryPhotoFaceSearch(uri) },
+                                    topSceneTags = topSceneTags,
                                     onRemovePhotosFromPerson = viewModel::removeSelectedPhotosFromPerson,
                                     onOpenCleanupMode = viewModel::openCleanupFilter,
                                     onShowMessage = viewModel::showMessage
@@ -555,6 +568,16 @@ private fun SmartPhotoLoadedContent(
                                         viewModel.findSimilarToPhoto(photoId) { found ->
                                             if (found) navController.popBackStack()
                                         }
+                                    },
+                                    onFindPersonInPhoto = { photoId ->
+                                        viewModel.findPersonFromPhotoId(photoId) { found ->
+                                            if (found) navController.popBackStack()
+                                        }
+                                    },
+                                    onEnsurePhotoAnalyzed = viewModel::ensurePhotoAnalyzed,
+                                    onSearchByTag = { tag ->
+                                        viewModel.searchByAiTag(tag)
+                                        navController.popBackStack()
                                     },
                                     onOverrideCategory = viewModel::overridePhotoCategory,
                                     onFilterByCluster = { clusterId ->

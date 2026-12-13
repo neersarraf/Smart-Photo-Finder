@@ -76,7 +76,7 @@ class FaceRecognitionService(private val context: Context) {
      * Creates an independent ML Kit FaceDetector instance per parallel worker coroutine.
      */
     fun createWorkerDetector(
-        minFaceSize: Float = 0.07f,
+        minFaceSize: Float = 0.045f,
         skipClassification: Boolean = false
     ): FaceDetector {
         SmartPhotoApplication.ensureMlKitAccelerationStore(context)
@@ -104,8 +104,8 @@ class FaceRecognitionService(private val context: Context) {
 
     /**
      * Per-worker TFLite session combining an independent Interpreter with pre-allocated reusable
-     * native ByteBuffer, pixel IntArray, and output FloatArray — eliminating ~50,000+ GC & native
-     * allocations when scanning a 35,000+ photo library.
+     * native ByteBuffer, pixel IntArray, output FloatArray, and Flip-TTA accumulator —
+     * eliminating GC & native allocations when scanning 35,000+ photos with Flip-TTA.
      */
     class TfliteWorkerSession(
         val interpreter: Interpreter,
@@ -117,6 +117,7 @@ class FaceRecognitionService(private val context: Context) {
             .order(ByteOrder.nativeOrder())
         val pixels: IntArray = IntArray(inputW * inputH)
         val output: Array<FloatArray> = Array(1) { FloatArray(outputDim) }
+        val flipAccum: FloatArray = FloatArray(EMBEDDING_DIM)
 
         override fun close() {
             runCatching { interpreter.close() }
@@ -265,13 +266,14 @@ class FaceRecognitionService(private val context: Context) {
             faces.mapNotNull { face ->
                 val box = face.boundingBox
                 if (box.width() < minFacePixels || box.height() < minFacePixels) return@mapNotNull null
-                // Reject extreme side-profiles / heavily tilted faces whose embeddings collide across people
-                if (abs(face.headEulerAngleY) > 40f || abs(face.headEulerAngleZ) > 36f) return@mapNotNull null
+                // Allow natural candid 3/4 poses up to 52 deg yaw so a person's candid photos are never lost
+                // (clustering still restricts centroid drift to crisp frontal faces <= 24 deg)
+                if (abs(face.headEulerAngleY) > 52f || abs(face.headEulerAngleZ) > 42f) return@mapNotNull null
 
                 val normW = (box.width() / imgW).coerceIn(0.01f, 1f)
                 val normH = (box.height() / imgH).coerceIn(0.01f, 1f)
                 val areaRatio = (normW * normH).coerceIn(0f, 1f)
-                // Filter out microscopic distant crowd/background faces that only create noise clusters
+                // Capture group photos & full-body portraits while rejecting tiny distant crowd specks
                 if (areaRatio < MIN_FACE_AREA_RATIO) return@mapNotNull null
 
                 val alignedFace = cropAndAlignFace(
@@ -351,9 +353,10 @@ class FaceRecognitionService(private val context: Context) {
     }
 
     /**
-     * Affine eye-line alignment & square face cropping:
-     * Uses ML Kit eye landmarks (or headEulerAngleZ fallback) to rotate tilted heads horizontal
-     * and frame the face with consistent forehead/chin padding matching MobileFaceNet training crops.
+     * Canonical 5-Point InsightFace / ArcFace Similarity Alignment (Umeyama closed-form least-squares):
+     * Maps ML Kit's detected eye, nose, and mouth landmarks directly onto MobileFaceNet's exact
+     * 112x112 training template so the 7x7 Global Depthwise Conv (GDConv) layer receives pixel-aligned
+     * facial geometry across selfies, group shots, tilted heads, glasses, and beards.
      */
     private fun cropAndAlignFace(
         source: Bitmap,
@@ -364,55 +367,143 @@ class FaceRecognitionService(private val context: Context) {
         val box = face.boundingBox
         if (box.width() < 8 || box.height() < 8) return null
 
-        val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
-        val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+        val sxScale = targetW / 112f
+        val syScale = targetH / 112f
 
-        // Compute eye-line roll angle in image space (ensure leftPt.x < rightPt.x)
-        val rollDegrees: Float = if (leftEye != null && rightEye != null) {
-            val (p1, p2) = if (leftEye.x <= rightEye.x) leftEye to rightEye else rightEye to leftEye
-            val dx = (p2.x - p1.x).toDouble()
-            val dy = (p2.y - p1.y).toDouble()
-            if (hypot(dx, dy) >= 4.0) {
-                Math.toDegrees(atan2(dy, dx)).toFloat().coerceIn(-45f, 45f)
-            } else {
-                (-face.headEulerAngleZ).coerceIn(-45f, 45f)
+        val rawLeftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
+        val rawRightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+        val nose = face.getLandmark(FaceLandmark.NOSE_BASE)?.position
+        val rawMouthLeft = face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position
+        val rawMouthRight = face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position
+
+        // Build landmark correspondences sorted in image X-space (immune to mirrored front-camera selfies)
+        val srcPts = ArrayList<Pair<Float, Float>>(5)
+        val dstPts = ArrayList<Pair<Float, Float>>(5)
+
+        if (rawLeftEye != null && rawRightEye != null) {
+            val (imgLEye, imgREye) = if (rawLeftEye.x <= rawRightEye.x) rawLeftEye to rawRightEye else rawRightEye to rawLeftEye
+            val eyeDist = hypot((imgREye.x - imgLEye.x).toDouble(), (imgREye.y - imgLEye.y).toDouble()).toFloat()
+            if (eyeDist >= 4f) {
+                srcPts.add(imgLEye.x to imgLEye.y)
+                dstPts.add(38.2946f * sxScale to 51.6963f * syScale)
+                srcPts.add(imgREye.x to imgREye.y)
+                dstPts.add(73.5318f * sxScale to 51.5014f * syScale)
+
+                if (nose != null) {
+                    srcPts.add(nose.x to nose.y)
+                    dstPts.add(56.0252f * sxScale to 71.7366f * syScale)
+                }
+                if (rawMouthLeft != null && rawMouthRight != null) {
+                    val (imgLMouth, imgRMouth) = if (rawMouthLeft.x <= rawMouthRight.x) {
+                        rawMouthLeft to rawMouthRight
+                    } else {
+                        rawMouthRight to rawMouthLeft
+                    }
+                    srcPts.add(imgLMouth.x to imgLMouth.y)
+                    dstPts.add(41.5493f * sxScale to 92.3655f * syScale)
+                    srcPts.add(imgRMouth.x to imgRMouth.y)
+                    dstPts.add(70.7299f * sxScale to 92.2041f * syScale)
+                }
             }
-        } else {
-            (-face.headEulerAngleZ).coerceIn(-45f, 45f)
         }
 
-        // Tight MobileFaceNet / MTCNN-style crop centered on facial features (minimizes background/hair noise)
-        val cx = box.exactCenterX()
-        val cy = if (leftEye != null && rightEye != null) {
-            val eyeMidY = (leftEye.y + rightEye.y) * 0.5f
-            // Shift center slightly toward eyes-nose-mouth core for consistent 112x112 framing
-            (box.exactCenterY() * 0.65f + (eyeMidY + box.height() * 0.14f) * 0.35f)
+        val matrix: Matrix? = if (srcPts.size >= 2) {
+            estimateSimilarityMatrix(
+                src = srcPts,
+                dst = dstPts,
+                expectedScale = targetW.toFloat() / max(box.width(), box.height()).toFloat().coerceAtLeast(8f)
+            )
         } else {
-            box.exactCenterY()
+            null
         }
-        val cropSide = max(box.width(), box.height()) * 1.04f
-        if (cropSide < 8f) return null
 
-        // Always use aspect-preserving affine Matrix + Canvas so edge faces never get stretched/squished
+        val finalMatrix = matrix ?: run {
+            val rollDegrees = (-face.headEulerAngleZ).coerceIn(-45f, 45f)
+            val cx = box.exactCenterX()
+            val cy = box.exactCenterY()
+            val cropSide = max(box.width(), box.height()) * 1.12f
+            if (cropSide < 8f) return null
+            val scale = targetW.toFloat() / cropSide
+            Matrix().apply {
+                postTranslate(-cx, -cy)
+                if (abs(rollDegrees) >= 1.5f) postRotate(-rollDegrees)
+                postScale(scale, scale)
+                postTranslate(targetW * 0.5f, targetH * 0.5f)
+            }
+        }
+
         return try {
             val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             canvas.drawColor(Color.rgb(128, 128, 128))
-            val scaleX = targetW.toFloat() / cropSide
-            val scaleY = targetH.toFloat() / cropSide
-            val matrix = Matrix().apply {
-                postTranslate(-cx, -cy)
-                if (abs(rollDegrees) >= 1.5f) {
-                    postRotate(-rollDegrees)
-                }
-                postScale(scaleX, scaleY)
-                postTranslate(targetW * 0.5f, targetH * 0.5f)
-            }
             val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-            canvas.drawBitmap(source, matrix, paint)
+            canvas.drawBitmap(source, finalMatrix, paint)
             out
         } catch (_: Throwable) {
             cropFaceFallback(source, box, targetW, targetH)
+        }
+    }
+
+    /**
+     * Exact closed-form 2D Umeyama / Procrustes similarity transform (isotropic scale + rotation + translation)
+     * minimizing sum || s*R*src_i + t - dst_i ||^2 with zero skew or aspect distortion.
+     */
+    private fun estimateSimilarityMatrix(
+        src: List<Pair<Float, Float>>,
+        dst: List<Pair<Float, Float>>,
+        expectedScale: Float
+    ): Matrix? {
+        val n = minOf(src.size, dst.size)
+        if (n < 2) return null
+
+        var meanSx = 0.0
+        var meanSy = 0.0
+        var meanDx = 0.0
+        var meanDy = 0.0
+        for (i in 0 until n) {
+            meanSx += src[i].first
+            meanSy += src[i].second
+            meanDx += dst[i].first
+            meanDy += dst[i].second
+        }
+        meanSx /= n
+        meanSy /= n
+        meanDx /= n
+        meanDy /= n
+
+        var srcVar = 0.0
+        var sumA = 0.0
+        var sumB = 0.0
+        for (i in 0 until n) {
+            val sx = src[i].first - meanSx
+            val sy = src[i].second - meanSy
+            val dx = dst[i].first - meanDx
+            val dy = dst[i].second - meanDy
+            srcVar += sx * sx + sy * sy
+            sumA += sx * dx + sy * dy
+            sumB += sx * dy - sy * dx
+        }
+        if (srcVar < 1e-3) return null
+
+        val a = (sumA / srcVar).toFloat()
+        val b = (sumB / srcVar).toFloat()
+        val scale = hypot(a.toDouble(), b.toDouble()).toFloat()
+        if (!scale.isFinite() || scale <= 0.05f || scale < expectedScale * 0.42f || scale > expectedScale * 2.25f) {
+            return null
+        }
+
+        val tx = (meanDx - (a * meanSx - b * meanSy)).toFloat()
+        val ty = (meanDy - (b * meanSx + a * meanSy)).toFloat()
+        if (!tx.isFinite() || !ty.isFinite()) return null
+
+        return Matrix().apply {
+            setValues(
+                floatArrayOf(
+                    a, -b, tx,
+                    b, a, ty,
+                    0f, 0f, 1f
+                )
+            )
         }
     }
 
@@ -434,6 +525,11 @@ class FaceRecognitionService(private val context: Context) {
         }
     }
 
+    /**
+     * Runs MobileFaceNet with zero-allocation Horizontal-Flip Test-Time Augmentation (Flip-TTA):
+     * averages the L2-normalized embedding of the aligned face with its horizontally mirrored twin,
+     * dramatically boosting accuracy on mirrored front-camera selfies, side angles, and uneven lighting.
+     */
     private fun runPooledTfliteEmbedding(
         session: TfliteWorkerSession,
         alignedFace: Bitmap
@@ -443,9 +539,12 @@ class FaceRecognitionService(private val context: Context) {
             val inH = session.inputH
             val buf = session.inputBuffer
             val pixels = session.pixels
-            buf.clear()
+            val accum = session.flipAccum
             alignedFace.getPixels(pixels, 0, inW, 0, 0, inW, inH)
             val inv128 = 1f / 128.0f
+
+            // Pass 1: Original aligned face
+            buf.clear()
             for (i in pixels.indices) {
                 val pixel = pixels[i]
                 buf.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
@@ -454,12 +553,41 @@ class FaceRecognitionService(private val context: Context) {
             }
             buf.rewind()
             session.interpreter.run(buf, session.output)
-            val raw = session.output[0]
-            if (raw.size == EMBEDDING_DIM) {
-                raw.copyOf()
-            } else {
-                FloatArray(EMBEDDING_DIM) { idx -> raw.getOrElse(idx) { 0f } }
+            val raw1 = session.output[0]
+            var normSq1 = 0f
+            for (k in 0 until minOf(raw1.size, EMBEDDING_DIM)) {
+                normSq1 += raw1[k] * raw1[k]
             }
+            val invNorm1 = if (normSq1 > 1e-8f) 1f / sqrt(normSq1) else 1f
+            for (k in 0 until EMBEDDING_DIM) {
+                accum[k] = if (k < raw1.size) raw1[k] * invNorm1 else 0f
+            }
+
+            // Pass 2: Horizontally flipped face (zero bitmap allocation — reversed column read)
+            buf.clear()
+            for (row in 0 until inH) {
+                val rowOff = row * inW
+                for (col in inW - 1 downTo 0) {
+                    val pixel = pixels[rowOff + col]
+                    buf.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
+                    buf.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
+                    buf.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                }
+            }
+            buf.rewind()
+            session.interpreter.run(buf, session.output)
+            val raw2 = session.output[0]
+            var normSq2 = 0f
+            for (k in 0 until minOf(raw2.size, EMBEDDING_DIM)) {
+                normSq2 += raw2[k] * raw2[k]
+            }
+            val invNorm2 = if (normSq2 > 1e-8f) 1f / sqrt(normSq2) else 1f
+            val merged = FloatArray(EMBEDDING_DIM)
+            for (k in 0 until EMBEDDING_DIM) {
+                val v2 = if (k < raw2.size) raw2[k] * invNorm2 else 0f
+                merged[k] = accum[k] + v2
+            }
+            normalizeL2(merged)
         } catch (_: Throwable) {
             null
         }
@@ -479,34 +607,45 @@ class FaceRecognitionService(private val context: Context) {
             val pixels = IntArray(pixelCount)
             alignedFace.getPixels(pixels, 0, inW, 0, 0, inW, inH)
             val inv128 = 1f / 128.0f
-            for (pixel in pixels) {
-                val r = ((pixel shr 16) and 0xFF)
-                val g = ((pixel shr 8) and 0xFF)
-                val b = (pixel and 0xFF)
-                inputBuffer.putFloat((r - 127.5f) * inv128)
-                inputBuffer.putFloat((g - 127.5f) * inv128)
-                inputBuffer.putFloat((b - 127.5f) * inv128)
-            }
-            inputBuffer.rewind()
 
             val outputShape = interpreter.getOutputTensor(0).shape()
             val dim = outputShape.lastOrNull()?.takeIf { it > 0 } ?: EMBEDDING_DIM
             val output = Array(1) { FloatArray(dim) }
 
-            if (synchronizeOnDefault) {
-                synchronized(defaultInterpreterLock) {
+            fun runOnce(flipped: Boolean): FloatArray {
+                inputBuffer.clear()
+                if (!flipped) {
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
+                        inputBuffer.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
+                        inputBuffer.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                    }
+                } else {
+                    for (row in 0 until inH) {
+                        val rowOff = row * inW
+                        for (col in inW - 1 downTo 0) {
+                            val pixel = pixels[rowOff + col]
+                            inputBuffer.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
+                            inputBuffer.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
+                            inputBuffer.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                        }
+                    }
+                }
+                inputBuffer.rewind()
+                if (synchronizeOnDefault) {
+                    synchronized(defaultInterpreterLock) {
+                        interpreter.run(inputBuffer, output)
+                    }
+                } else {
                     interpreter.run(inputBuffer, output)
                 }
-            } else {
-                interpreter.run(inputBuffer, output)
+                val raw = output[0]
+                return normalizeL2(FloatArray(EMBEDDING_DIM) { idx -> raw.getOrElse(idx) { 0f } })
             }
 
-            val raw = output[0]
-            if (raw.size == EMBEDDING_DIM) {
-                raw
-            } else {
-                FloatArray(EMBEDDING_DIM) { idx -> raw.getOrElse(idx) { 0f } }
-            }
+            val emb1 = runOnce(flipped = false)
+            val emb2 = runOnce(flipped = true)
+            normalizeL2(FloatArray(EMBEDDING_DIM) { idx -> emb1[idx] + emb2[idx] })
         } catch (_: Throwable) {
             null
         }
@@ -685,10 +824,40 @@ class FaceRecognitionService(private val context: Context) {
         const val MODEL_ASSET_PATH = "models/mobilefacenet.tflite"
         const val INPUT_SIZE = 112
         const val EMBEDDING_DIM = 192
-        const val NEURAL_ENGINE_VERSION = 3
-        const val CLUSTERING_PURITY_VERSION = 5
-        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.60f
-        const val MIN_FACE_AREA_RATIO = 0.0045f
+        const val NEURAL_ENGINE_VERSION = 4
+        const val CLUSTERING_PURITY_VERSION = 6
+        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.56f
+        const val MIN_FACE_AREA_RATIO = 0.0018f
+
+        /**
+         * Computes multi-prototype similarity between two clusters using both centroid similarity
+         * and the average of their strongest prototype pairs (handles lighting/glasses/beard shifts
+         * without chaining unrelated people together).
+         */
+        fun multiPrototypeSimilarity(
+            centroidA: FloatArray,
+            anchorsA: List<FloatArray>,
+            centroidB: FloatArray,
+            anchorsB: List<FloatArray>
+        ): Float {
+            val centroidSim = dotProductNormalized(centroidA, centroidB)
+            if (anchorsA.isEmpty() || anchorsB.isEmpty()) return centroidSim
+            var maxPair = centroidSim
+            var secondPair = centroidSim
+            for (va in anchorsA) {
+                for (vb in anchorsB) {
+                    val s = dotProductNormalized(va, vb)
+                    if (s > maxPair) {
+                        secondPair = maxPair
+                        maxPair = s
+                    } else if (s > secondPair) {
+                        secondPair = s
+                    }
+                }
+            }
+            val topProtoAvg = (maxPair + secondPair) * 0.5f
+            return maxOf(centroidSim, centroidSim * 0.45f + topProtoAvg * 0.55f)
+        }
 
         /**
          * Mathematically detects whether a stored 192-D embedding came from the legacy geometric

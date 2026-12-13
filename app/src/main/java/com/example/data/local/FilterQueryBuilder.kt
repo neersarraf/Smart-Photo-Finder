@@ -2,6 +2,7 @@ package com.example.data.local
 
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteQuery
+import com.example.data.ai.PhotoSceneTagService
 import com.example.domain.model.DatePreset
 import com.example.domain.model.FaceFilterMode
 import com.example.domain.model.LocationFilterMode
@@ -363,7 +364,8 @@ object FilterQueryBuilder {
             p.createdAt, p.modifiedAt, p.latitude, p.longitude, p.city, p.state, p.country,
             p.category, p.categoryConfidence, p.userOverrideCategory, p.faceCount,
             '' AS ocrText, p.hasExifCamera, p.cameraMakeModel, p.sizeHash,
-            p.isIndexed, p.faceIndexed, p.ocrIndexed, p.isFavorite, '' AS visualSignature
+            p.isIndexed, p.faceIndexed, p.ocrIndexed, p.isFavorite, '' AS visualSignature,
+            p.aiTags
         """.trimIndent()
 
         return SimpleSQLiteQuery("SELECT $lightweightCols FROM indexed_photos p$whereSql$orderSql$limitSql", args.toTypedArray())
@@ -407,6 +409,8 @@ object FilterQueryBuilder {
         args.add(likeArg)
         outParts.add("p.ocrText LIKE ?")
         args.add(likeArg)
+        outParts.add("p.aiTags LIKE ?")
+        args.add(likeArg)
         outParts.add("p.city LIKE ?")
         args.add(likeArg)
         outParts.add("p.country LIKE ?")
@@ -424,12 +428,30 @@ object FilterQueryBuilder {
         args.add(likeArg)
         args.add(likeArg)
 
-        when (rawToken.lowercase()) {
-            "smiling", "smile", "happy" -> {
+        // Bilingual English + Hinglish visual/scene synonym expansion (e.g. "kutta" -> Dog, "khana" -> Food)
+        val rawLower = rawToken.lowercase()
+        val expandedSynonyms = PhotoSceneTagService.expandSearchSynonyms(rawLower)
+        for (syn in expandedSynonyms) {
+            if (syn == rawLower) continue
+            val synLike = "%$syn%"
+            outParts.add("p.aiTags LIKE ?")
+            args.add(synLike)
+            outParts.add("p.ocrText LIKE ?")
+            args.add(synLike)
+        }
+
+        when (rawLower) {
+            "smiling", "smile", "happy", "hasi", "muskaan" -> {
                 outParts.add("EXISTS (SELECT 1 FROM photo_faces pf_s WHERE pf_s.photoId = p.id AND pf_s.smilingProb >= 0.60)")
             }
             "selfie", "selfies" -> {
                 outParts.add("(p.faceCount >= 1 AND EXISTS (SELECT 1 FROM photo_faces pf_c WHERE pf_c.photoId = p.id AND pf_c.faceAreaRatio >= 0.055))")
+            }
+            "group", "family", "parivar", "dost", "friends" -> {
+                outParts.add("p.faceCount >= 3")
+            }
+            "couple", "jodi" -> {
+                outParts.add("p.faceCount = 2")
             }
         }
     }
@@ -508,6 +530,9 @@ object FilterQueryBuilder {
         }
         if (stripPhrase(Regex("\\b(whiteboards?)\\b", RegexOption.IGNORE_CASE))) {
             cats.add(com.example.domain.model.PhotoCategory.WHITEBOARD)
+        }
+        if (stripPhrase(Regex("\\b(id\\s+cards?)\\b", RegexOption.IGNORE_CASE))) {
+            cats.add(com.example.domain.model.PhotoCategory.ID_CARD)
         }
 
         // Strip common filler prepositions only when other words remain (e.g. "Rahul in Delhi" -> "Rahul Delhi")

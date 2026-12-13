@@ -625,13 +625,13 @@ fun SettingsScreen(
                                     )
                                 }
                                 Slider(
-                                    value = settings.faceMatchThreshold.coerceIn(0.58f, 0.88f),
+                                    value = settings.faceMatchThreshold.coerceIn(0.48f, 0.82f),
                                     onValueChange = onFaceThresholdChange,
-                                    valueRange = 0.58f..0.88f,
+                                    valueRange = 0.48f..0.82f,
                                     modifier = Modifier.testTag("face_threshold_slider")
                                 )
                                 Text(
-                                    text = "Higher is stricter (fewer mixed faces). Tap Re-group Faces to apply instantly without re-scanning.",
+                                    text = "Default 0.56 balances full recall & high accuracy. Lower catches tougher angles; higher is stricter.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
