@@ -24,7 +24,9 @@ import com.example.domain.model.PhotoCategory
         Index(value = ["sizeHash"]),
         Index(value = ["faceIndexed"]),
         Index(value = ["ocrIndexed"]),
-        Index(value = ["isFavorite"])
+        Index(value = ["isFavorite"]),
+        Index(value = ["createdAt", "category"]),
+        Index(value = ["folderName", "createdAt"])
     ]
 )
 data class IndexedPhotoEntity(
@@ -78,7 +80,8 @@ data class IndexedPhotoEntity(
     ],
     indices = [
         Index(value = ["photoId"]),
-        Index(value = ["clusterId"])
+        Index(value = ["clusterId"]),
+        Index(value = ["clusterId", "photoId"])
     ]
 )
 data class PhotoFaceEntity(
@@ -180,6 +183,21 @@ data class LocationCacheEntity(
     val state: String? = null,
     val country: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "saved_search_shortcuts")
+data class SavedSearchShortcutEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val iconKey: String = "SEARCH",
+    val criteriaJson: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class TimelineMonthBucketRow(
+    val year: Int,
+    val month: Int,
+    val totalCount: Int
 )
 
 data class CategoryCountRow(

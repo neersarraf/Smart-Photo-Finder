@@ -59,11 +59,11 @@ class PreferencesRepository(private val context: Context) {
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
         val savedThreshold = prefs[Keys.FACE_THRESHOLD]
         val savedClusterVer = prefs[Keys.FACE_CLUSTERING_VERSION] ?: 0
-        // Calibrate MobileFaceNet Pro threshold to 0.56f for 5-point ArcFace alignment + Flip-TTA
-        // (high recall across lighting/angles/selfie-mirroring while anti-chaining & same-photo guards keep people pure)
+        // Calibrate MobileFaceNet Pro threshold to 0.62f for 5-point ArcFace alignment + Flip-TTA
+        // so unrelated people never leak into a selected person's photo search results
         val effectiveThreshold = when {
-            savedThreshold == null -> 0.56f
-            savedClusterVer < 6 && (savedThreshold >= 0.59f || savedThreshold <= 0.50f) -> 0.56f
+            savedThreshold == null -> 0.62f
+            savedClusterVer < 7 && savedThreshold < 0.60f -> 0.62f
             else -> savedThreshold.coerceIn(0.48f, 0.84f)
         }
         AppSettings(

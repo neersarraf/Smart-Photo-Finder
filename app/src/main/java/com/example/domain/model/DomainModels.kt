@@ -110,6 +110,7 @@ data class PhotoFilterCriteria(
     val eyesOpenOnly: Boolean = false,
     val frontFacingOnly: Boolean = false,
     val closeUpOnly: Boolean = false,
+    val onlySingleFace: Boolean = false,
     val locationFilterMode: LocationFilterMode? = null,
     val selectedCities: Set<String> = emptySet(),
     val selectedCountries: Set<String> = emptySet(),
@@ -128,7 +129,7 @@ data class PhotoFilterCriteria(
     fun effectiveMaxSizeBytes(): Long? = maxSizeBytes ?: sizePreset?.maxBytes
 
     fun hasFaceQualityFilters(): Boolean =
-        smilingOnly || eyesOpenOnly || frontFacingOnly || closeUpOnly
+        smilingOnly || eyesOpenOnly || frontFacingOnly || closeUpOnly || onlySingleFace
 
     fun activeFilterCount(): Int {
         var count = 0
@@ -166,7 +167,7 @@ data class CleanupSummary(
 }
 
 data class AppSettings(
-    val faceMatchThreshold: Float = 0.56f,
+    val faceMatchThreshold: Float = 0.62f,
     val chargingOnlyIndexing: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val onboardingCompleted: Boolean = false,
@@ -258,3 +259,97 @@ data class DeviceContact(
     val name: String,
     val photoUri: String? = null
 )
+
+data class TimelineMonthSummary(
+    val year: Int,
+    val month: Int, // 1..12
+    val shortLabel: String,
+    val fullLabel: String,
+    val totalCount: Int
+)
+
+data class TimelineYearSummary(
+    val year: Int,
+    val totalCount: Int,
+    val months: List<TimelineMonthSummary>
+)
+
+@kotlinx.serialization.Serializable
+data class SavedSearchCriteriaPayload(
+    val searchQuery: String = "",
+    val categories: List<String> = emptyList(),
+    val folders: List<String> = emptyList(),
+    val selectedClusterIds: List<Long> = emptyList(),
+    val excludedClusterIds: List<Long> = emptyList(),
+    val peopleMatchAll: Boolean = true,
+    val faceFilterMode: String? = null,
+    val smilingOnly: Boolean = false,
+    val eyesOpenOnly: Boolean = false,
+    val frontFacingOnly: Boolean = false,
+    val closeUpOnly: Boolean = false,
+    val onlySingleFace: Boolean = false,
+    val selectedCities: List<String> = emptyList(),
+    val selectedCountries: List<String> = emptyList(),
+    val locationFilterMode: String? = null,
+    val datePreset: String? = null,
+    val dateFromMillis: Long? = null,
+    val dateToMillis: Long? = null,
+    val favoritesOnly: Boolean = false,
+    val excludeScreenshots: Boolean = false,
+    val onlyLargeOrDuplicates: Boolean = false,
+    val onlyExactDuplicates: Boolean = false,
+    val sortBy: String = PhotoSortOption.DATE_DESC.name
+)
+
+fun PhotoFilterCriteria.toSavedPayload(): SavedSearchCriteriaPayload = SavedSearchCriteriaPayload(
+    searchQuery = searchQuery,
+    categories = categories.map { it.dbValue },
+    folders = folders.toList(),
+    selectedClusterIds = selectedClusterIds.toList(),
+    excludedClusterIds = excludedClusterIds.toList(),
+    peopleMatchAll = peopleMatchAll,
+    faceFilterMode = faceFilterMode?.name,
+    smilingOnly = smilingOnly,
+    eyesOpenOnly = eyesOpenOnly,
+    frontFacingOnly = frontFacingOnly,
+    closeUpOnly = closeUpOnly,
+    onlySingleFace = onlySingleFace,
+    selectedCities = selectedCities.toList(),
+    selectedCountries = selectedCountries.toList(),
+    locationFilterMode = locationFilterMode?.name,
+    datePreset = datePreset?.name,
+    dateFromMillis = dateFromMillis,
+    dateToMillis = dateToMillis,
+    favoritesOnly = favoritesOnly,
+    excludeScreenshots = excludeScreenshots,
+    onlyLargeOrDuplicates = onlyLargeOrDuplicates,
+    onlyExactDuplicates = onlyExactDuplicates,
+    sortBy = sortBy.name
+)
+
+fun SavedSearchCriteriaPayload.toPhotoFilterCriteria(): PhotoFilterCriteria = PhotoFilterCriteria(
+    searchQuery = searchQuery,
+    categories = categories.mapNotNull { db -> PhotoCategory.entries.firstOrNull { it.dbValue == db } }.toSet(),
+    folders = folders.toSet(),
+    selectedClusterIds = selectedClusterIds.toSet(),
+    excludedClusterIds = excludedClusterIds.toSet(),
+    peopleMatchAll = peopleMatchAll,
+    faceFilterMode = faceFilterMode?.let { n -> FaceFilterMode.entries.firstOrNull { it.name == n } },
+    smilingOnly = smilingOnly,
+    eyesOpenOnly = eyesOpenOnly,
+    frontFacingOnly = frontFacingOnly,
+    closeUpOnly = closeUpOnly,
+    onlySingleFace = onlySingleFace,
+    selectedCities = selectedCities.toSet(),
+    selectedCountries = selectedCountries.toSet(),
+    locationFilterMode = locationFilterMode?.let { n -> LocationFilterMode.entries.firstOrNull { it.name == n } },
+    datePreset = datePreset?.let { n -> DatePreset.entries.firstOrNull { it.name == n } },
+    dateFromMillis = dateFromMillis,
+    dateToMillis = dateToMillis,
+    favoritesOnly = favoritesOnly,
+    excludeScreenshots = excludeScreenshots,
+    onlyLargeOrDuplicates = onlyLargeOrDuplicates,
+    onlyExactDuplicates = onlyExactDuplicates,
+    sortBy = PhotoSortOption.entries.firstOrNull { it.name == sortBy } ?: PhotoSortOption.DATE_DESC
+)
+

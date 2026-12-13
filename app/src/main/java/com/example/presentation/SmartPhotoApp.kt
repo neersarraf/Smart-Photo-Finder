@@ -155,6 +155,13 @@ private fun SmartPhotoLoadedContent(
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
     val topSceneTags by viewModel.topSceneTags.collectAsStateWithLifecycle()
     val pendingFacePickChoices by viewModel.pendingFacePickChoices.collectAsStateWithLifecycle()
+    val isPersonVisualSearchActive by viewModel.isPersonVisualSearchActive.collectAsStateWithLifecycle()
+    val activePersonSearchPreview by viewModel.activePersonSearchPreview.collectAsStateWithLifecycle()
+    val activePersonSearchStrict by viewModel.activePersonSearchStrict.collectAsStateWithLifecycle()
+    val savedSearchShortcuts by viewModel.savedSearchShortcuts.collectAsStateWithLifecycle()
+    val timelineYears by viewModel.timelineYears.collectAsStateWithLifecycle()
+    val selectedTimelineYear by viewModel.selectedTimelineYear.collectAsStateWithLifecycle()
+    val selectedTimelineMonth by viewModel.selectedTimelineMonth.collectAsStateWithLifecycle()
     val cleanupSummary by viewModel.cleanupSummary.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -366,6 +373,7 @@ private fun SmartPhotoLoadedContent(
                                     permissions = permissions,
                                     selectedIds = selectedIds,
                                     onSearchQueryChange = viewModel::updateSearchQuery,
+                                    onSubmitSearchQuery = viewModel::submitSearchQuery,
                                     onToggleQuickFilter = viewModel::toggleQuickFilter,
                                     onSortChange = viewModel::updateSort,
                                     onTogglePeopleMatchMode = viewModel::togglePeopleMatchMode,
@@ -413,6 +421,29 @@ private fun SmartPhotoLoadedContent(
                                     onFindSimilarByUri = { uri -> viewModel.findSimilarToGalleryUri(uri) },
                                     onFindSimilarByPhotoId = { photoId -> viewModel.findSimilarToPhoto(photoId) },
                                     onFindPersonByUri = { uri -> viewModel.runGalleryPhotoFaceSearch(uri) },
+                                    onFindPersonByPhotoId = { photoId -> viewModel.findPersonFromPhotoId(photoId) },
+                                    isPersonVisualSearchActive = isPersonVisualSearchActive,
+                                    activePersonSearchPreview = activePersonSearchPreview,
+                                    activePersonSearchStrict = activePersonSearchStrict,
+                                    faceIndexedPhotoCount = faceIndexedPhotoCount,
+                                    onTogglePersonStrictMode = viewModel::togglePersonSearchStrictMode,
+                                    onToggleSoloPersonOnly = viewModel::toggleSoloPersonOnly,
+                                    savedSearchShortcuts = savedSearchShortcuts,
+                                    timelineYears = timelineYears,
+                                    selectedTimelineYear = selectedTimelineYear,
+                                    selectedTimelineMonth = selectedTimelineMonth,
+                                    places = places,
+                                    folders = folders,
+                                    defaultShortcutTitle = viewModel.buildDefaultShortcutTitle(criteria),
+                                    onVoiceSearchTranscript = viewModel::applyVoiceSearchQuery,
+                                    onSelectTimelineYear = viewModel::selectTimelineYear,
+                                    onSelectTimelineMonth = viewModel::selectTimelineMonth,
+                                    onSaveSearchShortcut = viewModel::saveCurrentSearchShortcut,
+                                    onApplySearchShortcut = viewModel::applySavedSearchShortcut,
+                                    onDeleteSearchShortcut = viewModel::deleteSavedSearchShortcut,
+                                    onSelectCityFromSearch = viewModel::filterByCity,
+                                    onSelectFolderFromSearch = viewModel::filterByFolder,
+                                    onSelectCategoryFromSearch = viewModel::filterByCategory,
                                     topSceneTags = topSceneTags,
                                     onRemovePhotosFromPerson = viewModel::removeSelectedPhotosFromPerson,
                                     onOpenCleanupMode = viewModel::openCleanupFilter,

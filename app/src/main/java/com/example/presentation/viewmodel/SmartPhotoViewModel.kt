@@ -8,9 +8,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ai.PhotoSceneTagService
 import com.example.data.local.FaceClusterEntity
 import com.example.data.local.FaceWithClusterRow
+import com.example.data.local.FilterQueryBuilder
 import com.example.data.local.FolderCountRow
 import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.PlaceCountRow
+import com.example.data.local.SavedSearchShortcutEntity
 import com.example.data.permissions.PermissionManager
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.repository.DetectedQueryFace
@@ -34,6 +36,7 @@ import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
 import com.example.domain.model.ThemeMode
+import com.example.domain.model.TimelineYearSummary
 import com.example.domain.model.UpdateCheckState
 import com.example.domain.model.UpdateDownloadState
 import kotlinx.coroutines.CancellationException
@@ -41,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import java.io.File
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -137,7 +141,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
      *   during an active scan are coalesced to every ~1.6s so scanning never competes with UI recompositions.
      */
     val filteredPhotos: StateFlow<List<IndexedPhotoEntity>> = combine(
-        _filterCriteria.debounce { criteria -> if (criteria.searchQuery.isNotBlank()) 60L else 0L },
+        _filterCriteria,
         _galleryPageLimit
     ) { criteria, pageLimit -> criteria to pageLimit }
         .flatMapLatest { (criteria, pageLimit) ->
@@ -169,7 +173,6 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         )
 
     val filteredMatchCount: StateFlow<Int> = _filterCriteria
-        .debounce { criteria -> if (criteria.searchQuery.isNotBlank()) 60L else 0L }
         .flatMapLatest { criteria ->
             var first = true
             repository.observeFilteredCount(criteria)
@@ -315,6 +318,22 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val savedSearchShortcuts: StateFlow<List<SavedSearchShortcutEntity>> = repository.savedSearchShortcuts
+        .catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val timelineYears: StateFlow<List<TimelineYearSummary>> = repository.timelineYears
+        .conflate()
+        .debounce { if (repository.indexingProgress.value.isRunning) 2500L else 0L }
+        .catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedTimelineYear = MutableStateFlow<Int?>(null)
+    val selectedTimelineYear: StateFlow<Int?> = _selectedTimelineYear.asStateFlow()
+
+    private val _selectedTimelineMonth = MutableStateFlow<Int?>(null)
+    val selectedTimelineMonth: StateFlow<Int?> = _selectedTimelineMonth.asStateFlow()
+
     /**
      * Top offline AI-recognized objects/scenes across the user's library (e.g., Food, Dog, Car,
      * Mountain, Marksheet, Group Photo) for instant 1-tap visual discovery in Search.
@@ -340,6 +359,20 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _pendingFacePickChoices = MutableStateFlow<List<DetectedQueryFace>>(emptyList())
     val pendingFacePickChoices: StateFlow<List<DetectedQueryFace>> = _pendingFacePickChoices.asStateFlow()
+
+    private val _activePersonSearchPreview = MutableStateFlow<Bitmap?>(null)
+    val activePersonSearchPreview: StateFlow<Bitmap?> = _activePersonSearchPreview.asStateFlow()
+
+    private val _activePersonSearchStrict = MutableStateFlow(false)
+    val activePersonSearchStrict: StateFlow<Boolean> = _activePersonSearchStrict.asStateFlow()
+
+    private val _isPersonVisualSearchActive = MutableStateFlow(false)
+    val isPersonVisualSearchActive: StateFlow<Boolean> = _isPersonVisualSearchActive.asStateFlow()
+
+    private var activePersonSearchEmbedding: FloatArray? = null
+    private var activePersonSearchLabelPrefix: String = "Selected Person"
+    private var activePersonSearchIncludePhotoId: Long? = null
+    private var pendingFacePickIncludePhotoId: Long? = null
 
     private var onPendingFacePickComplete: ((Boolean) -> Unit)? = null
     private val inFlightOnDemandPhotoIds = HashSet<Long>()
@@ -381,6 +414,8 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             _installedSigningCertSha256.value = runCatching {
                 repository.installedSigningCertSha256
             }.getOrNull()
+            // One-time ~200ms FTS backfill for existing 35k+ databases so text/OCR/tag search stays <10ms
+            runCatching { repository.ensureFtsBackfilledIfEmpty() }
             // One-time ~1s migration: cleans up any older loose/mixed person clusters without re-scanning photos
             runCatching {
                 val upgraded = repository.ensureClusterPurityUpgradedIfNeeded()
@@ -409,6 +444,41 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                         } catch (_: Throwable) {
                             // Never allow background face maintenance to crash the app
                         }
+                    }
+                }
+        }
+
+        // Live Auto-Refresh: if the user searched for a person while background scanning is still running,
+        // automatically refresh their matching photos as new faces finish indexing!
+        viewModelScope.launch {
+            var lastIndexedFacesCount = -1
+            faceIndexedPhotoCount
+                .debounce(2200L)
+                .collect { indexedCount ->
+                    val emb = activePersonSearchEmbedding
+                    val isActive = _isPersonVisualSearchActive.value && _filterCriteria.value.visualMatchedPhotoIds != null
+                    if (emb != null && isActive && indexedCount > lastIndexedFacesCount && indexedCount > 0) {
+                        lastIndexedFacesCount = indexedCount
+                        runCatching {
+                            val updated = repository.searchPhotosByFaceEmbedding(
+                                queryEmbedding = emb,
+                                labelPrefix = activePersonSearchLabelPrefix,
+                                strictMode = _activePersonSearchStrict.value,
+                                previewBitmap = _activePersonSearchPreview.value,
+                                includePhotoId = activePersonSearchIncludePhotoId
+                            )
+                            if (updated.matchedPhotoIds.isNotEmpty() && _isPersonVisualSearchActive.value) {
+                                _filterCriteria.update { cur ->
+                                    if (cur.visualMatchedPhotoIds == null) cur
+                                    else cur.copy(
+                                        visualMatchedPhotoIds = updated.matchedPhotoIds,
+                                        visualMatchLabel = updated.summaryLabel
+                                    )
+                                }
+                            }
+                        }
+                    } else if (emb == null) {
+                        lastIndexedFacesCount = indexedCount
                     }
                 }
         }
@@ -496,23 +566,255 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    /**
+     * Instant search submission:
+     * If the submitted query exact-matches a named person (e.g. "B2"), routes straight to that person's
+     * indexed face cluster (<5ms) with their face banner & quick filters instead of running a text query.
+     */
+    fun submitSearchQuery(rawQuery: String) {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) {
+            updateSearchQuery("")
+            return
+        }
+        val exactMatchedClusters = findExactPersonMatches(trimmed)
+        if (exactMatchedClusters.isNotEmpty()) {
+            clearActivePersonSearchState()
+            _selectedTimelineYear.value = null
+            _selectedTimelineMonth.value = null
+            resetGalleryWindow()
+            val matchedIds = exactMatchedClusters.map { it.id }.toSet()
+            _filterCriteria.value = PhotoFilterCriteria(
+                faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+                selectedClusterIds = matchedIds,
+                peopleMatchAll = false,
+                sortBy = PhotoSortOption.DATE_DESC
+            )
+            commitSearchToHistory(trimmed)
+            if (matchedIds.size == 1) {
+                launchDeferredClusterRecall(matchedIds.first())
+            }
+            return
+        }
+        resetGalleryWindow()
+        _filterCriteria.update {
+            it.copy(
+                searchQuery = trimmed,
+                visualMatchedPhotoIds = null,
+                visualMatchLabel = null,
+                sortBy = PhotoSortOption.RELEVANCE
+            )
+        }
+        commitSearchToHistory(trimmed)
+    }
+
+    private fun findExactPersonMatches(name: String): List<FaceClusterEntity> {
+        val clean = name.trim()
+        if (clean.isEmpty()) return emptyList()
+        return faceClusters.value.filter { cluster ->
+            !cluster.isHidden && (
+                cluster.displayName.equals(clean, ignoreCase = true) ||
+                    cluster.contactName?.equals(clean, ignoreCase = true) == true
+                )
+        }
+    }
+
+    private fun launchDeferredClusterRecall(clusterId: Long) {
+        viewModelScope.launch {
+            // Let the instant (<5ms) SQLite photo grid render first before background recall runs
+            delay(350L)
+            runCatching {
+                val pulled = repository.expandAndRecallClusterPhotos(clusterId)
+                if (pulled > 0) {
+                    showMessage("Found +$pulled more matching photo${if (pulled == 1) "" else "s"}")
+                }
+            }
+        }
+    }
+
     fun updateSort(sortOption: PhotoSortOption) {
         _filterCriteria.update { it.copy(sortBy = sortOption) }
     }
 
     fun clearAllFilters() {
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
         resetGalleryWindow()
         _filterCriteria.value = PhotoFilterCriteria()
         _draftCriteria.value = PhotoFilterCriteria()
     }
 
+    fun applyVoiceSearchQuery(transcript: String) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+
+        // If user said "B2" or "B2 ke photos dikhao" (pure person request), open B2's face album directly (<5ms)
+        val cleanCore = FilterQueryBuilder.extractCleanFtsQuery(clean)
+        val hasExtraConstraints = Regex(
+            "\\b(20[0-3][0-9]|today|aaj|yesterday|kal|week|hafte|month|mahine|year|saal|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|solo|akela|akele|screenshot|bill|receipt|note|favorite|favourite)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(clean)
+        val exactPerson = if (!hasExtraConstraints && cleanCore.isNotEmpty()) {
+            findExactPersonMatches(cleanCore)
+        } else {
+            emptyList()
+        }
+        if (exactPerson.isNotEmpty()) {
+            val matchedIds = exactPerson.map { it.id }.toSet()
+            _filterCriteria.value = PhotoFilterCriteria(
+                faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+                selectedClusterIds = matchedIds,
+                peopleMatchAll = false,
+                sortBy = PhotoSortOption.DATE_DESC
+            )
+            commitSearchToHistory(cleanCore)
+            if (matchedIds.size == 1) launchDeferredClusterRecall(matchedIds.first())
+            showMessage("Showing ${exactPerson.first().displayName}'s photos")
+            return
+        }
+
+        _filterCriteria.update {
+            it.copy(
+                searchQuery = clean,
+                visualMatchedPhotoIds = null,
+                visualMatchLabel = null,
+                sortBy = PhotoSortOption.RELEVANCE
+            )
+        }
+        commitSearchToHistory(clean)
+        showMessage("Voice search: \"$clean\"")
+    }
+
+    fun selectTimelineYear(year: Int?) {
+        resetGalleryWindow()
+        if (year == null || _selectedTimelineYear.value == year && _selectedTimelineMonth.value == null) {
+            _selectedTimelineYear.value = null
+            _selectedTimelineMonth.value = null
+            _filterCriteria.update {
+                it.copy(datePreset = null, dateFromMillis = null, dateToMillis = null)
+            }
+        } else {
+            val (fromMs, toMs) = FilterQueryBuilder.yearBoundsMillis(year)
+            _selectedTimelineYear.value = year
+            _selectedTimelineMonth.value = null
+            _filterCriteria.update {
+                it.copy(
+                    datePreset = com.example.domain.model.DatePreset.CUSTOM,
+                    dateFromMillis = fromMs,
+                    dateToMillis = toMs
+                )
+            }
+        }
+    }
+
+    fun selectTimelineMonth(year: Int, month: Int?) {
+        resetGalleryWindow()
+        if (month == null || (_selectedTimelineYear.value == year && _selectedTimelineMonth.value == month)) {
+            val (fromMs, toMs) = FilterQueryBuilder.yearBoundsMillis(year)
+            _selectedTimelineYear.value = year
+            _selectedTimelineMonth.value = null
+            _filterCriteria.update {
+                it.copy(
+                    datePreset = com.example.domain.model.DatePreset.CUSTOM,
+                    dateFromMillis = fromMs,
+                    dateToMillis = toMs
+                )
+            }
+        } else {
+            val (fromMs, toMs) = FilterQueryBuilder.monthBoundsMillis(year, month)
+            _selectedTimelineYear.value = year
+            _selectedTimelineMonth.value = month
+            _filterCriteria.update {
+                it.copy(
+                    datePreset = com.example.domain.model.DatePreset.CUSTOM,
+                    dateFromMillis = fromMs,
+                    dateToMillis = toMs
+                )
+            }
+        }
+    }
+
+    fun filterByFolder(folderName: String) {
+        clearActivePersonSearchState()
+        resetGalleryWindow()
+        _filterCriteria.value = PhotoFilterCriteria(
+            folders = setOf(folderName),
+            sortBy = PhotoSortOption.DATE_DESC
+        )
+    }
+
+    fun saveCurrentSearchShortcut(title: String) {
+        val current = _filterCriteria.value
+        val cleanTitle = title.trim().ifEmpty { buildDefaultShortcutTitle(current) }
+        viewModelScope.launch {
+            repository.saveSearchShortcut(cleanTitle, current)
+            showMessage("Saved shortcut: $cleanTitle")
+        }
+    }
+
+    fun applySavedSearchShortcut(shortcut: SavedSearchShortcutEntity) {
+        val restored = repository.decodeShortcutCriteria(shortcut) ?: return
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        _filterCriteria.value = restored
+        showMessage("Applied: ${shortcut.title}")
+    }
+
+    fun deleteSavedSearchShortcut(shortcut: SavedSearchShortcutEntity) {
+        viewModelScope.launch {
+            repository.deleteSearchShortcut(shortcut.id)
+            showMessage("Removed shortcut: ${shortcut.title}")
+        }
+    }
+
+    fun buildDefaultShortcutTitle(criteria: PhotoFilterCriteria): String {
+        val parts = mutableListOf<String>()
+        if (criteria.selectedClusterIds.isNotEmpty()) {
+            val names = faceClusters.value
+                .filter { it.id in criteria.selectedClusterIds }
+                .take(2)
+                .map { it.displayName }
+            if (names.isNotEmpty()) parts.add(names.joinToString(" & "))
+        }
+        if (criteria.searchQuery.isNotBlank()) parts.add(criteria.searchQuery.trim().take(18))
+        if (criteria.categories.isNotEmpty()) parts.add(criteria.categories.first().shortBadge)
+        if (criteria.folders.isNotEmpty()) parts.add(criteria.folders.first())
+        if (criteria.selectedCities.isNotEmpty()) parts.add(criteria.selectedCities.first())
+        if (criteria.onlySingleFace) parts.add("Solo")
+        if (criteria.favoritesOnly) parts.add("Favorites")
+        _selectedTimelineYear.value?.let { y -> parts.add(y.toString()) }
+        return parts.take(3).joinToString(" · ").ifBlank { "My Search" }
+    }
+
     fun clearVisualSearch() {
+        clearActivePersonSearchState()
         _filterCriteria.update {
             it.copy(
                 visualMatchedPhotoIds = null,
                 visualMatchLabel = null,
+                onlySingleFace = false,
                 sortBy = PhotoSortOption.DATE_DESC
             )
+        }
+    }
+
+    private fun clearActivePersonSearchState(keepPreview: Bitmap? = null) {
+        activePersonSearchEmbedding = null
+        activePersonSearchLabelPrefix = "Selected Person"
+        activePersonSearchIncludePhotoId = null
+        _isPersonVisualSearchActive.value = false
+        _activePersonSearchStrict.value = false
+        val old = _activePersonSearchPreview.value
+        _activePersonSearchPreview.value = keepPreview
+        if (old != null && old !== keepPreview) {
+            runCatching { if (!old.isRecycled) old.recycle() }
         }
     }
 
@@ -620,24 +922,19 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun filterByCluster(clusterId: Long) {
+        clearActivePersonSearchState()
         resetGalleryWindow()
         _filterCriteria.value = PhotoFilterCriteria(
             faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
             selectedClusterIds = setOf(clusterId),
             peopleMatchAll = true
         )
-        // Pro Deep Person Recall: silently pulls any missed/fragmented matching faces into this person's album
-        viewModelScope.launch {
-            runCatching {
-                val pulled = repository.expandAndRecallClusterPhotos(clusterId)
-                if (pulled > 0) {
-                    showMessage("Found +$pulled more matching photo${if (pulled == 1) "" else "s"} for this person")
-                }
-            }
-        }
+        // Pro Deep Person Recall (deferred 350ms so instant grid renders first without SQLite contention)
+        launchDeferredClusterRecall(clusterId)
     }
 
     fun selectPersonFromSearch(clusterId: Long) {
+        clearActivePersonSearchState()
         resetGalleryWindow()
         var newlySelected = false
         _filterCriteria.update { cur ->
@@ -654,14 +951,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         if (newlySelected) {
-            viewModelScope.launch {
-                runCatching {
-                    val pulled = repository.expandAndRecallClusterPhotos(clusterId)
-                    if (pulled > 0) {
-                        showMessage("Found +$pulled more matching photo${if (pulled == 1) "" else "s"}")
-                    }
-                }
-            }
+            launchDeferredClusterRecall(clusterId)
         }
     }
 
@@ -724,6 +1014,45 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         _filterCriteria.update { it.copy(closeUpOnly = !it.closeUpOnly) }
     }
 
+    fun toggleSoloPersonOnly() {
+        _filterCriteria.update { it.copy(onlySingleFace = !it.onlySingleFace) }
+    }
+
+    fun togglePersonSearchStrictMode() {
+        val emb = activePersonSearchEmbedding ?: return
+        val nextStrict = !_activePersonSearchStrict.value
+        _activePersonSearchStrict.value = nextStrict
+        viewModelScope.launch {
+            _visualSearchBusy.value = true
+            try {
+                val result = repository.searchPhotosByFaceEmbedding(
+                    queryEmbedding = emb,
+                    labelPrefix = activePersonSearchLabelPrefix,
+                    strictMode = nextStrict,
+                    previewBitmap = _activePersonSearchPreview.value,
+                    includePhotoId = activePersonSearchIncludePhotoId
+                )
+                if (result.matchedPhotoIds.isNotEmpty()) {
+                    _filterCriteria.update { cur ->
+                        cur.copy(
+                            visualMatchedPhotoIds = result.matchedPhotoIds,
+                            visualMatchLabel = result.summaryLabel,
+                            sortBy = PhotoSortOption.RELEVANCE
+                        )
+                    }
+                    showMessage(
+                        if (nextStrict) "Strict mode: ${result.matchedPhotoIds.size} exact match(es)"
+                        else "Balanced mode: ${result.matchedPhotoIds.size} photo(s)"
+                    )
+                } else {
+                    showMessage("No strict matches found — try Balanced mode")
+                }
+            } finally {
+                _visualSearchBusy.value = false
+            }
+        }
+    }
+
     fun clearPeopleFilter() {
         _filterCriteria.update {
             it.copy(
@@ -734,7 +1063,8 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                 smilingOnly = false,
                 eyesOpenOnly = false,
                 frontFacingOnly = false,
-                closeUpOnly = false
+                closeUpOnly = false,
+                onlySingleFace = false
             )
         }
     }
@@ -773,19 +1103,41 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // --- Pro Face & Visual Lookup (Cluster-Expanded + Multi-Face Picker) ---
+    // --- Pro Face & Visual Lookup (Strict Precision + Multi-Face Picker + Live Refresh) ---
 
-    private fun applyPersonSearchResult(result: VisualSearchResult, onComplete: (Boolean) -> Unit) {
+    private fun applyPersonSearchResult(
+        result: VisualSearchResult,
+        labelPrefix: String,
+        includePhotoId: Long?,
+        onComplete: (Boolean) -> Unit
+    ) {
         if (result.matchedPhotoIds.isNotEmpty()) {
+            val prevPreview = _activePersonSearchPreview.value
+            val nextPreview = result.queryFacePreview
+            activePersonSearchEmbedding = result.queryEmbedding?.copyOf()
+            activePersonSearchLabelPrefix = labelPrefix
+            activePersonSearchIncludePhotoId = includePhotoId
+            _activePersonSearchStrict.value = result.strictMode
+            _isPersonVisualSearchActive.value = result.isPersonSearch
+            _activePersonSearchPreview.value = nextPreview
+            if (prevPreview != null && prevPreview !== nextPreview) {
+                runCatching { if (!prevPreview.isRecycled) prevPreview.recycle() }
+            }
+
             resetGalleryWindow()
             _filterCriteria.value = PhotoFilterCriteria(
                 visualMatchedPhotoIds = result.matchedPhotoIds,
                 visualMatchLabel = result.summaryLabel,
                 sortBy = PhotoSortOption.RELEVANCE
             )
-            showMessage("Found ${result.matchedPhotoIds.size} photo(s) of this person")
+            showMessage("Showing ${result.matchedPhotoIds.size} photo${if (result.matchedPhotoIds.size == 1) "" else "s"} of this person")
             onComplete(true)
         } else {
+            result.queryFacePreview?.let { bmp ->
+                if (bmp !== _activePersonSearchPreview.value) {
+                    runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                }
+            }
             showMessage(result.summaryLabel)
             onComplete(false)
         }
@@ -793,14 +1145,17 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun handlePersonSearchOutcome(
         outcome: PhotoPersonSearchOutcome,
+        labelPrefix: String = "Selected Person",
+        includePhotoId: Long? = null,
         onComplete: (Boolean) -> Unit
     ) {
         when (outcome) {
             is PhotoPersonSearchOutcome.Matched -> {
-                applyPersonSearchResult(outcome.result, onComplete)
+                applyPersonSearchResult(outcome.result, labelPrefix, includePhotoId, onComplete)
             }
             is PhotoPersonSearchOutcome.NeedsFaceSelection -> {
                 recyclePendingFacePreviews()
+                pendingFacePickIncludePhotoId = includePhotoId
                 onPendingFacePickComplete = onComplete
                 _pendingFacePickChoices.value = outcome.faces
             }
@@ -813,10 +1168,14 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectFaceChoiceToSearch(choice: DetectedQueryFace) {
         val embeddingCopy = choice.embedding.copyOf()
-        val label = choice.matchedClusterName ?: "Person Match"
+        val label = choice.matchedClusterName ?: "Selected Person"
+        val keptPreview = choice.previewBitmap
+        val includeId = pendingFacePickIncludePhotoId
         val callback = onPendingFacePickComplete
         onPendingFacePickComplete = null
-        recyclePendingFacePreviews()
+        pendingFacePickIncludePhotoId = null
+        // Recycle all OTHER face previews, keeping the selected face's preview for the results banner
+        recyclePendingFacePreviews(exceptBitmap = keptPreview)
         _pendingFacePickChoices.value = emptyList()
 
         viewModelScope.launch {
@@ -824,9 +1183,11 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val result = repository.searchPhotosByFaceEmbedding(
                     queryEmbedding = embeddingCopy,
-                    labelPrefix = label
+                    labelPrefix = label,
+                    previewBitmap = keptPreview,
+                    includePhotoId = includeId
                 )
-                applyPersonSearchResult(result) { matched ->
+                applyPersonSearchResult(result, label, includeId) { matched ->
                     callback?.invoke(matched)
                 }
             } finally {
@@ -838,15 +1199,18 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun dismissFacePickChoices() {
         val callback = onPendingFacePickComplete
         onPendingFacePickComplete = null
+        pendingFacePickIncludePhotoId = null
         recyclePendingFacePreviews()
         _pendingFacePickChoices.value = emptyList()
         callback?.invoke(false)
     }
 
-    private fun recyclePendingFacePreviews() {
+    private fun recyclePendingFacePreviews(exceptBitmap: Bitmap? = null) {
         _pendingFacePickChoices.value.forEach { choice ->
-            runCatching {
-                if (!choice.previewBitmap.isRecycled) choice.previewBitmap.recycle()
+            if (choice.previewBitmap !== exceptBitmap) {
+                runCatching {
+                    if (!choice.previewBitmap.isRecycled) choice.previewBitmap.recycle()
+                }
             }
         }
     }
@@ -855,8 +1219,8 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _visualSearchBusy.value = true
             try {
-                val outcome = repository.analyzeBitmapForPersonSearch(bitmap, labelPrefix = "Camera Face Match")
-                handlePersonSearchOutcome(outcome, onComplete)
+                val outcome = repository.analyzeBitmapForPersonSearch(bitmap, labelPrefix = "Camera Face")
+                handlePersonSearchOutcome(outcome, labelPrefix = "Camera Face", onComplete = onComplete)
             } finally {
                 _visualSearchBusy.value = false
             }
@@ -869,6 +1233,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val result = repository.visualDocumentSearch(bitmap)
                 if (result.matchedPhotoIds.isNotEmpty()) {
+                    clearActivePersonSearchState()
                     resetGalleryWindow()
                     _filterCriteria.value = PhotoFilterCriteria(
                         visualMatchedPhotoIds = result.matchedPhotoIds,
@@ -892,7 +1257,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             _visualSearchBusy.value = true
             try {
                 val outcome = repository.analyzePhotoUriForPersonSearch(uri)
-                handlePersonSearchOutcome(outcome, onComplete)
+                handlePersonSearchOutcome(outcome, labelPrefix = "Selected Person", onComplete = onComplete)
             } finally {
                 _visualSearchBusy.value = false
             }
@@ -904,7 +1269,12 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             _visualSearchBusy.value = true
             try {
                 val outcome = repository.analyzePhotoIdForPersonSearch(photoId)
-                handlePersonSearchOutcome(outcome, onComplete)
+                handlePersonSearchOutcome(
+                    outcome = outcome,
+                    labelPrefix = "Selected Person",
+                    includePhotoId = photoId,
+                    onComplete = onComplete
+                )
             } finally {
                 _visualSearchBusy.value = false
             }
@@ -942,6 +1312,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val result = repository.findSimilarToPhoto(photoId)
                 if (result.matchedPhotoIds.size > 1) {
+                    clearActivePersonSearchState()
                     _filterCriteria.value = PhotoFilterCriteria(
                         visualMatchedPhotoIds = result.matchedPhotoIds,
                         visualMatchLabel = result.summaryLabel,
@@ -965,6 +1336,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val result = repository.findSimilarToUri(uri)
                 if (result.matchedPhotoIds.isNotEmpty()) {
+                    clearActivePersonSearchState()
                     _filterCriteria.value = PhotoFilterCriteria(
                         visualMatchedPhotoIds = result.matchedPhotoIds,
                         visualMatchLabel = result.summaryLabel,
@@ -1364,14 +1736,16 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        clearActivePersonSearchState()
+        recyclePendingFacePreviews()
         mediaStoreObserver.unregister()
         super.onCleared()
     }
 
     companion object {
-        private const val INITIAL_GALLERY_PAGE_SIZE = 600
-        private const val FILTERED_MIN_PAGE_SIZE = 1800
-        private const val GALLERY_PAGE_STEP = 600
+        private const val INITIAL_GALLERY_PAGE_SIZE = 300
+        private const val FILTERED_MIN_PAGE_SIZE = 300
+        private const val GALLERY_PAGE_STEP = 400
         private const val MAX_GALLERY_PAGE_SIZE = 50_000
     }
 }

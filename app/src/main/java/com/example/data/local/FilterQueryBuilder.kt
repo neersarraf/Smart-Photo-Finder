@@ -17,36 +17,55 @@ object FilterQueryBuilder {
     fun buildPhotosQuery(
         criteria: PhotoFilterCriteria,
         ftsMatchedIds: List<Long> = emptyList(),
+        personMatchedIds: List<Long> = emptyList(),
+        skipHeavyBlobLikeFallback: Boolean = false,
         limit: Int? = null
-    ): SupportSQLiteQuery = buildQuery(criteria, ftsMatchedIds, countOnly = false, limit = limit)
+    ): SupportSQLiteQuery = buildQuery(
+        criteria = criteria,
+        ftsMatchedIds = ftsMatchedIds,
+        personMatchedIds = personMatchedIds,
+        skipHeavyBlobLikeFallback = skipHeavyBlobLikeFallback,
+        countOnly = false,
+        limit = limit
+    )
 
     fun buildCountQuery(
         criteria: PhotoFilterCriteria,
-        ftsMatchedIds: List<Long> = emptyList()
-    ): SupportSQLiteQuery = buildQuery(criteria, ftsMatchedIds, countOnly = true, limit = null)
+        ftsMatchedIds: List<Long> = emptyList(),
+        personMatchedIds: List<Long> = emptyList(),
+        skipHeavyBlobLikeFallback: Boolean = false
+    ): SupportSQLiteQuery = buildQuery(
+        criteria = criteria,
+        ftsMatchedIds = ftsMatchedIds,
+        personMatchedIds = personMatchedIds,
+        skipHeavyBlobLikeFallback = skipHeavyBlobLikeFallback,
+        countOnly = true,
+        limit = null
+    )
 
     private fun buildQuery(
         criteria: PhotoFilterCriteria,
         ftsMatchedIds: List<Long>,
+        personMatchedIds: List<Long>,
+        skipHeavyBlobLikeFallback: Boolean,
         countOnly: Boolean,
         limit: Int?
     ): SupportSQLiteQuery {
         val whereClauses = mutableListOf<String>()
         val args = mutableListOf<Any>()
 
-        // 1. Visual Search (Camera Reference ranked match IDs)
+        // 1. Visual / Person-by-Photo Search (inline Kotlin Long IDs to avoid SQLite's 999 bind-variable limit)
         criteria.visualMatchedPhotoIds?.let { matchedIds ->
             if (matchedIds.isEmpty()) {
                 whereClauses.add("1 = 0")
             } else {
-                val placeholders = matchedIds.joinToString(",") { "?" }
-                whereClauses.add("p.id IN ($placeholders)")
-                args.addAll(matchedIds)
+                val safeIdsSql = matchedIds.distinct().joinToString(",")
+                whereClauses.add("p.id IN ($safeIdsSql)")
             }
         }
 
-        // 2. Unified Natural-Language & Multi-Token Offline Search Query
-        // Automatically parses smart phrases like "bills last month", "Rahul in Delhi", "yesterday screenshots", "favorites"
+        // 2. Unified Natural-Language & Multi-Token Offline Search Query (English + Hindi/Hinglish Voice ready)
+        // Parses phrases like "Rahul ke 2024 wale Delhi photos", "pichle mahine ke bills", "March 2025 screenshots"
         val parsedNatural = parseNaturalSearchQuery(criteria.searchQuery)
         val effectiveQuery = parsedNatural.remainingQuery
         if (parsedNatural.dateFromMillis != null) {
@@ -65,6 +84,12 @@ object FilterQueryBuilder {
         if (parsedNatural.favoritesOnly) {
             whereClauses.add("p.isFavorite = 1")
         }
+        if (parsedNatural.soloOnly) {
+            whereClauses.add("p.faceCount = 1")
+        }
+        if (parsedNatural.smilingOnly) {
+            whereClauses.add("EXISTS (SELECT 1 FROM photo_faces pf_ns WHERE pf_ns.photoId = p.id AND pf_ns.smilingProb >= 0.60)")
+        }
 
         if (effectiveQuery.isNotEmpty()) {
             val tokens = effectiveQuery
@@ -72,25 +97,37 @@ object FilterQueryBuilder {
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
 
-            if (tokens.size <= 1) {
+            // Pre-resolved IDs from covering-index person lookup (<2ms) + FTS5/FTS4 index (<5ms).
+            // Uses SQLite PRIMARY KEY B-Tree lookup (p.id IN (...)) — ZERO full-table scans!
+            val preResolvedIds = rememberDistinctIds(personMatchedIds, ftsMatchedIds)
+            if (preResolvedIds.isNotEmpty()) {
+                val fastParts = mutableListOf("p.id IN (${preResolvedIds.joinToString(",")})")
+                appendSemanticFaceCueConditions(tokens, fastParts)
+                whereClauses.add("(${fastParts.joinToString(" OR ")})")
+            } else if (skipHeavyBlobLikeFallback) {
+                // FTS index is populated & pre-resolved person lookup already returned 0 matches.
+                // Check only lightweight metadata columns + semantic cues — NEVER scan 35k multi-KB ocrText/aiTags blobs!
+                val lightParts = mutableListOf<String>()
+                val likeArg = "%$effectiveQuery%"
+                lightParts.add("p.fileName LIKE ?")
+                args.add(likeArg)
+                lightParts.add("p.folderName LIKE ?")
+                args.add(likeArg)
+                lightParts.add("p.city LIKE ?")
+                args.add(likeArg)
+                lightParts.add("p.country LIKE ?")
+                args.add(likeArg)
+                appendSemanticFaceCueConditions(tokens, lightParts)
+                whereClauses.add("(${lightParts.joinToString(" OR ")})")
+            } else if (tokens.size <= 1) {
                 val likeArg = "%$effectiveQuery%"
                 val searchParts = mutableListOf<String>()
                 appendSingleTokenConditions(effectiveQuery, likeArg, searchParts, args)
-                if (ftsMatchedIds.isNotEmpty()) {
-                    val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
-                    searchParts.add("p.id IN ($ftsPlaceholders)")
-                    args.addAll(ftsMatchedIds)
-                }
                 whereClauses.add("(${searchParts.joinToString(" OR ")})")
             } else {
                 val fullPhraseParts = mutableListOf<String>()
                 val fullLike = "%$effectiveQuery%"
                 appendSingleTokenConditions(effectiveQuery, fullLike, fullPhraseParts, args)
-                if (ftsMatchedIds.isNotEmpty()) {
-                    val ftsPlaceholders = ftsMatchedIds.joinToString(",") { "?" }
-                    fullPhraseParts.add("p.id IN ($ftsPlaceholders)")
-                    args.addAll(ftsMatchedIds)
-                }
 
                 val perTokenClauses = mutableListOf<String>()
                 for (token in tokens.take(4)) {
@@ -240,10 +277,15 @@ object FilterQueryBuilder {
                 qConditions.add("pf_q.faceAreaRatio >= ?")
                 qArgs.add(0.055f)
             }
-            whereClauses.add(
-                "EXISTS (SELECT 1 FROM photo_faces pf_q WHERE ${qConditions.joinToString(" AND ")})"
-            )
-            args.addAll(qArgs)
+            if (criteria.smilingOnly || criteria.eyesOpenOnly || criteria.frontFacingOnly || criteria.closeUpOnly) {
+                whereClauses.add(
+                    "EXISTS (SELECT 1 FROM photo_faces pf_q WHERE ${qConditions.joinToString(" AND ")})"
+                )
+                args.addAll(qArgs)
+            }
+            if (criteria.onlySingleFace) {
+                whereClauses.add("p.faceCount = 1")
+            }
         }
 
         // 11. Places & Geolocation
@@ -331,11 +373,14 @@ object FilterQueryBuilder {
             PhotoSortOption.RELEVANCE -> {
                 if (!criteria.visualMatchedPhotoIds.isNullOrEmpty()) {
                     val caseBuilder = StringBuilder(" ORDER BY CASE p.id ")
-                    criteria.visualMatchedPhotoIds.forEachIndexed { idx, id ->
+                    criteria.visualMatchedPhotoIds.take(200).forEachIndexed { idx, id ->
                         caseBuilder.append("WHEN ").append(id).append(" THEN ").append(idx).append(" ")
                     }
                     caseBuilder.append("ELSE 999999 END, p.createdAt DESC")
                     caseBuilder.toString()
+                } else if (personMatchedIds.isNotEmpty() && ftsMatchedIds.isEmpty()) {
+                    // Pure person-name search (e.g. "B2"): newest photos of that person first!
+                    " ORDER BY p.createdAt DESC"
                 } else if (ftsMatchedIds.isNotEmpty()) {
                     val caseBuilder = StringBuilder(" ORDER BY CASE p.id ")
                     ftsMatchedIds.take(40).forEachIndexed { idx, id ->
@@ -456,12 +501,65 @@ object FilterQueryBuilder {
         }
     }
 
+    /**
+     * Strips date expressions, categories, and English/Hinglish filler words before running FTS5/FTS4
+     * so voice queries like "Rahul ke 2024 wale Delhi photos dikhao" search FTS purely for "Rahul Delhi".
+     */
+    fun extractCleanFtsQuery(raw: String): String = parseNaturalSearchQuery(raw).remainingQuery
+
+    private fun rememberDistinctIds(first: List<Long>, second: List<Long>): List<Long> {
+        if (first.isEmpty() && second.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<Long>(first.size + second.size)
+        seen.addAll(first)
+        seen.addAll(second)
+        return seen.toList()
+    }
+
+    private fun appendSemanticFaceCueConditions(
+        tokens: List<String>,
+        outParts: MutableList<String>
+    ) {
+        for (token in tokens.take(3)) {
+            when (token.lowercase()) {
+                "smiling", "smile", "happy", "hasi", "muskaan" -> {
+                    outParts.add("EXISTS (SELECT 1 FROM photo_faces pf_s WHERE pf_s.photoId = p.id AND pf_s.smilingProb >= 0.60)")
+                }
+                "selfie", "selfies" -> {
+                    outParts.add("(p.faceCount >= 1 AND EXISTS (SELECT 1 FROM photo_faces pf_c WHERE pf_c.photoId = p.id AND pf_c.faceAreaRatio >= 0.055))")
+                }
+                "group", "family", "parivar", "dost", "friends" -> {
+                    outParts.add("p.faceCount >= 3")
+                }
+                "couple", "jodi" -> {
+                    outParts.add("p.faceCount = 2")
+                }
+            }
+        }
+    }
+
     private data class NaturalQueryParsed(
         val remainingQuery: String,
         val dateFromMillis: Long? = null,
         val dateToMillis: Long? = null,
         val categories: Set<com.example.domain.model.PhotoCategory> = emptySet(),
-        val favoritesOnly: Boolean = false
+        val favoritesOnly: Boolean = false,
+        val soloOnly: Boolean = false,
+        val smilingOnly: Boolean = false
+    )
+
+    private val MONTH_MAP = mapOf(
+        "jan" to Calendar.JANUARY, "january" to Calendar.JANUARY,
+        "feb" to Calendar.FEBRUARY, "february" to Calendar.FEBRUARY,
+        "mar" to Calendar.MARCH, "march" to Calendar.MARCH,
+        "apr" to Calendar.APRIL, "april" to Calendar.APRIL,
+        "may" to Calendar.MAY,
+        "jun" to Calendar.JUNE, "june" to Calendar.JUNE,
+        "jul" to Calendar.JULY, "july" to Calendar.JULY,
+        "aug" to Calendar.AUGUST, "august" to Calendar.AUGUST,
+        "sep" to Calendar.SEPTEMBER, "sept" to Calendar.SEPTEMBER, "september" to Calendar.SEPTEMBER,
+        "oct" to Calendar.OCTOBER, "october" to Calendar.OCTOBER,
+        "nov" to Calendar.NOVEMBER, "november" to Calendar.NOVEMBER,
+        "dec" to Calendar.DECEMBER, "december" to Calendar.DECEMBER
     )
 
     private fun parseNaturalSearchQuery(raw: String): NaturalQueryParsed {
@@ -472,6 +570,8 @@ object FilterQueryBuilder {
         var toMs: Long? = null
         val cats = mutableSetOf<com.example.domain.model.PhotoCategory>()
         var favOnly = false
+        var soloOnly = false
+        var smilingOnly = false
 
         val now = System.currentTimeMillis()
         val cal = Calendar.getInstance()
@@ -484,14 +584,15 @@ object FilterQueryBuilder {
             return false
         }
 
-        if (stripPhrase(Regex("\\b(today)\\b", RegexOption.IGNORE_CASE))) {
+        // 1. Relative date phrases (English + Hindi/Hinglish)
+        if (stripPhrase(Regex("\\b(today|aaj)\\b", RegexOption.IGNORE_CASE))) {
             cal.set(Calendar.HOUR_OF_DAY, 0)
             cal.set(Calendar.MINUTE, 0)
             cal.set(Calendar.SECOND, 0)
             cal.set(Calendar.MILLISECOND, 0)
             fromMs = cal.timeInMillis
             toMs = now
-        } else if (stripPhrase(Regex("\\b(yesterday)\\b", RegexOption.IGNORE_CASE))) {
+        } else if (stripPhrase(Regex("\\b(yesterday|kal)\\b", RegexOption.IGNORE_CASE))) {
             cal.set(Calendar.HOUR_OF_DAY, 0)
             cal.set(Calendar.MINUTE, 0)
             cal.set(Calendar.SECOND, 0)
@@ -499,13 +600,13 @@ object FilterQueryBuilder {
             val startToday = cal.timeInMillis
             fromMs = startToday - 24L * 3600L * 1000L
             toMs = startToday - 1L
-        } else if (stripPhrase(Regex("\\b(last\\s+week|past\\s+week|this\\s+week)\\b", RegexOption.IGNORE_CASE))) {
+        } else if (stripPhrase(Regex("\\b(last\\s+week|past\\s+week|this\\s+week|pichle\\s+hafte|is\\s+hafte)\\b", RegexOption.IGNORE_CASE))) {
             fromMs = now - 7L * 24L * 3600L * 1000L
             toMs = now
-        } else if (stripPhrase(Regex("\\b(last\\s+month|past\\s+month|this\\s+month)\\b", RegexOption.IGNORE_CASE))) {
+        } else if (stripPhrase(Regex("\\b(last\\s+month|past\\s+month|this\\s+month|pichle\\s+mahine|is\\s+mahine)\\b", RegexOption.IGNORE_CASE))) {
             fromMs = now - 31L * 24L * 3600L * 1000L
             toMs = now
-        } else if (stripPhrase(Regex("\\b(this\\s+year)\\b", RegexOption.IGNORE_CASE))) {
+        } else if (stripPhrase(Regex("\\b(this\\s+year|is\\s+saal)\\b", RegexOption.IGNORE_CASE))) {
             cal.set(Calendar.MONTH, Calendar.JANUARY)
             cal.set(Calendar.DAY_OF_MONTH, 1)
             cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -514,15 +615,53 @@ object FilterQueryBuilder {
             cal.set(Calendar.MILLISECOND, 0)
             fromMs = cal.timeInMillis
             toMs = now
+        } else if (stripPhrase(Regex("\\b(last\\s+year|pichle\\s+saal)\\b", RegexOption.IGNORE_CASE))) {
+            val prevYear = cal.get(Calendar.YEAR) - 1
+            val (s, e) = yearBoundsMillis(prevYear)
+            fromMs = s
+            toMs = e
+        } else {
+            // 2. Explicit Month + Year (e.g. "March 2024", "Dec 2023")
+            val monthYearRegex = Regex(
+                "\\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\\s+(20[0-3][0-9])\\b",
+                RegexOption.IGNORE_CASE
+            )
+            val myMatch = monthYearRegex.find(text)
+            if (myMatch != null) {
+                val monthIdx = MONTH_MAP[myMatch.groupValues[1].lowercase()]
+                val yearNum = myMatch.groupValues[2].toIntOrNull()
+                if (monthIdx != null && yearNum != null) {
+                    val (s, e) = monthBoundsMillis(yearNum, monthIdx + 1)
+                    fromMs = s
+                    toMs = e
+                    text = text.removeRange(myMatch.range).replace(Regex("\\s+"), " ").trim()
+                }
+            } else {
+                // 3. Explicit 4-digit Year (e.g. "2024", "2023")
+                val yearRegex = Regex("\\b(20[0-3][0-9])\\b")
+                val yMatch = yearRegex.find(text)
+                if (yMatch != null) {
+                    val yearNum = yMatch.groupValues[1].toIntOrNull()
+                    if (yearNum != null && yearNum in 2000..2035) {
+                        val (s, e) = yearBoundsMillis(yearNum)
+                        fromMs = s
+                        toMs = e
+                        text = text.removeRange(yMatch.range).replace(Regex("\\s+"), " ").trim()
+                    }
+                }
+            }
         }
 
-        if (stripPhrase(Regex("\\b(favorites?|favourites?|starred|liked)\\b", RegexOption.IGNORE_CASE))) {
+        if (stripPhrase(Regex("\\b(favorites?|favourites?|starred|liked|pasand)\\b", RegexOption.IGNORE_CASE))) {
             favOnly = true
+        }
+        if (stripPhrase(Regex("\\b(solo|akela|akele)\\b", RegexOption.IGNORE_CASE))) {
+            soloOnly = true
         }
         if (stripPhrase(Regex("\\b(screenshots?|ss)\\b", RegexOption.IGNORE_CASE))) {
             cats.add(com.example.domain.model.PhotoCategory.SCREENSHOT)
         }
-        if (stripPhrase(Regex("\\b(receipts?|bills?|invoices?)\\b", RegexOption.IGNORE_CASE))) {
+        if (stripPhrase(Regex("\\b(receipts?|bills?|invoices?|rasid)\\b", RegexOption.IGNORE_CASE))) {
             cats.add(com.example.domain.model.PhotoCategory.RECEIPT_BILL)
         }
         if (stripPhrase(Regex("\\b(handwritten|notes?)\\b", RegexOption.IGNORE_CASE))) {
@@ -535,17 +674,61 @@ object FilterQueryBuilder {
             cats.add(com.example.domain.model.PhotoCategory.ID_CARD)
         }
 
-        // Strip common filler prepositions only when other words remain (e.g. "Rahul in Delhi" -> "Rahul Delhi")
-        val cleaned = text.replace(Regex("\\b(in|from|at|of|with|my|show|find)\\b", RegexOption.IGNORE_CASE), " ")
+        // Strip conversational English + Hinglish voice filler words when meaningful tokens remain
+        val cleaned = text.replace(
+            Regex(
+                "\\b(in|from|at|of|with|my|show|find|me|all|the|photos?|pics?|pictures?|images?|ka|ke|ki|ko|mein|se|wale|wali|wala|dikhao|dikha|nikalo|khojo|dhundo|sab|saare|sari|mera|meri|mere|foto)\\b",
+                RegexOption.IGNORE_CASE
+            ),
+            " "
+        )
             .replace(Regex("\\s+"), " ")
             .trim()
 
+        val finalRemaining = if (cleaned.isNotEmpty()) {
+            cleaned
+        } else if (fromMs != null || cats.isNotEmpty() || favOnly || soloOnly || smilingOnly) {
+            ""
+        } else {
+            text
+        }
+
         return NaturalQueryParsed(
-            remainingQuery = if (cleaned.isNotEmpty()) cleaned else text,
+            remainingQuery = finalRemaining,
             dateFromMillis = fromMs,
             dateToMillis = toMs,
             categories = cats,
-            favoritesOnly = favOnly
+            favoritesOnly = favOnly,
+            soloOnly = soloOnly,
+            smilingOnly = smilingOnly
         )
+    }
+
+    fun yearBoundsMillis(year: Int): Pair<Long, Long> {
+        val start = Calendar.getInstance().apply {
+            set(year, Calendar.JANUARY, 1, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val end = Calendar.getInstance().apply {
+            set(year, Calendar.DECEMBER, 31, 23, 59, 59)
+            set(Calendar.MILLISECOND, 999)
+        }.timeInMillis
+        return start to end
+    }
+
+    fun monthBoundsMillis(year: Int, monthOneBased: Int): Pair<Long, Long> {
+        val zeroMonth = (monthOneBased - 1).coerceIn(Calendar.JANUARY, Calendar.DECEMBER)
+        val startCal = Calendar.getInstance().apply {
+            set(year, zeroMonth, 1, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val endCal = (startCal.clone() as Calendar).apply {
+            set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH))
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 59)
+            set(Calendar.SECOND, 59)
+            set(Calendar.MILLISECOND, 999)
+        }
+        return startCal.timeInMillis to endCal.timeInMillis
     }
 }

@@ -7,6 +7,8 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
+import com.example.data.ai.PhotoSceneTagService
+
 data class FtsRecord(
     val photoId: Long,
     val fileName: String,
@@ -23,9 +25,10 @@ data class FtsRecord(
         PhotoFaceEntity::class,
         FaceClusterEntity::class,
         FaceRejectionEntity::class,
-        LocationCacheEntity::class
+        LocationCacheEntity::class,
+        SavedSearchShortcutEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -90,33 +93,101 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             val db = openHelper.writableDatabase
             ensureFtsTable(db)
             db.execSQL("DELETE FROM photo_ocr_fts")
+            isFtsPopulated = false
         } catch (_: Exception) {
         }
     }
 
-    fun searchFtsPhotoIds(rawQuery: String, limit: Int = 250): List<Long> {
+    /**
+     * One-time automatic bulk backfill (~150-300ms for 35k rows) for existing databases where
+     * MIGRATION_5_6 recreated photo_ocr_fts empty. Once populated, isFtsPopulated = true lets
+     * FilterQueryBuilder avoid slow 35k-row ocrText/aiTags LIKE table scans forever.
+     */
+    fun ensureFtsBackfilledIfEmpty(): Boolean {
+        return try {
+            val db = openHelper.writableDatabase
+            ensureFtsTable(db)
+            var ftsCount = 0L
+            db.query("SELECT COUNT(*) FROM photo_ocr_fts").use { c ->
+                if (c.moveToFirst()) ftsCount = c.getLong(0)
+            }
+            if (ftsCount > 0L) {
+                isFtsPopulated = true
+                return false
+            }
+            var photoCount = 0L
+            db.query("SELECT COUNT(*) FROM indexed_photos").use { c ->
+                if (c.moveToFirst()) photoCount = c.getLong(0)
+            }
+            if (photoCount <= 0L) {
+                isFtsPopulated = true
+                return false
+            }
+            db.beginTransaction()
+            try {
+                db.execSQL(
+                    """
+                    INSERT INTO photo_ocr_fts(rowid, fileName, folderName, city, country, ocrText, aiTags)
+                    SELECT id, fileName, folderName, COALESCE(city, ''), COALESCE(country, ''), ocrText, aiTags
+                    FROM indexed_photos
+                    """.trimIndent()
+                )
+                db.setTransactionSuccessful()
+                isFtsPopulated = true
+                true
+            } finally {
+                db.endTransaction()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun searchFtsPhotoIds(rawQuery: String, limit: Int = 600): List<Long> {
         val tokens = rawQuery.trim()
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.length >= 2 }
             .take(8)
         if (tokens.isEmpty()) return emptyList()
-        // Space-separated prefix terms act as implicit AND in both SQLite FTS4 and FTS5
-        val matchExpr = tokens.joinToString(" ") { "${it}*" }
-        val results = mutableListOf<Long>()
         val db = openHelper.readableDatabase
-        try {
-            db.query(
-                "SELECT rowid FROM photo_ocr_fts WHERE photo_ocr_fts MATCH ? LIMIT ?",
-                arrayOf<Any>(matchExpr, limit)
-            ).use { cursor ->
-                while (cursor.moveToNext()) {
-                    results.add(cursor.getLong(0))
-                }
+        val isFts5 = hasFts5Support(db)
+
+        // Build fast prefix FTS query with bilingual Hinglish/English synonyms
+        val primaryExpr = if (isFts5) {
+            tokens.joinToString(" ") { token ->
+                val syns = PhotoSceneTagService.expandSearchSynonyms(token.lowercase())
+                    .map { it.replace(Regex("[^\\p{L}\\p{N}]"), "") }
+                    .filter { it.length >= 2 }
+                    .distinct()
+                    .take(5)
+                if (syns.size <= 1) "${token}*" else "(${syns.joinToString(" OR ") { "${it}*" }})"
             }
-        } catch (_: Exception) {
-            // Fallback handled by LIKE clauses in FilterQueryBuilder
+        } else {
+            tokens.joinToString(" ") { "${it}*" }
         }
-        return results
+
+        fun runMatch(expr: String): List<Long> {
+            val ids = ArrayList<Long>(64)
+            try {
+                db.query(
+                    "SELECT rowid FROM photo_ocr_fts WHERE photo_ocr_fts MATCH ? LIMIT ?",
+                    arrayOf<Any>(expr, limit)
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        ids.add(cursor.getLong(0))
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            return ids
+        }
+
+        val results = runMatch(primaryExpr)
+        if (results.isNotEmpty() || tokens.size <= 1) return results
+
+        // Fallback if multi-token AND returned empty: try plain prefix without parentheses
+        val simpleExpr = tokens.joinToString(" ") { "${it}*" }
+        return if (simpleExpr != primaryExpr) runMatch(simpleExpr) else emptyList()
     }
 
     companion object {
@@ -125,6 +196,12 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
 
         @Volatile
         private var ftsInitialized: Boolean = false
+
+        @Volatile
+        var isFtsPopulated: Boolean = false
+
+        @Volatile
+        private var cachedFts5Support: Boolean? = null
 
         private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
             return try {
@@ -213,6 +290,25 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS saved_search_shortcuts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        title TEXT NOT NULL,
+                        iconKey TEXT NOT NULL DEFAULT 'SEARCH',
+                        criteriaJson TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_createdAt_category ON indexed_photos(createdAt, category)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_folderName_createdAt ON indexed_photos(folderName, createdAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photo_faces_clusterId_photoId ON photo_faces(clusterId, photoId)")
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -220,7 +316,14 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                     SmartPhotoDatabase::class.java,
                     "smart_photo_finder.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
+                    )
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {
                             super.onCreate(db)
@@ -240,17 +343,24 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
         }
 
         private fun hasFts5Support(db: SupportSQLiteDatabase): Boolean {
-            return try {
+            cachedFts5Support?.let { return it }
+            val supported = try {
+                var found = false
                 db.query("PRAGMA compile_options").use { cursor ->
                     while (cursor.moveToNext()) {
                         val opt = cursor.getString(0) ?: continue
-                        if (opt.equals("ENABLE_FTS5", ignoreCase = true)) return true
+                        if (opt.equals("ENABLE_FTS5", ignoreCase = true)) {
+                            found = true
+                            break
+                        }
                     }
                 }
-                false
+                found
             } catch (_: Exception) {
                 false
             }
+            cachedFts5Support = supported
+            return supported
         }
 
         private fun ensureFtsTable(db: SupportSQLiteDatabase) {

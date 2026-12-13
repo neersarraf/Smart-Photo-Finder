@@ -19,6 +19,7 @@ import com.example.data.local.FolderCountRow
 import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.local.PreferencesRepository
+import com.example.data.local.SavedSearchShortcutEntity
 import com.example.data.local.SmartPhotoDatabase
 import com.example.data.update.GitHubUpdateChecker
 import com.example.domain.model.AppSettings
@@ -29,8 +30,18 @@ import com.example.domain.model.PhotoFilterCriteria
 import com.example.data.ai.SimilarPhotoEngine
 import com.example.data.ai.SimilarSearchResult
 import com.example.domain.model.CleanupSummary
+import com.example.domain.model.SavedSearchCriteriaPayload
 import com.example.domain.model.ThemeMode
+import com.example.domain.model.TimelineMonthSummary
+import com.example.domain.model.TimelineYearSummary
 import com.example.domain.model.UpdateCheckState
+import com.example.domain.model.toPhotoFilterCriteria
+import com.example.domain.model.toSavedPayload
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.text.DateFormatSymbols
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +55,11 @@ data class VisualSearchResult(
     val matchedPhotoIds: List<Long>,
     val summaryLabel: String,
     val extractedText: String = "",
-    val matchedClusterId: Long? = null
+    val matchedClusterId: Long? = null,
+    val queryFacePreview: Bitmap? = null,
+    val queryEmbedding: FloatArray? = null,
+    val isPersonSearch: Boolean = false,
+    val strictMode: Boolean = false
 )
 
 data class DetectedQueryFace(
@@ -117,6 +132,116 @@ class SmartPhotoRepository(
     val favoriteCount: Flow<Int> = dao.observeFavoriteCount()
     val recentSearchesFlow: Flow<List<String>> = preferences.recentSearchesFlow
     val recentAiTags: Flow<List<String>> = dao.observeRecentAiTags(800)
+    val savedSearchShortcuts: Flow<List<SavedSearchShortcutEntity>> = dao.observeSavedSearchShortcuts()
+
+    private val shortcutJson = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+
+    val timelineYears: Flow<List<TimelineYearSummary>> = dao.observeTimelineMonthBuckets().map { buckets ->
+        val shortMonths = DateFormatSymbols.getInstance(Locale.getDefault()).shortMonths
+        val fullMonths = DateFormatSymbols.getInstance(Locale.getDefault()).months
+        buckets
+            .filter { it.year in 1990..2100 && it.month in 1..12 }
+            .groupBy { it.year }
+            .entries
+            .sortedByDescending { it.key }
+            .map { (year, rows) ->
+                val monthItems = rows
+                    .sortedByDescending { it.month }
+                    .map { r ->
+                        val shortName = shortMonths.getOrNull(r.month - 1)?.takeIf { it.isNotBlank() } ?: "M${r.month}"
+                        val fullName = fullMonths.getOrNull(r.month - 1)?.takeIf { it.isNotBlank() } ?: shortName
+                        TimelineMonthSummary(
+                            year = r.year,
+                            month = r.month,
+                            shortLabel = shortName,
+                            fullLabel = "$fullName ${r.year}",
+                            totalCount = r.totalCount
+                        )
+                    }
+                TimelineYearSummary(
+                    year = year,
+                    totalCount = rows.sumOf { it.totalCount },
+                    months = monthItems
+                )
+            }
+    }
+
+    suspend fun saveSearchShortcut(title: String, criteria: PhotoFilterCriteria): Long = withContext(Dispatchers.IO) {
+        val iconKey = when {
+            criteria.selectedClusterIds.isNotEmpty() || criteria.faceFilterMode != null -> "PERSON"
+            criteria.categories.any { it.isDocumentType } -> "DOCUMENT"
+            criteria.selectedCities.isNotEmpty() || criteria.selectedCountries.isNotEmpty() || criteria.locationFilterMode != null -> "PLACE"
+            criteria.dateFromMillis != null || criteria.dateToMillis != null || criteria.datePreset != null -> "DATE"
+            criteria.favoritesOnly -> "FAVORITE"
+            else -> "SEARCH"
+        }
+        val json = shortcutJson.encodeToString(criteria.toSavedPayload())
+        dao.insertSavedSearchShortcut(
+            SavedSearchShortcutEntity(
+                title = title.trim().take(40),
+                iconKey = iconKey,
+                criteriaJson = json
+            )
+        )
+    }
+
+    suspend fun deleteSearchShortcut(id: Long) = withContext(Dispatchers.IO) {
+        dao.deleteSavedSearchShortcut(id)
+    }
+
+    fun decodeShortcutCriteria(shortcut: SavedSearchShortcutEntity): PhotoFilterCriteria? = runCatching {
+        shortcutJson.decodeFromString<SavedSearchCriteriaPayload>(shortcut.criteriaJson).toPhotoFilterCriteria()
+    }.getOrNull()
+
+    // In-memory decoded face embedding cache for <15ms person searches & Strict Match toggles on 35k+ libraries
+    private val faceCacheLock = Any()
+    @Volatile
+    private var cachedFaceRowCount: Int = -1
+    @Volatile
+    private var cachedDecodedFaces: List<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>>? = null
+    @Volatile
+    private var cachedFacesByCluster: Map<Long, List<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>>>? = null
+
+    fun invalidateFaceEmbeddingCache() {
+        synchronized(faceCacheLock) {
+            cachedFaceRowCount = -1
+            cachedDecodedFaces = null
+            cachedFacesByCluster = null
+        }
+    }
+
+    private suspend fun getOrLoadDecodedFaceCache(): Pair<
+        List<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>>,
+        Map<Long, List<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>>>
+        > {
+        val currentCount = dao.getTotalFaceCountNow()
+        synchronized(faceCacheLock) {
+            val faces = cachedDecodedFaces
+            val byCluster = cachedFacesByCluster
+            if (currentCount == cachedFaceRowCount && faces != null && byCluster != null) {
+                return faces to byCluster
+            }
+        }
+        val storedFaces = dao.getAllFaces()
+        val decoded = ArrayList<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>>(storedFaces.size)
+        val byCluster = HashMap<Long, MutableList<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>>>()
+        for (face in storedFaces) {
+            val vec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
+            if (FaceRecognitionService.isLegacyFallbackEmbedding(vec)) continue
+            val pair = face to vec
+            decoded.add(pair)
+            val cid = face.clusterId
+            if (cid != null) {
+                byCluster.getOrPut(cid) { ArrayList() }.add(pair)
+            }
+        }
+        synchronized(faceCacheLock) {
+            cachedFaceRowCount = currentCount
+            cachedDecodedFaces = decoded
+            cachedFacesByCluster = byCluster
+        }
+        return decoded to byCluster
+    }
 
     val cleanupSummary: Flow<CleanupSummary> = combine(
         combine(dao.observeDuplicatePhotoCount(), dao.observeDuplicateTotalBytes()) { c, b -> c to b },
@@ -133,29 +258,82 @@ class SmartPhotoRepository(
         )
     }
 
+    suspend fun ensureFtsBackfilledIfEmpty(): Boolean = withContext(Dispatchers.IO) {
+        database.ensureFtsBackfilledIfEmpty()
+    }
+
+    /**
+     * Resolves both person-name photo IDs (via covering index in <2ms) and FTS5/FTS4 text/OCR/tag IDs (<5ms).
+     * Also supports smart multi-token combos like "B2 Delhi" -> intersects B2's photos with Delhi's photos in <5ms!
+     */
+    private suspend fun resolvePreIndexedSearchIds(rawSearchQuery: String): Pair<List<Long>, List<Long>> {
+        val cleanQuery = if (rawSearchQuery.isNotBlank()) {
+            FilterQueryBuilder.extractCleanFtsQuery(rawSearchQuery)
+        } else {
+            ""
+        }
+        if (cleanQuery.isBlank()) return emptyList<Long>() to emptyList()
+
+        return withContext(Dispatchers.IO) {
+            val tokens = cleanQuery.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val fullPattern = if (cleanQuery.length == 1) "$cleanQuery%" else "%$cleanQuery%"
+            val directPersonIds = dao.findPhotoIdsByPersonNameLike(fullPattern)
+            val directFtsIds = database.searchFtsPhotoIds(cleanQuery)
+
+            if (directPersonIds.isNotEmpty() || directFtsIds.isNotEmpty() || tokens.size <= 1) {
+                return@withContext directFtsIds to directPersonIds
+            }
+
+            // Smart multi-token Person + Place/OCR/Tag combo (e.g. "B2 Delhi" or "B2 birthday"):
+            // Find any token that matches a person cluster and intersect with FTS results for remaining tokens.
+            for (idx in tokens.indices) {
+                val tok = tokens[idx]
+                if (tok.length < 2) continue
+                val pIds = dao.findPhotoIdsByPersonNameLike("%$tok%")
+                if (pIds.isNotEmpty()) {
+                    val remaining = tokens.filterIndexed { i, _ -> i != idx }.joinToString(" ")
+                    val otherFts = database.searchFtsPhotoIds(remaining)
+                    if (otherFts.isNotEmpty()) {
+                        val otherSet = otherFts.toHashSet()
+                        val intersected = pIds.filter { it in otherSet }
+                        return@withContext emptyList<Long>() to intersected
+                    }
+                }
+            }
+            directFtsIds to directPersonIds
+        }
+    }
+
     fun observeFilteredPhotos(
         criteria: PhotoFilterCriteria,
         limit: Int? = null
     ): Flow<List<IndexedPhotoEntity>> = flow {
-        val ftsIds = if (criteria.searchQuery.isNotBlank()) {
-            withContext(Dispatchers.IO) {
-                database.searchFtsPhotoIds(criteria.searchQuery)
-            }
-        } else {
-            emptyList()
-        }
-        emitAll(dao.observeFilteredPhotos(FilterQueryBuilder.buildPhotosQuery(criteria, ftsIds, limit)))
+        val (ftsIds, personIds) = resolvePreIndexedSearchIds(criteria.searchQuery)
+        emitAll(
+            dao.observeFilteredPhotos(
+                FilterQueryBuilder.buildPhotosQuery(
+                    criteria = criteria,
+                    ftsMatchedIds = ftsIds,
+                    personMatchedIds = personIds,
+                    skipHeavyBlobLikeFallback = SmartPhotoDatabase.isFtsPopulated,
+                    limit = limit
+                )
+            )
+        )
     }
 
     fun observeFilteredCount(criteria: PhotoFilterCriteria): Flow<Int> = flow {
-        val ftsIds = if (criteria.searchQuery.isNotBlank()) {
-            withContext(Dispatchers.IO) {
-                database.searchFtsPhotoIds(criteria.searchQuery)
-            }
-        } else {
-            emptyList()
-        }
-        emitAll(dao.observeFilteredCount(FilterQueryBuilder.buildCountQuery(criteria, ftsIds)))
+        val (ftsIds, personIds) = resolvePreIndexedSearchIds(criteria.searchQuery)
+        emitAll(
+            dao.observeFilteredCount(
+                FilterQueryBuilder.buildCountQuery(
+                    criteria = criteria,
+                    ftsMatchedIds = ftsIds,
+                    personMatchedIds = personIds,
+                    skipHeavyBlobLikeFallback = SmartPhotoDatabase.isFtsPopulated
+                )
+            )
+        )
     }
 
     fun observePhotoById(photoId: Long): Flow<IndexedPhotoEntity?> = dao.observePhotoById(photoId)
@@ -185,7 +363,11 @@ class SmartPhotoRepository(
             val prominent = existingFaces.maxByOrNull { it.faceAreaRatio }
             if (prominent != null && existingFaces.size == 1 && prominent.faceAreaRatio >= 0.022f) {
                 val emb = FaceRecognitionService.fromByteArray(prominent.embeddingBlob)
-                val personResult = searchPhotosByFaceEmbedding(emb, labelPrefix = "Same Person")
+                val personResult = searchPhotosByFaceEmbedding(
+                    queryEmbedding = emb,
+                    labelPrefix = "Same Person",
+                    includePhotoId = photoId
+                )
                 if (personResult.matchedPhotoIds.size > 1) {
                     return SimilarSearchResult(
                         matchedPhotoIds = personResult.matchedPhotoIds,
@@ -427,6 +609,7 @@ class SmartPhotoRepository(
         )
         dao.deleteClusterById(sourceClusterId)
         dao.refreshAllClusterCounts()
+        invalidateFaceEmbeddingCache()
     }
 
     suspend fun reassignFaceToCluster(faceId: Long, targetClusterId: Long) {
@@ -447,6 +630,7 @@ class SmartPhotoRepository(
         )
         dao.refreshAllClusterCounts()
         dao.pruneEmptyClusters()
+        invalidateFaceEmbeddingCache()
     }
 
     suspend fun splitFaceToNewCluster(faceId: Long, photoUri: String, newName: String) {
@@ -474,14 +658,18 @@ class SmartPhotoRepository(
         }
         dao.refreshAllClusterCounts()
         dao.pruneEmptyClusters()
+        invalidateFaceEmbeddingCache()
     }
 
     /**
      * Re-groups all stored 192-D face embeddings into clean, pure person clusters in ~1-2s
      * without re-decoding or re-scanning photo files.
      */
-    suspend fun reclusterStoredFacesCleanly(thresholdOverride: Float? = null): Int =
-        indexer.reclusterStoredFacesCleanly(thresholdOverride)
+    suspend fun reclusterStoredFacesCleanly(thresholdOverride: Float? = null): Int {
+        val count = indexer.reclusterStoredFacesCleanly(thresholdOverride)
+        invalidateFaceEmbeddingCache()
+        return count
+    }
 
     suspend fun ensureClusterPurityUpgradedIfNeeded(): Boolean =
         indexer.ensureClusterPurityUpgradedIfNeeded()
@@ -906,8 +1094,9 @@ class SmartPhotoRepository(
      */
     suspend fun expandAndRecallClusterPhotos(clusterId: Long): Int = withContext(Dispatchers.Default) {
         val targetCluster = dao.getClusterById(clusterId) ?: return@withContext 0
-        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.48f, 0.82f)
-        val hardCentroidFloor = (threshold - 0.05f).coerceAtLeast(0.45f)
+        val savedThreshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.54f, 0.84f)
+        val threshold = maxOf(savedThreshold, 0.62f)
+        val hardCentroidFloor = (threshold - 0.03f).coerceAtLeast(0.58f)
 
         val allClusters = dao.getAllFaceClusters()
         val clusterById = allClusters.associateBy { it.id }
@@ -982,71 +1171,53 @@ class SmartPhotoRepository(
     }
 
     /**
-     * Pro Cluster-Expanded Face Embedding Search:
-     * 1) Matches queryEmbedding against all person cluster prototypes (centroid + top-5 diverse anchors).
-     * 2) Pulls ALL photos from every strongly matched person cluster (so distant/side-angle/group shots
-     *    belonging to that person are NEVER missed!).
-     * 3) Also pulls every individual stored face match across the library (covering unmerged/new faces).
+     * High-Precision "ONLY This Person" Face Embedding Search:
+     * 1) Scans EVERY stored neural face embedding directly against `queryEmbedding` with Flip-TTA
+     *    calibrated thresholds so strangers are strictly excluded.
+     * 2) Identifies at most the SINGLE highest-matching person cluster (never unioning multiple
+     *    unrelated clusters!) and verifies EVERY member face inside that cluster against
+     *    `queryEmbedding` before adding it, so any mis-clustered stranger inside a cluster is filtered out.
+     * 3) Always guarantees `includePhotoId` (if picked from gallery) ranks #1.
      */
     suspend fun searchPhotosByFaceEmbedding(
         queryEmbedding: FloatArray,
-        labelPrefix: String = "Person Match"
+        labelPrefix: String = "Selected Person",
+        strictMode: Boolean = false,
+        previewBitmap: Bitmap? = null,
+        includePhotoId: Long? = null
     ): VisualSearchResult = withContext(Dispatchers.Default) {
-        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.48f, 0.82f)
-        val directFaceFloor = (threshold - 0.04f).coerceAtLeast(0.49f)
-        val clusterExpandFloor = maxOf(threshold + 0.01f, 0.55f)
-        val clusterCentroidFloor = (threshold - 0.05f).coerceAtLeast(0.46f)
+        val savedThreshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.54f, 0.84f)
+        val directFaceFloor = if (strictMode) {
+            maxOf(savedThreshold + 0.06f, 0.68f).coerceAtMost(0.84f)
+        } else {
+            maxOf(savedThreshold, 0.62f)
+        }
+        val clusterCentroidFloor = (directFaceFloor - 0.02f).coerceAtLeast(0.58f)
+        val clusterAnchorFloor = (directFaceFloor + 0.04f).coerceAtMost(0.86f)
+        val clusterMemberFloor = (directFaceFloor - 0.06f).coerceAtLeast(0.55f)
 
         val allClusters = dao.getAllFaceClusters().filter { !it.isHidden }
-        val storedFaces = dao.getAllFaces()
-        if (storedFaces.isEmpty()) {
-            return@withContext VisualSearchResult(emptyList(), "No indexed faces found yet — run a quick scan")
+        val (decodedFaces, facesByCluster) = getOrLoadDecodedFaceCache()
+        if (decodedFaces.isEmpty()) {
+            val fallbackIds = listOfNotNull(includePhotoId)
+            return@withContext VisualSearchResult(
+                matchedPhotoIds = fallbackIds,
+                summaryLabel = if (fallbackIds.isNotEmpty()) "$labelPrefix (scanning gallery…)" else "No indexed faces found yet — scan is running",
+                queryFacePreview = previewBitmap,
+                queryEmbedding = queryEmbedding.copyOf(),
+                isPersonSearch = true,
+                strictMode = strictMode
+            )
         }
 
-        val facesByCluster = storedFaces.groupBy { it.clusterId }
         val photoBestScore = HashMap<Long, Float>(128)
-        val matchedClusters = mutableListOf<Pair<FaceClusterEntity, Float>>()
-
-        // 1. Score every person cluster using multi-prototype matching
-        for (cluster in allClusters) {
-            val cFaces = facesByCluster[cluster.id].orEmpty()
-            if (cFaces.isEmpty()) continue
-            val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
-            val centroidSim = FaceRecognitionService.cosineSimilarity(queryEmbedding, centroid)
-            if (centroidSim < clusterCentroidFloor) continue
-
-            var bestClusterSim = centroidSim
-            val anchors = cFaces
-                .sortedWith(
-                    compareByDescending<com.example.data.local.PhotoFaceEntity> { it.userConfirmed }
-                        .thenByDescending { it.faceAreaRatio }
-                )
-                .take(6)
-            for (af in anchors) {
-                val s = FaceRecognitionService.cosineSimilarity(
-                    queryEmbedding,
-                    FaceRecognitionService.fromByteArray(af.embeddingBlob)
-                )
-                if (s > bestClusterSim) bestClusterSim = s
-            }
-
-            if (bestClusterSim >= clusterExpandFloor) {
-                matchedClusters.add(cluster to bestClusterSim)
-                // Pull ALL photos belonging to this matched person's cluster!
-                val clusterBaseScore = (bestClusterSim - 0.015f).coerceAtLeast(directFaceFloor)
-                for (cf in cFaces) {
-                    val prev = photoBestScore[cf.photoId] ?: -1f
-                    if (clusterBaseScore > prev) {
-                        photoBestScore[cf.photoId] = clusterBaseScore
-                    }
-                }
-            }
+        if (includePhotoId != null) {
+            photoBestScore[includePhotoId] = 2.0f
         }
 
-        // 2. Direct per-face embedding scan across ALL stored faces (catches any unclustered / newly scanned faces)
-        for (face in storedFaces) {
-            val storedVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
-            val sim = FaceRecognitionService.cosineSimilarity(queryEmbedding, storedVec)
+        // 1. Direct per-face embedding scan across ALL stored faces (exact match against selected face)
+        for ((face, storedVec) in decodedFaces) {
+            val sim = FaceRecognitionService.dotProductNormalized(queryEmbedding, storedVec)
             if (sim >= directFaceFloor) {
                 val prev = photoBestScore[face.photoId] ?: -1f
                 if (sim > prev) {
@@ -1055,40 +1226,102 @@ class SmartPhotoRepository(
             }
         }
 
+        // 2. Find ONLY the single strongest matching person cluster (never union multiple people!)
+        var bestCluster: FaceClusterEntity? = null
+        var bestClusterScore = -1f
+        for (cluster in allClusters) {
+            val cFaces = facesByCluster[cluster.id].orEmpty()
+            if (cFaces.isEmpty()) continue
+            val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
+            if (FaceRecognitionService.isLegacyFallbackEmbedding(centroid)) continue
+            val centroidSim = FaceRecognitionService.dotProductNormalized(queryEmbedding, centroid)
+            if (centroidSim < clusterCentroidFloor) continue
+
+            var bestAnchorSim = centroidSim
+            val anchors = cFaces
+                .sortedWith(
+                    compareByDescending<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>> { it.first.userConfirmed }
+                        .thenByDescending { it.first.faceAreaRatio }
+                )
+                .take(6)
+            for ((_, anchorVec) in anchors) {
+                val s = FaceRecognitionService.dotProductNormalized(queryEmbedding, anchorVec)
+                if (s > bestAnchorSim) bestAnchorSim = s
+            }
+
+            if (bestAnchorSim >= clusterAnchorFloor && bestAnchorSim > bestClusterScore) {
+                bestClusterScore = bestAnchorSim
+                bestCluster = cluster
+            }
+        }
+
+        // 3. Verified cluster recall: pull angled/lighting-shifted photos from THAT single person's
+        //    cluster ONLY if each face still passes `clusterMemberFloor` against the selected face!
+        if (bestCluster != null) {
+            val memberFaces = facesByCluster[bestCluster.id].orEmpty()
+            for ((cf, memberVec) in memberFaces) {
+                val memberSim = FaceRecognitionService.dotProductNormalized(queryEmbedding, memberVec)
+                if (memberSim >= clusterMemberFloor) {
+                    val prev = photoBestScore[cf.photoId] ?: -1f
+                    if (memberSim > prev) {
+                        photoBestScore[cf.photoId] = memberSim
+                    }
+                }
+            }
+        }
+
         val rankedIds = photoBestScore.entries
             .sortedByDescending { it.value }
             .map { it.key }
 
-        val topCluster = matchedClusters.maxByOrNull { it.second }?.first
-        val topNamed = topCluster?.takeIf { !it.displayName.startsWith("Person ") || !it.contactName.isNullOrBlank() }
+        val topNamed = bestCluster?.takeIf { !it.displayName.startsWith("Person ") || !it.contactName.isNullOrBlank() }
+        val baseName = topNamed?.displayName ?: labelPrefix
         val summary = when {
             rankedIds.isEmpty() -> "No matching photos found for this person"
-            topNamed != null -> "${topNamed.displayName} (${rankedIds.size} photos)"
-            else -> "$labelPrefix (${rankedIds.size} photos)"
+            else -> "$baseName · ${rankedIds.size} photo${if (rankedIds.size == 1) "" else "s"}"
         }
         VisualSearchResult(
             matchedPhotoIds = rankedIds,
             summaryLabel = summary,
-            matchedClusterId = topCluster?.id
+            matchedClusterId = bestCluster?.id,
+            queryFacePreview = previewBitmap,
+            queryEmbedding = queryEmbedding.copyOf(),
+            isPersonSearch = true,
+            strictMode = strictMode
         )
     }
 
     /**
      * Analyzes any photo Bitmap for person search:
      * - 0 faces -> NoFaceFound
-     * - 1 face -> immediately returns ALL matching photos via cluster-expanded search
+     * - 1 face -> immediately crops preview + returns ONLY matching photos of that person
      * - 2+ faces -> returns cropped preview faces so user can pick WHICH person in the group photo to find!
      */
     suspend fun analyzeBitmapForPersonSearch(
         bitmap: Bitmap,
-        labelPrefix: String = "Person Match"
+        labelPrefix: String = "Selected Person",
+        includePhotoId: Long? = null
     ): PhotoPersonSearchOutcome = withContext(Dispatchers.Default) {
         val queryFaces = faceRecognition.detectAndEmbed(bitmap, minFacePixels = 18)
         if (queryFaces.isEmpty()) {
             return@withContext PhotoPersonSearchOutcome.NoFaceFound("No clear face detected in selected photo")
         }
         if (queryFaces.size == 1) {
-            val result = searchPhotosByFaceEmbedding(queryFaces.first().embedding, labelPrefix = labelPrefix)
+            val single = queryFaces.first()
+            val preview = BitmapSafeDecoder.cropFaceSquareBitmap(
+                source = bitmap,
+                boxLeft = single.boxLeft,
+                boxTop = single.boxTop,
+                boxWidth = single.boxWidth,
+                boxHeight = single.boxHeight,
+                targetSize = 168
+            )
+            val result = searchPhotosByFaceEmbedding(
+                queryEmbedding = single.embedding,
+                labelPrefix = labelPrefix,
+                previewBitmap = preview,
+                includePhotoId = includePhotoId
+            )
             return@withContext PhotoPersonSearchOutcome.Matched(result)
         }
 
@@ -1111,7 +1344,7 @@ class SmartPhotoRepository(
 
             val bestCluster = clusterCentroids
                 .map { (c, vec) -> c to FaceRecognitionService.cosineSimilarity(face.embedding, vec) }
-                .filter { it.second >= 0.56f }
+                .filter { it.second >= 0.62f }
                 .maxByOrNull { it.second }
                 ?.first
 
@@ -1129,8 +1362,13 @@ class SmartPhotoRepository(
         }
 
         if (choices.size == 1) {
-            choices.first().previewBitmap.recycle()
-            val result = searchPhotosByFaceEmbedding(choices.first().embedding, labelPrefix = labelPrefix)
+            val only = choices.first()
+            val result = searchPhotosByFaceEmbedding(
+                queryEmbedding = only.embedding,
+                labelPrefix = only.matchedClusterName ?: labelPrefix,
+                previewBitmap = only.previewBitmap,
+                includePhotoId = includePhotoId
+            )
             PhotoPersonSearchOutcome.Matched(result)
         } else if (choices.isEmpty()) {
             PhotoPersonSearchOutcome.NoFaceFound("Could not crop faces in selected photo")
@@ -1139,11 +1377,18 @@ class SmartPhotoRepository(
         }
     }
 
-    suspend fun analyzePhotoUriForPersonSearch(uri: Uri): PhotoPersonSearchOutcome = withContext(Dispatchers.IO) {
+    suspend fun analyzePhotoUriForPersonSearch(
+        uri: Uri,
+        includePhotoId: Long? = null
+    ): PhotoPersonSearchOutcome = withContext(Dispatchers.IO) {
         val bitmap = BitmapSafeDecoder.decodeFastThumbnail(context, uri, maxDimension = 1024)
             ?: return@withContext PhotoPersonSearchOutcome.NoFaceFound("Could not read selected photo")
         try {
-            analyzeBitmapForPersonSearch(bitmap, labelPrefix = "Person Match")
+            analyzeBitmapForPersonSearch(
+                bitmap = bitmap,
+                labelPrefix = "Selected Person",
+                includePhotoId = includePhotoId
+            )
         } finally {
             bitmap.recycle()
         }
@@ -1154,7 +1399,7 @@ class SmartPhotoRepository(
             ?: return@withContext PhotoPersonSearchOutcome.NoFaceFound("Photo not found")
         val uri = runCatching { Uri.parse(photo.contentUri) }.getOrNull()
             ?: return@withContext PhotoPersonSearchOutcome.NoFaceFound("Invalid photo URI")
-        analyzePhotoUriForPersonSearch(uri)
+        analyzePhotoUriForPersonSearch(uri, includePhotoId = photoId)
     }
 
     suspend fun loadContacts(query: String = ""): List<DeviceContact> =

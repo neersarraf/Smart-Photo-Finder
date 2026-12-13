@@ -825,8 +825,8 @@ class FaceRecognitionService(private val context: Context) {
         const val INPUT_SIZE = 112
         const val EMBEDDING_DIM = 192
         const val NEURAL_ENGINE_VERSION = 4
-        const val CLUSTERING_PURITY_VERSION = 6
-        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.56f
+        const val CLUSTERING_PURITY_VERSION = 7
+        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.62f
         const val MIN_FACE_AREA_RATIO = 0.0018f
 
         /**
