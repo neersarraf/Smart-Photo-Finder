@@ -196,6 +196,35 @@ data class SavedSearchShortcutEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Entity(
+    tableName = "saved_auto_albums",
+    indices = [
+        Index(value = ["isPinned"]),
+        Index(value = ["isHidden"]),
+        Index(value = ["endMillis"])
+    ]
+)
+data class SavedAutoAlbumEntity(
+    @PrimaryKey val albumId: String,
+    val defaultTitle: String,
+    val customTitle: String? = null,
+    val subtitle: String,
+    val type: String,
+    val startMillis: Long,
+    val endMillis: Long,
+    val dateRangeLabel: String,
+    val locationLabel: String? = null,
+    val distanceFromHomeKm: Int? = null,
+    val centerLatitude: Double? = null,
+    val centerLongitude: Double? = null,
+    val photoIdsCsv: String,
+    val highlightIdsCsv: String,
+    val coverUrisCsv: String,
+    val isPinned: Boolean = false,
+    val isHidden: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
 data class TimelineMonthBucketRow(
     val year: Int,
     val month: Int,

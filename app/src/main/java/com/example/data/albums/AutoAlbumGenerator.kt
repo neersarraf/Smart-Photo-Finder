@@ -3,10 +3,12 @@ package com.example.data.albums
 import com.example.data.local.AutoAlbumPhotoRow
 import com.example.domain.model.AutoAlbum
 import com.example.domain.model.AutoAlbumType
+import com.example.domain.model.OnThisDayMemory
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
@@ -75,6 +77,55 @@ object AutoAlbumGenerator {
         return albums
             .sortedByDescending { it.endMillis }
             .take(80)
+    }
+
+    /**
+     * Finds "On This Day" memories from previous years captured on today's calendar day (±1 day).
+     * Groups chronologically by year so users can relive past anniversaries with 1 tap.
+     */
+    fun generateOnThisDayMemories(
+        rows: List<AutoAlbumPhotoRow>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<OnThisDayMemory> {
+        if (rows.isEmpty()) return emptyList()
+        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val currentYear = nowCal.get(Calendar.YEAR)
+        val currentDayOfYear = nowCal.get(Calendar.DAY_OF_YEAR)
+
+        val photoCal = Calendar.getInstance()
+        val byYear = LinkedHashMap<Int, MutableList<AutoAlbumPhotoRow>>()
+        for (row in rows) {
+            if (row.createdAt <= 0L) continue
+            photoCal.timeInMillis = row.createdAt
+            val year = photoCal.get(Calendar.YEAR)
+            if (year >= currentYear || year < 1995) continue
+            val dayOfYear = photoCal.get(Calendar.DAY_OF_YEAR)
+            val diff = abs(dayOfYear - currentDayOfYear)
+            if (diff <= 1 || diff >= 364) {
+                byYear.getOrPut(year) { mutableListOf() }.add(row)
+            }
+        }
+
+        if (byYear.isEmpty()) return emptyList()
+        return byYear.entries
+            .sortedByDescending { it.key }
+            .mapNotNull { (year, list) ->
+                if (list.size < 2) return@mapNotNull null
+                val sortedList = list.sortedBy { it.createdAt }
+                val yearsAgo = (currentYear - year).coerceAtLeast(1)
+                val title = if (yearsAgo == 1) "1 Year Ago Today" else "$yearsAgo Years Ago Today"
+                val dateLabel = formatDateRange(sortedList.first().createdAt, sortedList.last().createdAt)
+                OnThisDayMemory(
+                    year = year,
+                    yearsAgo = yearsAgo,
+                    title = title,
+                    dateLabel = dateLabel,
+                    photoIds = sortedList.map { it.id },
+                    highlightPhotoIds = selectHighlightIds(sortedList, maxSlides = 18),
+                    coverUris = selectCoverUris(sortedList)
+                )
+            }
+            .take(10)
     }
 
     private fun detectHomeBase(rows: List<AutoAlbumPhotoRow>): HomeBase? {

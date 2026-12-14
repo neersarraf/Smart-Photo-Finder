@@ -25,9 +25,11 @@ import com.example.data.studio.SavedStudioPhoto
 import com.example.data.update.GitHubUpdateChecker
 import com.example.data.update.InAppApkUpdater
 import com.example.data.indexing.MediaStoreAutoObserver
+import com.example.data.export.AudioBeatAndTrimProcessor
 import com.example.data.export.OnlineAudioSearchService
 import com.example.data.export.SlideshowVideoExporter
 import com.example.domain.model.AppSettings
+import com.example.domain.model.AudioAnalysisResult
 import com.example.domain.model.AutoAlbum
 import com.example.domain.model.AutoAlbumType
 import com.example.domain.model.CleanupSummary
@@ -36,7 +38,9 @@ import com.example.domain.model.FaceFilterMode
 import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.LocationFilterMode
+import com.example.domain.model.OnThisDayMemory
 import com.example.domain.model.OnlineAudioTrack
+import com.example.domain.model.PeopleHighlightReel
 import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
@@ -2051,10 +2055,16 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         InAppApkUpdater.launchSystemApkInstaller(app, apkFile)
     }
 
-    // --- Auto-Albums (Trips, Holidays & Events) + Slideshow Video Maker + Online Audio Search ---
+    // --- Auto-Albums (Trips, Holidays & Events) + On This Day + People Reels + Cinematic Slideshow ---
 
-    private val _autoAlbums = MutableStateFlow<List<AutoAlbum>>(emptyList())
-    val autoAlbums: StateFlow<List<AutoAlbum>> = _autoAlbums.asStateFlow()
+    val autoAlbums: StateFlow<List<AutoAlbum>> = repository.savedAutoAlbums
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _onThisDayMemories = MutableStateFlow<List<OnThisDayMemory>>(emptyList())
+    val onThisDayMemories: StateFlow<List<OnThisDayMemory>> = _onThisDayMemories.asStateFlow()
+
+    private val _peopleHighlightReels = MutableStateFlow<List<PeopleHighlightReel>>(emptyList())
+    val peopleHighlightReels: StateFlow<List<PeopleHighlightReel>> = _peopleHighlightReels.asStateFlow()
 
     private val _isGeneratingAutoAlbums = MutableStateFlow(false)
     val isGeneratingAutoAlbums: StateFlow<Boolean> = _isGeneratingAutoAlbums.asStateFlow()
@@ -2080,8 +2090,15 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     private val _onlineAudioError = MutableStateFlow<String?>(null)
     val onlineAudioError: StateFlow<String?> = _onlineAudioError.asStateFlow()
 
+    private val _audioAnalysis = MutableStateFlow<AudioAnalysisResult?>(null)
+    val audioAnalysis: StateFlow<AudioAnalysisResult?> = _audioAnalysis.asStateFlow()
+
+    private val _isAnalyzingAudio = MutableStateFlow(false)
+    val isAnalyzingAudio: StateFlow<Boolean> = _isAnalyzingAudio.asStateFlow()
+
     private var autoAlbumsJob: Job? = null
     private var onlineAudioJob: Job? = null
+    private var audioAnalysisJob: Job? = null
     private var slideshowExportJob: Job? = null
 
     fun refreshAutoAlbums(force: Boolean = false) {
@@ -2090,14 +2107,45 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         autoAlbumsJob = viewModelScope.launch {
             _isGeneratingAutoAlbums.value = true
             try {
-                _autoAlbums.value = repository.generateAutoAlbums()
-            } catch (_: CancellationException) {
-                throw CancellationException()
+                val (onThisDay, peopleReels) = repository.syncAutoAlbumsCache()
+                _onThisDayMemories.value = onThisDay
+                _peopleHighlightReels.value = peopleReels
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
-                // Keep existing list on transient error
+                // Keep existing Room-cached albums on transient error
             } finally {
                 _isGeneratingAutoAlbums.value = false
             }
+        }
+    }
+
+    fun renameAutoAlbum(albumId: String, newName: String?) {
+        viewModelScope.launch {
+            repository.renameAutoAlbum(albumId, newName)
+            val clean = newName?.trim()
+            showMessage(if (clean.isNullOrEmpty()) "Album title reset to default" else "Renamed album to $clean")
+        }
+    }
+
+    fun toggleAutoAlbumPinned(albumId: String, pinned: Boolean) {
+        viewModelScope.launch {
+            repository.setAutoAlbumPinned(albumId, pinned)
+            showMessage(if (pinned) "Pinned album to top" else "Unpinned album")
+        }
+    }
+
+    fun hideAutoAlbum(albumId: String, hidden: Boolean = true) {
+        viewModelScope.launch {
+            repository.setAutoAlbumHidden(albumId, hidden)
+            showMessage(if (hidden) "Album hidden" else "Album restored")
+        }
+    }
+
+    fun unhideAllAutoAlbums() {
+        viewModelScope.launch {
+            repository.unhideAllAutoAlbums()
+            showMessage("Restored all hidden albums")
         }
     }
 
@@ -2111,6 +2159,55 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             visualMatchLabel = "${album.title} · ${album.dateRangeLabel}",
             sortBy = PhotoSortOption.DATE_ASC
         )
+    }
+
+    fun openOnThisDayInGallery(memory: OnThisDayMemory) {
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        _filterCriteria.value = PhotoFilterCriteria(
+            visualMatchedPhotoIds = memory.photoIds,
+            visualMatchLabel = "${memory.title} · ${memory.dateLabel}",
+            sortBy = PhotoSortOption.DATE_ASC
+        )
+    }
+
+    fun prepareSlideshowFromOnThisDay(memory: OnThisDayMemory, onReady: () -> Unit = {}) {
+        viewModelScope.launch {
+            val targetIds = memory.highlightPhotoIds.ifEmpty { memory.photoIds.take(18) }
+            val photos = repository.getPhotosByIdsPreservingOrder(targetIds)
+            val uris = photos.map { it.contentUri }.ifEmpty { memory.coverUris }
+            _slideshowPhotoUris.value = uris
+            _slideshowConfig.value = SlideshowConfig(
+                title = memory.title,
+                subtitle = memory.dateLabel
+            )
+            _audioAnalysis.value = null
+            _slideshowExportState.value = SlideshowExportState.Idle
+            if (_onlineAudioResults.value.isEmpty()) {
+                searchOnlineAudio("nostalgic memories acoustic")
+            }
+            onReady()
+        }
+    }
+
+    fun prepareSlideshowFromPersonReel(reel: PeopleHighlightReel, onReady: () -> Unit = {}) {
+        viewModelScope.launch {
+            val photos = repository.getPhotosByIdsPreservingOrder(reel.photoIds)
+            val uris = photos.map { it.contentUri }.ifEmpty { reel.coverUris }
+            _slideshowPhotoUris.value = uris
+            _slideshowConfig.value = SlideshowConfig(
+                title = "Best of ${reel.personName}",
+                subtitle = "${uris.size} highlight moments"
+            )
+            _audioAnalysis.value = null
+            _slideshowExportState.value = SlideshowExportState.Idle
+            if (_onlineAudioResults.value.isEmpty()) {
+                searchOnlineAudio("happy acoustic guitar upbeat")
+            }
+            onReady()
+        }
     }
 
     fun prepareSlideshowFromAlbum(album: AutoAlbum, onReady: () -> Unit = {}) {
@@ -2130,6 +2227,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                 title = album.title,
                 subtitle = sub
             )
+            _audioAnalysis.value = null
             _slideshowExportState.value = SlideshowExportState.Idle
             val defaultAudioMood = when (album.type) {
                 AutoAlbumType.TRIP -> "travel acoustic instrumental"
@@ -2153,6 +2251,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             title = title,
             subtitle = subtitle
         )
+        _audioAnalysis.value = null
         _slideshowExportState.value = SlideshowExportState.Idle
         if (_onlineAudioResults.value.isEmpty()) {
             searchOnlineAudio("bollywood romantic soft")
@@ -2165,6 +2264,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             title = title,
             subtitle = "${uris.size} photo${if (uris.size == 1) "" else "s"}"
         )
+        _audioAnalysis.value = null
         _slideshowExportState.value = SlideshowExportState.Idle
         if (_onlineAudioResults.value.isEmpty()) {
             searchOnlineAudio("travel acoustic instrumental")
@@ -2199,6 +2299,19 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun setSlideCaption(uri: String, caption: String) {
+        val clean = caption.trim().take(72)
+        updateSlideshowConfig { cur ->
+            val updated = cur.slideCaptions.toMutableMap()
+            if (clean.isEmpty()) {
+                updated.remove(uri)
+            } else {
+                updated[uri] = clean
+            }
+            cur.copy(slideCaptions = updated)
+        }
+    }
+
     fun updateSlideshowConfig(transform: (SlideshowConfig) -> SlideshowConfig) {
         _slideshowConfig.update(transform)
         if (_slideshowExportState.value is SlideshowExportState.Completed ||
@@ -2225,7 +2338,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                 if (tracks.isEmpty()) {
                     _onlineAudioError.value = "No songs found for \"$clean\". Try another title or mood."
                 }
-            }.onFailure { err ->
+            }.onFailure {
                 _onlineAudioError.value = "Could not connect to online audio search. Check internet and retry."
             }
             _isSearchingOnlineAudio.value = false
@@ -2233,9 +2346,40 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectSlideshowAudio(track: OnlineAudioTrack?) {
-        _slideshowConfig.update { it.copy(selectedAudio = track) }
+        audioAnalysisJob?.cancel()
+        _audioAnalysis.value = null
+        _isAnalyzingAudio.value = false
+        _slideshowConfig.update {
+            it.copy(
+                selectedAudio = track,
+                audioTrimStartMs = 0L,
+                beatSyncEnabled = if (track == null) false else it.beatSyncEnabled
+            )
+        }
         if (track != null) {
             showMessage("Selected audio: ${track.title}")
+            audioAnalysisJob = viewModelScope.launch {
+                _isAnalyzingAudio.value = true
+                try {
+                    val file = OnlineAudioSearchService.resolveAudioFile(getApplication(), track)
+                    if (file != null) {
+                        val analysis = AudioBeatAndTrimProcessor.analyzeAudioFile(
+                            trackId = track.id,
+                            audioFile = file,
+                            fallbackDurationMs = track.durationMillis
+                        )
+                        if (_slideshowConfig.value.selectedAudio?.id == track.id) {
+                            _audioAnalysis.value = analysis
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Graceful fallback: trim slider still works using track.durationMillis
+                } finally {
+                    _isAnalyzingAudio.value = false
+                }
+            }
         }
     }
 
@@ -2254,6 +2398,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
                 context = getApplication(),
                 photoUris = uris,
                 config = _slideshowConfig.value,
+                audioAnalysis = _audioAnalysis.value,
                 onProgress = { progress, status ->
                     _slideshowExportState.value = SlideshowExportState.Exporting(progress, status)
                 }

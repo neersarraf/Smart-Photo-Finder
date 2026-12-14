@@ -376,10 +376,34 @@ data class AutoAlbum(
     val centerLongitude: Double? = null,
     val photoIds: List<Long>,
     val coverUris: List<String>,
-    val highlightPhotoIds: List<Long> = photoIds.take(24)
+    val highlightPhotoIds: List<Long> = photoIds.take(24),
+    val defaultTitle: String = title,
+    val isPinned: Boolean = false,
+    val isHidden: Boolean = false
 ) {
     val photoCount: Int get() = photoIds.size
 }
+
+data class OnThisDayMemory(
+    val year: Int,
+    val yearsAgo: Int,
+    val title: String,
+    val dateLabel: String,
+    val photoIds: List<Long>,
+    val highlightPhotoIds: List<Long>,
+    val coverUris: List<String>
+) {
+    val photoCount: Int get() = photoIds.size
+}
+
+data class PeopleHighlightReel(
+    val clusterId: Long,
+    val personName: String,
+    val faceThumbPath: String?,
+    val photoCount: Int,
+    val photoIds: List<Long>,
+    val coverUris: List<String>
+)
 
 data class OnlineAudioTrack(
     val id: String,
@@ -391,6 +415,14 @@ data class OnlineAudioTrack(
     val artworkUrl: String? = null,
     val durationMillis: Long = 30_000L,
     val isLocalFile: Boolean = false
+)
+
+data class AudioAnalysisResult(
+    val trackId: String,
+    val durationMs: Long,
+    val waveformBars: List<Float>,
+    val beatTimestampsMs: List<Long>,
+    val estimatedBpm: Int
 )
 
 enum class SlideshowAspectRatio(val label: String, val width: Int, val height: Int) {
@@ -406,14 +438,77 @@ enum class SlideshowTransition(val label: String) {
     ZOOM_PULSE("Zoom Pulse")
 }
 
+enum class SlideshowColorFilter(
+    val label: String,
+    val swatchHex: Long,
+    val colorMatrix: FloatArray?
+) {
+    ORIGINAL("Original", 0xFF9E9E9E, null),
+    WARM_GOLDEN(
+        "Warm Golden",
+        0xFFE8A455,
+        floatArrayOf(
+            1.12f, 0.04f, 0.00f, 0f, 8f,
+            0.00f, 1.04f, 0.00f, 0f, 4f,
+            0.00f, 0.00f, 0.86f, 0f, -6f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    ),
+    CINEMA_TEAL(
+        "Cinema Teal",
+        0xFF39A2AE,
+        floatArrayOf(
+            1.06f, 0.00f, -0.05f, 0f, 2f,
+            0.00f, 1.02f, 0.06f, 0f, 0f,
+            -0.06f, 0.08f, 1.12f, 0f, 4f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    ),
+    VINTAGE_FILM(
+        "Vintage Film",
+        0xFFC49468,
+        floatArrayOf(
+            0.96f, 0.16f, 0.06f, 0f, 12f,
+            0.08f, 0.90f, 0.06f, 0f, 8f,
+            0.04f, 0.10f, 0.72f, 0f, 14f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    ),
+    CRISP_VIVID(
+        "Crisp Vivid",
+        0xFF42A5F5,
+        floatArrayOf(
+            1.18f, -0.07f, -0.07f, 0f, 2f,
+            -0.07f, 1.18f, -0.07f, 0f, 2f,
+            -0.07f, -0.07f, 1.18f, 0f, 2f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    ),
+    NOIR_BW(
+        "Noir B&W",
+        0xFF424242,
+        floatArrayOf(
+            0.34f, 0.66f, 0.12f, 0f, -10f,
+            0.34f, 0.66f, 0.12f, 0f, -10f,
+            0.34f, 0.66f, 0.12f, 0f, -10f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+}
+
 data class SlideshowConfig(
     val title: String = "My Memories",
     val subtitle: String = "",
     val aspectRatio: SlideshowAspectRatio = SlideshowAspectRatio.PORTRAIT_9_16,
     val transition: SlideshowTransition = SlideshowTransition.KEN_BURNS,
+    val colorFilter: SlideshowColorFilter = SlideshowColorFilter.ORIGINAL,
     val secondsPerSlide: Float = 2.5f,
     val showTitleCard: Boolean = true,
-    val selectedAudio: OnlineAudioTrack? = null
+    val slideCaptions: Map<String, String> = emptyMap(),
+    val selectedAudio: OnlineAudioTrack? = null,
+    val audioTrimStartMs: Long = 0L,
+    val beatSyncEnabled: Boolean = false,
+    val audioFadeEnabled: Boolean = true
 )
 
 sealed interface SlideshowExportState {

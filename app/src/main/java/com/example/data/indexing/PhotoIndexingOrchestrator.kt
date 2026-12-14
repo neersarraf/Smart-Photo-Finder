@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
@@ -127,6 +128,9 @@ class PhotoIndexingOrchestrator(
 
     @Volatile
     private var lastBatteryCheckMs: Long = 0L
+
+    @Volatile
+    private var lastThermalPaceCheckMs: Long = 0L
 
     @Volatile
     private var lastSyncedMediaFingerprint: String? = null
@@ -357,6 +361,46 @@ class PhotoIndexingOrchestrator(
         }
         while (paused && scope.isActive) {
             delay(250)
+        }
+        applyBatteryThermalPacingIfNeeded()
+    }
+
+    /**
+     * Battery & Thermal-Aware Pacing for 35,000+ background scans:
+     * Gently yields between chunks when the device warms up (PowerManager thermal status)
+     * or Battery Saver / low battery (<20% unplugged) is active — zero extra permissions needed.
+     */
+    private suspend fun applyBatteryThermalPacingIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastThermalPaceCheckMs < THERMAL_CHECK_INTERVAL_MS) return
+        lastThermalPaceCheckMs = now
+
+        var paceDelayMs = 0L
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null) {
+            if (pm.isPowerSaveMode) {
+                paceDelayMs = maxOf(paceDelayMs, 280L)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val thermal = runCatching { pm.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+                when {
+                    thermal >= PowerManager.THERMAL_STATUS_SEVERE -> paceDelayMs = maxOf(paceDelayMs, 1200L)
+                    thermal >= PowerManager.THERMAL_STATUS_MODERATE -> paceDelayMs = maxOf(paceDelayMs, 450L)
+                }
+            }
+        }
+
+        if (paceDelayMs == 0L && !isDeviceCharging()) {
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val pct = runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }
+                .getOrDefault(100)
+            if (pct in 1..19) {
+                paceDelayMs = 350L
+            }
+        }
+
+        if (paceDelayMs > 0L) {
+            delay(paceDelayMs)
         }
     }
 
@@ -2243,6 +2287,7 @@ class PhotoIndexingOrchestrator(
     companion object {
         private const val TARGET_MAX_TOTAL_SECONDS = 290f
         private const val BATTERY_CHECK_INTERVAL_MS = 10_000L
+        private const val THERMAL_CHECK_INTERVAL_MS = 2_500L
         private const val RESUME_SYNC_COOLDOWN_MS = 30_000L
         private const val MIN_PHOTOS_FOR_FOREGROUND_SERVICE = 15
 

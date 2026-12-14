@@ -19,12 +19,17 @@ import com.example.data.local.FolderCountRow
 import com.example.data.local.IndexedPhotoEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.local.PreferencesRepository
+import com.example.data.local.SavedAutoAlbumEntity
 import com.example.data.local.SavedSearchShortcutEntity
 import com.example.data.local.SmartPhotoDatabase
 import com.example.data.update.GitHubUpdateChecker
 import com.example.domain.model.AppSettings
+import com.example.domain.model.AutoAlbum
+import com.example.domain.model.AutoAlbumType
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.IndexingProgress
+import com.example.domain.model.OnThisDayMemory
+import com.example.domain.model.PeopleHighlightReel
 import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.data.ai.SimilarPhotoEngine
@@ -1590,7 +1595,133 @@ class SmartPhotoRepository(
             installedSigningCertSha256 = installedSigningCertSha256
         )
 
-    suspend fun generateAutoAlbums(): List<com.example.domain.model.AutoAlbum> = withContext(Dispatchers.Default) {
+    val savedAutoAlbums: Flow<List<AutoAlbum>> = dao.observeSavedAutoAlbums().map { entities ->
+        entities.map { it.toDomainAutoAlbum() }
+    }
+
+    suspend fun syncAutoAlbumsCache(): Pair<List<OnThisDayMemory>, List<PeopleHighlightReel>> =
+        withContext(Dispatchers.Default) {
+            val rows = dao.getPhotosForAutoAlbums()
+            val generated = com.example.data.albums.AutoAlbumGenerator.generateAlbums(rows)
+            val existingById = dao.getAllSavedAutoAlbums().associateBy { it.albumId }
+            val now = System.currentTimeMillis()
+
+            val mergedEntities = generated.map { album ->
+                val prev = existingById[album.id]
+                SavedAutoAlbumEntity(
+                    albumId = album.id,
+                    defaultTitle = album.title,
+                    customTitle = prev?.customTitle,
+                    subtitle = album.subtitle,
+                    type = album.type.name,
+                    startMillis = album.startMillis,
+                    endMillis = album.endMillis,
+                    dateRangeLabel = album.dateRangeLabel,
+                    locationLabel = album.locationLabel,
+                    distanceFromHomeKm = album.distanceFromHomeKm,
+                    centerLatitude = album.centerLatitude,
+                    centerLongitude = album.centerLongitude,
+                    photoIdsCsv = album.photoIds.joinToString(","),
+                    highlightIdsCsv = album.highlightPhotoIds.joinToString(","),
+                    coverUrisCsv = album.coverUris.joinToString("\n"),
+                    isPinned = prev?.isPinned ?: false,
+                    isHidden = prev?.isHidden ?: false,
+                    updatedAt = now
+                )
+            }
+            if (mergedEntities.isNotEmpty()) {
+                dao.upsertSavedAutoAlbums(mergedEntities)
+            }
+
+            val freshIds = generated.map { it.id }.toHashSet()
+            val staleIds = existingById.values
+                .filter { it.albumId !in freshIds && !it.isPinned && !it.isHidden && it.customTitle.isNullOrBlank() }
+                .map { it.albumId }
+            if (staleIds.isNotEmpty()) {
+                dao.deleteSavedAutoAlbumsByIds(staleIds)
+            }
+
+            val onThisDay = com.example.data.albums.AutoAlbumGenerator.generateOnThisDayMemories(rows)
+            val peopleReels = computePeopleHighlightReelsInternal()
+            onThisDay to peopleReels
+        }
+
+    private suspend fun computePeopleHighlightReelsInternal(): List<PeopleHighlightReel> {
+        val clusters = dao.getAllFaceClusters()
+            .filter { c ->
+                !c.isHidden &&
+                    c.photoCount >= 3 &&
+                    (!c.displayName.startsWith("Person ") || !c.contactName.isNullOrBlank())
+            }
+            .sortedWith(
+                compareByDescending<FaceClusterEntity> { it.isPinned }
+                    .thenByDescending { it.photoCount }
+            )
+            .take(10)
+
+        if (clusters.isEmpty()) return emptyList()
+        val reels = mutableListOf<PeopleHighlightReel>()
+        for (cluster in clusters) {
+            val bestRows = dao.getBestPhotosForPersonHighlight(cluster.id, limit = 18)
+            if (bestRows.size < 2) continue
+            reels.add(
+                PeopleHighlightReel(
+                    clusterId = cluster.id,
+                    personName = cluster.displayName,
+                    faceThumbPath = cluster.representativeThumbPath,
+                    photoCount = cluster.photoCount,
+                    photoIds = bestRows.map { it.id },
+                    coverUris = bestRows.take(4).map { it.contentUri }
+                )
+            )
+        }
+        return reels
+    }
+
+    suspend fun renameAutoAlbum(albumId: String, newName: String?) = withContext(Dispatchers.IO) {
+        val clean = newName?.trim()?.takeIf { it.isNotEmpty() }
+        dao.renameSavedAutoAlbum(albumId, clean)
+    }
+
+    suspend fun setAutoAlbumPinned(albumId: String, pinned: Boolean) = withContext(Dispatchers.IO) {
+        dao.setSavedAutoAlbumPinned(albumId, pinned)
+    }
+
+    suspend fun setAutoAlbumHidden(albumId: String, hidden: Boolean) = withContext(Dispatchers.IO) {
+        dao.setSavedAutoAlbumHidden(albumId, hidden)
+    }
+
+    suspend fun unhideAllAutoAlbums() = withContext(Dispatchers.IO) {
+        dao.unhideAllSavedAutoAlbums()
+    }
+
+    private fun SavedAutoAlbumEntity.toDomainAutoAlbum(): AutoAlbum {
+        val parsedPhotoIds = photoIdsCsv.split(',').mapNotNull { it.trim().toLongOrNull() }
+        val parsedHighlightIds = highlightIdsCsv.split(',').mapNotNull { it.trim().toLongOrNull() }
+        val parsedCovers = coverUrisCsv.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        val parsedType = AutoAlbumType.entries.firstOrNull { it.name == type } ?: AutoAlbumType.EVENT
+        return AutoAlbum(
+            id = albumId,
+            title = customTitle?.takeIf { it.isNotBlank() } ?: defaultTitle,
+            subtitle = subtitle,
+            type = parsedType,
+            startMillis = startMillis,
+            endMillis = endMillis,
+            dateRangeLabel = dateRangeLabel,
+            locationLabel = locationLabel,
+            distanceFromHomeKm = distanceFromHomeKm,
+            centerLatitude = centerLatitude,
+            centerLongitude = centerLongitude,
+            photoIds = parsedPhotoIds,
+            coverUris = parsedCovers,
+            highlightPhotoIds = parsedHighlightIds.ifEmpty { parsedPhotoIds.take(24) },
+            defaultTitle = defaultTitle,
+            isPinned = isPinned,
+            isHidden = isHidden
+        )
+    }
+
+    suspend fun generateAutoAlbums(): List<AutoAlbum> = withContext(Dispatchers.Default) {
         val rows = dao.getPhotosForAutoAlbums()
         com.example.data.albums.AutoAlbumGenerator.generateAlbums(rows)
     }

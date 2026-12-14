@@ -176,9 +176,13 @@ private fun SmartPhotoLoadedContent(
     val selectedTimelineMonth by viewModel.selectedTimelineMonth.collectAsStateWithLifecycle()
     val cleanupSummary by viewModel.cleanupSummary.collectAsStateWithLifecycle()
     val autoAlbums by viewModel.autoAlbums.collectAsStateWithLifecycle()
+    val onThisDayMemories by viewModel.onThisDayMemories.collectAsStateWithLifecycle()
+    val peopleHighlightReels by viewModel.peopleHighlightReels.collectAsStateWithLifecycle()
     val isGeneratingAutoAlbums by viewModel.isGeneratingAutoAlbums.collectAsStateWithLifecycle()
     val slideshowPhotoUris by viewModel.slideshowPhotoUris.collectAsStateWithLifecycle()
     val slideshowConfig by viewModel.slideshowConfig.collectAsStateWithLifecycle()
+    val audioAnalysis by viewModel.audioAnalysis.collectAsStateWithLifecycle()
+    val isAnalyzingAudio by viewModel.isAnalyzingAudio.collectAsStateWithLifecycle()
     val slideshowExportState by viewModel.slideshowExportState.collectAsStateWithLifecycle()
     val onlineAudioQuery by viewModel.onlineAudioQuery.collectAsStateWithLifecycle()
     val onlineAudioResults by viewModel.onlineAudioResults.collectAsStateWithLifecycle()
@@ -499,6 +503,8 @@ private fun SmartPhotoLoadedContent(
                             composable<AutoAlbumsRoute> {
                                 AutoAlbumsScreen(
                                     albums = autoAlbums,
+                                    onThisDayMemories = onThisDayMemories,
+                                    peopleHighlightReels = peopleHighlightReels,
                                     isGenerating = isGeneratingAutoAlbums,
                                     totalPhotoCount = totalPhotoCount,
                                     onRefreshAlbums = { viewModel.refreshAutoAlbums(force = true) },
@@ -508,6 +514,24 @@ private fun SmartPhotoLoadedContent(
                                     },
                                     onMakeAlbumSlideshow = { album ->
                                         viewModel.prepareSlideshowFromAlbum(album) {
+                                            navController.navigate(SlideshowMakerRoute)
+                                        }
+                                    },
+                                    onRenameAlbum = viewModel::renameAutoAlbum,
+                                    onToggleAlbumPinned = viewModel::toggleAutoAlbumPinned,
+                                    onToggleAlbumHidden = viewModel::hideAutoAlbum,
+                                    onUnhideAllAlbums = viewModel::unhideAllAutoAlbums,
+                                    onOpenOnThisDayPhotos = { memory ->
+                                        viewModel.openOnThisDayInGallery(memory)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onWatchOnThisDayReel = { memory ->
+                                        viewModel.prepareSlideshowFromOnThisDay(memory) {
+                                            navController.navigate(SlideshowMakerRoute)
+                                        }
+                                    },
+                                    onWatchPersonReel = { reel ->
+                                        viewModel.prepareSlideshowFromPersonReel(reel) {
                                             navController.navigate(SlideshowMakerRoute)
                                         }
                                     },
@@ -523,6 +547,8 @@ private fun SmartPhotoLoadedContent(
                                 SlideshowMakerScreen(
                                     photoUris = slideshowPhotoUris,
                                     config = slideshowConfig,
+                                    audioAnalysis = audioAnalysis,
+                                    isAnalyzingAudio = isAnalyzingAudio,
                                     exportState = slideshowExportState,
                                     onlineAudioQuery = onlineAudioQuery,
                                     onlineAudioResults = onlineAudioResults,
@@ -532,6 +558,7 @@ private fun SmartPhotoLoadedContent(
                                     onAddPhotos = viewModel::addSlideshowPhotoUris,
                                     onRemovePhotoAt = viewModel::removeSlideshowPhotoAt,
                                     onMovePhoto = viewModel::moveSlideshowPhoto,
+                                    onSetSlideCaption = viewModel::setSlideCaption,
                                     onUpdateConfig = viewModel::updateSlideshowConfig,
                                     onSearchOnlineAudio = viewModel::searchOnlineAudio,
                                     onSelectAudio = viewModel::selectSlideshowAudio,

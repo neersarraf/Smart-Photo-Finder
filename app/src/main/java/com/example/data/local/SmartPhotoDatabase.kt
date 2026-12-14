@@ -26,9 +26,10 @@ data class FtsRecord(
         FaceClusterEntity::class,
         FaceRejectionEntity::class,
         LocationCacheEntity::class,
-        SavedSearchShortcutEntity::class
+        SavedSearchShortcutEntity::class,
+        SavedAutoAlbumEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -316,6 +317,38 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS saved_auto_albums (
+                        albumId TEXT NOT NULL PRIMARY KEY,
+                        defaultTitle TEXT NOT NULL,
+                        customTitle TEXT,
+                        subtitle TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        startMillis INTEGER NOT NULL,
+                        endMillis INTEGER NOT NULL,
+                        dateRangeLabel TEXT NOT NULL,
+                        locationLabel TEXT,
+                        distanceFromHomeKm INTEGER,
+                        centerLatitude REAL,
+                        centerLongitude REAL,
+                        photoIdsCsv TEXT NOT NULL,
+                        highlightIdsCsv TEXT NOT NULL,
+                        coverUrisCsv TEXT NOT NULL,
+                        isPinned INTEGER NOT NULL DEFAULT 0,
+                        isHidden INTEGER NOT NULL DEFAULT 0,
+                        updatedAt INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_saved_auto_albums_isPinned ON saved_auto_albums(isPinned)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_saved_auto_albums_isHidden ON saved_auto_albums(isHidden)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_saved_auto_albums_endMillis ON saved_auto_albums(endMillis)")
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -330,7 +363,8 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
-                        MIGRATION_7_8
+                        MIGRATION_7_8,
+                        MIGRATION_8_9
                     )
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {

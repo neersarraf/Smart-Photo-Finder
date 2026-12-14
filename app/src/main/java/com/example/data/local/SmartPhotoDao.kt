@@ -597,6 +597,51 @@ interface SmartPhotoDao {
 
     @Query("SELECT * FROM indexed_photos WHERE id IN (:ids)")
     suspend fun getPhotosByIds(ids: List<Long>): List<IndexedPhotoEntity>
+
+    // Permanent Auto-Album Cache & User Overrides (Rename / Pin / Hide)
+    @Query("SELECT * FROM saved_auto_albums ORDER BY isPinned DESC, endMillis DESC")
+    fun observeSavedAutoAlbums(): Flow<List<SavedAutoAlbumEntity>>
+
+    @Query("SELECT * FROM saved_auto_albums")
+    suspend fun getAllSavedAutoAlbums(): List<SavedAutoAlbumEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSavedAutoAlbums(albums: List<SavedAutoAlbumEntity>)
+
+    @Query("DELETE FROM saved_auto_albums WHERE albumId IN (:albumIds)")
+    suspend fun deleteSavedAutoAlbumsByIds(albumIds: List<String>)
+
+    @Query("UPDATE saved_auto_albums SET customTitle = :customTitle, updatedAt = :updatedAt WHERE albumId = :albumId")
+    suspend fun renameSavedAutoAlbum(albumId: String, customTitle: String?, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE saved_auto_albums SET isPinned = :pinned, updatedAt = :updatedAt WHERE albumId = :albumId")
+    suspend fun setSavedAutoAlbumPinned(albumId: String, pinned: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE saved_auto_albums SET isHidden = :hidden, updatedAt = :updatedAt WHERE albumId = :albumId")
+    suspend fun setSavedAutoAlbumHidden(albumId: String, hidden: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE saved_auto_albums SET isHidden = 0")
+    suspend fun unhideAllSavedAutoAlbums()
+
+    // Best sharp/smiling photos for a named person's Highlight Reel
+    @Query(
+        """
+        SELECT p.id, p.contentUri, p.createdAt, p.latitude, p.longitude, p.city, p.country,
+               p.faceCount, p.isFavorite, p.width, p.height, p.aiTags
+        FROM indexed_photos p
+        INNER JOIN photo_faces pf ON pf.photoId = p.id
+        WHERE pf.clusterId = :clusterId
+          AND p.isLocked = 0
+          AND COALESCE(p.userOverrideCategory, p.category) = 'PHOTO'
+        GROUP BY p.id
+        ORDER BY p.isFavorite DESC,
+                 MAX(pf.smilingProb) DESC,
+                 MAX(pf.faceAreaRatio) DESC,
+                 p.createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getBestPhotosForPersonHighlight(clusterId: Long, limit: Int = 18): List<AutoAlbumPhotoRow>
 }
 
 data class AssetSyncSnapshot(

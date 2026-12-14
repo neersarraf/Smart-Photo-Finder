@@ -18,6 +18,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.MovieCreation
@@ -60,7 +62,10 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -75,6 +80,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -92,8 +98,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -105,10 +116,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.export.AudioBeatAndTrimProcessor
 import com.example.data.export.OnlineAudioSearchService
 import com.example.data.export.SlideshowVideoExporter
+import com.example.domain.model.AudioAnalysisResult
 import com.example.domain.model.OnlineAudioTrack
 import com.example.domain.model.SlideshowAspectRatio
+import com.example.domain.model.SlideshowColorFilter
 import com.example.domain.model.SlideshowConfig
 import com.example.domain.model.SlideshowExportState
 import com.example.domain.model.SlideshowTransition
@@ -121,6 +135,8 @@ import kotlinx.coroutines.delay
 fun SlideshowMakerScreen(
     photoUris: List<String>,
     config: SlideshowConfig,
+    audioAnalysis: AudioAnalysisResult?,
+    isAnalyzingAudio: Boolean,
     exportState: SlideshowExportState,
     onlineAudioQuery: String,
     onlineAudioResults: List<OnlineAudioTrack>,
@@ -130,6 +146,7 @@ fun SlideshowMakerScreen(
     onAddPhotos: (List<Uri>) -> Unit,
     onRemovePhotoAt: (Int) -> Unit,
     onMovePhoto: (Int, Int) -> Unit,
+    onSetSlideCaption: (String, String) -> Unit,
     onUpdateConfig: ((SlideshowConfig) -> SlideshowConfig) -> Unit,
     onSearchOnlineAudio: (String) -> Unit,
     onSelectAudio: (OnlineAudioTrack?) -> Unit,
@@ -142,8 +159,9 @@ fun SlideshowMakerScreen(
     var isPlayingPreview by remember { mutableStateOf(false) }
     var currentSlideIndex by remember { mutableIntStateOf(0) }
     var showAudioSearchSheet by remember { mutableStateOf(false) }
+    var captionEditingTarget by remember { mutableStateOf<Pair<Int, String>?>(null) }
 
-    // Live audio preview player state (shared cleanly between stage preview and online search preview)
+    // Live audio preview player state (shared cleanly between stage preview, trim cut preview, and search preview)
     var playingAudioTrackId by remember { mutableStateOf<String?>(null) }
     var preparingAudioTrackId by remember { mutableStateOf<String?>(null) }
     val mediaPlayerHolder = remember { arrayOfNulls<MediaPlayer>(1) }
@@ -159,7 +177,11 @@ fun SlideshowMakerScreen(
         preparingAudioTrackId = null
     }
 
-    fun startAudioPreview(track: OnlineAudioTrack, loop: Boolean = false) {
+    fun startAudioPreview(
+        track: OnlineAudioTrack,
+        loop: Boolean = false,
+        startOffsetMs: Long = 0L
+    ) {
         stopAudioPreview()
         preparingAudioTrackId = track.id
         runCatching {
@@ -179,6 +201,9 @@ fun SlideshowMakerScreen(
                 setOnPreparedListener { player ->
                     preparingAudioTrackId = null
                     playingAudioTrackId = track.id
+                    if (startOffsetMs > 0L) {
+                        runCatching { player.seekTo(startOffsetMs.toInt()) }
+                    }
                     player.start()
                 }
                 setOnCompletionListener {
@@ -209,6 +234,22 @@ fun SlideshowMakerScreen(
         showAudioSearchSheet = false
     }
 
+    val slideDurationsMs = remember(
+        photoUris.size,
+        config.secondsPerSlide,
+        config.beatSyncEnabled,
+        config.audioTrimStartMs,
+        audioAnalysis
+    ) {
+        AudioBeatAndTrimProcessor.computeSlideDurationsMs(
+            slideCount = photoUris.size,
+            defaultSecondsPerSlide = config.secondsPerSlide,
+            beatSyncEnabled = config.beatSyncEnabled,
+            trimStartMs = config.audioTrimStartMs,
+            analysis = audioAnalysis
+        )
+    }
+
     // Keep currentSlideIndex valid when slides change
     LaunchedEffect(photoUris.size) {
         if (photoUris.isEmpty()) {
@@ -220,18 +261,27 @@ fun SlideshowMakerScreen(
         }
     }
 
-    // Live preview playback timer + synced audio playback
-    LaunchedEffect(isPlayingPreview, photoUris.size, config.secondsPerSlide, config.selectedAudio?.id) {
+    // Live preview playback timer + beat-synced & trim-offset audio playback
+    LaunchedEffect(
+        isPlayingPreview,
+        photoUris.size,
+        slideDurationsMs,
+        config.selectedAudio?.id,
+        config.audioTrimStartMs
+    ) {
         if (isPlayingPreview && photoUris.isNotEmpty()) {
             config.selectedAudio?.let { track ->
-                startAudioPreview(track, loop = true)
+                startAudioPreview(track, loop = true, startOffsetMs = config.audioTrimStartMs)
             }
-            val delayMs = (config.secondsPerSlide * 1000f).toLong().coerceAtLeast(1000L)
             while (isPlayingPreview && photoUris.isNotEmpty()) {
-                delay(delayMs)
+                val safeIdx = currentSlideIndex.coerceIn(0, photoUris.lastIndex)
+                val waitMs = slideDurationsMs.getOrElse(safeIdx) {
+                    (config.secondsPerSlide * 1000f).toLong().coerceAtLeast(1000L)
+                }
+                delay(waitMs)
                 currentSlideIndex = (currentSlideIndex + 1) % photoUris.size
             }
-        } else if (!showAudioSearchSheet) {
+        } else if (!showAudioSearchSheet && playingAudioTrackId == config.selectedAudio?.id) {
             stopAudioPreview()
         }
     }
@@ -265,8 +315,12 @@ fun SlideshowMakerScreen(
         }
     }
 
-    val estimatedDurationSec = remember(photoUris.size, config.secondsPerSlide) {
-        (photoUris.size * config.secondsPerSlide).toInt().coerceAtLeast(1)
+    val estimatedDurationSec = remember(slideDurationsMs) {
+        (slideDurationsMs.sum() / 1000L).toInt().coerceAtLeast(1)
+    }
+
+    val composeColorFilter = remember(config.colorFilter) {
+        config.colorFilter.colorMatrix?.let { ColorFilter.colorMatrix(ColorMatrix(it)) }
     }
 
     Scaffold(
@@ -566,8 +620,9 @@ fun SlideshowMakerScreen(
                             label = "slide_anim"
                         ) { idx ->
                             val uriStr = photoUris[idx.coerceIn(0, photoUris.lastIndex)]
+                            val slideCaption = config.slideCaptions[uriStr]
                             Box(modifier = Modifier.fillMaxSize()) {
-                                // Ambient dimmed backdrop
+                                // Ambient dimmed backdrop with matching film color look
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
                                         .data(Uri.parse(uriStr))
@@ -575,10 +630,11 @@ fun SlideshowMakerScreen(
                                         .build(),
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
+                                    colorFilter = composeColorFilter,
                                     alpha = 0.35f,
                                     modifier = Modifier.fillMaxSize()
                                 )
-                                // Foreground animated slide
+                                // Foreground animated slide with matching film color look
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
                                         .data(Uri.parse(uriStr))
@@ -586,6 +642,7 @@ fun SlideshowMakerScreen(
                                         .build(),
                                     contentDescription = "Slide ${idx + 1}",
                                     contentScale = ContentScale.Crop,
+                                    colorFilter = composeColorFilter,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .graphicsLayer {
@@ -627,6 +684,24 @@ fun SlideshowMakerScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                    }
+                                } else if (!slideCaption.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Color.Black.copy(alpha = 0.66f),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(horizontal = 12.dp, vertical = 12.dp)
+                                    ) {
+                                        Text(
+                                            text = slideCaption,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = Color.White,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
                                     }
                                 }
                             }
@@ -775,6 +850,35 @@ fun SlideshowMakerScreen(
                         }
                     }
                 }
+
+                // Inline Audio Trim Start Slider, Waveform Visualizer, Beat Sync & Fade Controls
+                if (audio != null) {
+                    Spacer(Modifier.height(10.dp))
+                    AudioTrimAndBeatCard(
+                        track = audio,
+                        config = config,
+                        analysis = audioAnalysis,
+                        isAnalyzing = isAnalyzingAudio,
+                        isPreviewingCut = playingAudioTrackId == audio.id && !isPlayingPreview,
+                        onTrimStartChange = { newStartMs ->
+                            onUpdateConfig { it.copy(audioTrimStartMs = newStartMs) }
+                        },
+                        onTogglePreviewCut = {
+                            if (playingAudioTrackId == audio.id && !isPlayingPreview) {
+                                stopAudioPreview()
+                            } else {
+                                isPlayingPreview = false
+                                startAudioPreview(audio, loop = false, startOffsetMs = config.audioTrimStartMs)
+                            }
+                        },
+                        onToggleBeatSync = {
+                            onUpdateConfig { it.copy(beatSyncEnabled = !it.beatSyncEnabled) }
+                        },
+                        onToggleAudioFade = {
+                            onUpdateConfig { it.copy(audioFadeEnabled = !it.audioFadeEnabled) }
+                        }
+                    )
+                }
             }
 
             // 3. Slides Photo Strip
@@ -809,6 +913,7 @@ fun SlideshowMakerScreen(
                 ) {
                     itemsIndexed(photoUris, key = { idx, uri -> "${idx}_$uri" }) { index, uriStr ->
                         val isCurrent = index == currentSlideIndex
+                        val hasCaption = !config.slideCaptions[uriStr].isNullOrBlank()
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(
                                 modifier = Modifier
@@ -828,6 +933,7 @@ fun SlideshowMakerScreen(
                                         .build(),
                                     contentDescription = "Slide ${index + 1}",
                                     contentScale = ContentScale.Crop,
+                                    colorFilter = composeColorFilter,
                                     modifier = Modifier.fillMaxSize()
                                 )
                                 Surface(
@@ -862,17 +968,54 @@ fun SlideshowMakerScreen(
                                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                     )
                                 }
+                                if (hasCaption) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(4.dp)
+                                            .size(18.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.EditNote,
+                                                contentDescription = "Has caption",
+                                                tint = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            if (index > 0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                if (index > 0) {
+                                    IconButton(
+                                        onClick = { onMovePhoto(index, index - 1) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.SwapHoriz,
+                                            contentDescription = "Swap slide ${index + 1} left",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                                 IconButton(
-                                    onClick = { onMovePhoto(index, index - 1) },
-                                    modifier = Modifier.size(30.dp)
+                                    onClick = { captionEditingTarget = index to uriStr },
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .testTag("slide_caption_button_$index")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.SwapHoriz,
-                                        contentDescription = "Swap slide ${index + 1} left",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
+                                        imageVector = Icons.Filled.EditNote,
+                                        contentDescription = "Caption for slide ${index + 1}",
+                                        tint = if (hasCaption) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }
@@ -897,6 +1040,31 @@ fun SlideshowMakerScreen(
                             onClick = { onUpdateConfig { it.copy(aspectRatio = ratio) } },
                             shape = RoundedCornerShape(999.dp),
                             label = { Text(ratio.label) }
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Cinematic Color Look",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(SlideshowColorFilter.entries, key = { it.name }) { look ->
+                        FilterChip(
+                            selected = config.colorFilter == look,
+                            onClick = { onUpdateConfig { it.copy(colorFilter = look) } },
+                            shape = RoundedCornerShape(999.dp),
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(look.swatchHex))
+                                        .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                                )
+                            },
+                            label = { Text(look.label) },
+                            modifier = Modifier.testTag("color_filter_${look.name.lowercase()}")
                         )
                     }
                 }
@@ -1259,4 +1427,246 @@ fun SlideshowMakerScreen(
             }
         }
     }
+
+    // Per-Slide Caption Editor Dialog
+    captionEditingTarget?.let { (slideIdx, slideUri) ->
+        var draftCaption by remember(slideUri) { mutableStateOf(config.slideCaptions[slideUri].orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { captionEditingTarget = null },
+            title = { Text("Slide ${slideIdx + 1} Caption") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Shown as a frosted cinematic pill on this photo in preview & exported HD MP4.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = draftCaption,
+                        onValueChange = { draftCaption = it.take(72) },
+                        label = { Text("Caption text") },
+                        placeholder = { Text("e.g. Sunset at Goa Beach") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("slide_caption_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSetSlideCaption(slideUri, draftCaption)
+                        captionEditingTarget = null
+                    },
+                    modifier = Modifier.testTag("slide_caption_save")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (draftCaption.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                onSetSlideCaption(slideUri, "")
+                                captionEditingTarget = null
+                            }
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+                    TextButton(onClick = { captionEditingTarget = null }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
+    }
 }
+
+@Composable
+private fun AudioTrimAndBeatCard(
+    track: OnlineAudioTrack,
+    config: SlideshowConfig,
+    analysis: AudioAnalysisResult?,
+    isAnalyzing: Boolean,
+    isPreviewingCut: Boolean,
+    onTrimStartChange: (Long) -> Unit,
+    onTogglePreviewCut: () -> Unit,
+    onToggleBeatSync: () -> Unit,
+    onToggleAudioFade: () -> Unit
+) {
+    val totalMs = (analysis?.durationMs ?: track.durationMillis).coerceAtLeast(6_000L)
+    val maxTrimMs = (totalMs - 3_000L).coerceAtLeast(0L)
+    val clampedTrimMs = config.audioTrimStartMs.coerceIn(0L, maxTrimMs)
+    val trimFraction = if (totalMs > 0L) (clampedTrimMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+    val bars = remember(analysis) {
+        analysis?.waveformBars?.takeIf { it.isNotEmpty() }
+            ?: List(48) { idx ->
+                val wave = kotlin.math.abs(kotlin.math.sin((idx * 0.42).toDouble())).toFloat()
+                (0.24f + wave * 0.62f).coerceIn(0.18f, 0.92f)
+            }
+    }
+
+    val activeColor = MaterialTheme.colorScheme.primary
+    val inactiveColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    val beatTickColor = MaterialTheme.colorScheme.tertiary
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("audio_trim_waveform_card")
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Audio Start Trim & Beat Sync",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    Text(
+                        text = "Starts at ${formatAudioTime(clampedTrimMs)} / ${formatAudioTime(totalMs)}",
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                FilledTonalButton(
+                    onClick = onTogglePreviewCut,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("preview_audio_trim_button")
+                ) {
+                    Icon(
+                        imageVector = if (isPreviewingCut) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (isPreviewingCut) "Stop" else "Preview Cut", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            // 48-bar Waveform + Beat Markers + Trim Cursor
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f))
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
+            ) {
+                val count = bars.size.coerceAtLeast(1)
+                val slotWidth = size.width / count.toFloat()
+                val barWidth = (slotWidth * 0.62f).coerceAtLeast(2f)
+                val centerY = size.height / 2f
+
+                for (i in 0 until count) {
+                    val barFrac = i.toFloat() / count.toFloat()
+                    val h = (bars[i].coerceIn(0.12f, 1f) * size.height * 0.88f).coerceAtLeast(4f)
+                    val left = i * slotWidth + (slotWidth - barWidth) / 2f
+                    drawRoundRect(
+                        color = if (barFrac >= trimFraction) activeColor else inactiveColor,
+                        topLeft = Offset(left, centerY - h / 2f),
+                        size = Size(barWidth, h),
+                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                    )
+                }
+
+                // Draw detected musical beat dots along the bottom edge
+                if (analysis != null && analysis.beatTimestampsMs.isNotEmpty() && totalMs > 0L) {
+                    for (beatMs in analysis.beatTimestampsMs) {
+                        val bx = (beatMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) * size.width
+                        drawCircle(
+                            color = beatTickColor.copy(alpha = if (beatMs >= clampedTrimMs) 0.9f else 0.3f),
+                            radius = 2.2f,
+                            center = Offset(bx, size.height - 3f)
+                        )
+                    }
+                }
+
+                // Vertical trim start playhead line
+                val cursorX = (trimFraction * size.width).coerceIn(2f, size.width - 2f)
+                drawLine(
+                    color = beatTickColor,
+                    start = Offset(cursorX, 0f),
+                    end = Offset(cursorX, size.height),
+                    strokeWidth = 3f
+                )
+            }
+
+            if (maxTrimMs > 0L) {
+                Slider(
+                    value = clampedTrimMs.toFloat(),
+                    onValueChange = { raw ->
+                        val snapped = ((raw / 500f).toLong() * 500L).coerceIn(0L, maxTrimMs)
+                        onTrimStartChange(snapped)
+                    },
+                    valueRange = 0f..maxTrimMs.toFloat(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("audio_trim_start_slider")
+                )
+            }
+
+            // Beat Sync + Smooth Fade In/Out Toggle Chips
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FilterChip(
+                    selected = config.beatSyncEnabled,
+                    onClick = onToggleBeatSync,
+                    shape = RoundedCornerShape(999.dp),
+                    leadingIcon = {
+                        if (isAnalyzing) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
+                        } else {
+                            Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    },
+                    label = {
+                        Text(
+                            text = when {
+                                isAnalyzing -> "Detecting beats…"
+                                analysis != null && analysis.estimatedBpm > 0 -> "Beat Sync · ${analysis.estimatedBpm} BPM"
+                                else -> "Beat Sync"
+                            },
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier.testTag("toggle_beat_sync_chip")
+                )
+                FilterChip(
+                    selected = config.audioFadeEnabled,
+                    onClick = onToggleAudioFade,
+                    shape = RoundedCornerShape(999.dp),
+                    leadingIcon = {
+                        Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text("Fade In/Out", maxLines = 1) },
+                    modifier = Modifier.testTag("toggle_audio_fade_chip")
+                )
+            }
+        }
+    }
+}
+
+private fun formatAudioTime(millis: Long): String {
+    val totalSec = (millis / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return "%d:%02d".format(mins, secs)
+}
+
