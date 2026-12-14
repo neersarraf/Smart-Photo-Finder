@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PhotoSizeSelectLarge
@@ -41,6 +42,7 @@ fun StorageCleanupBottomSheet(
     onReviewDuplicates: () -> Unit,
     onReviewLargeFiles: () -> Unit,
     onReviewScreenshots: () -> Unit,
+    onOpenBestShotCleaner: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -82,6 +84,19 @@ fun StorageCleanupBottomSheet(
             }
 
             Spacer(Modifier.height(2.dp))
+
+            CleanupCategoryCard(
+                icon = Icons.Filled.AutoAwesome,
+                tint = MaterialTheme.colorScheme.primary,
+                title = "Best Shot & Blurry Cleaner",
+                subtitle = "Keep sharpest smiling shot from bursts & find blurry/closed-eye photos",
+                enabled = true,
+                testTag = "cleanup_best_shot_card",
+                onClick = {
+                    onDismiss()
+                    onOpenBestShotCleaner()
+                }
+            )
 
             CleanupCategoryCard(
                 icon = Icons.Filled.ContentCopy,

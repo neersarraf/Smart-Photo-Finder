@@ -131,18 +131,27 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonRemove
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
+import com.example.data.ai.BestShotScanReport
 import com.example.data.local.FolderCountRow
 import com.example.data.local.PlaceCountRow
 import com.example.data.local.SavedSearchShortcutEntity
 import com.example.domain.model.TimelineYearSummary
+import com.example.presentation.components.BestShotCleanerOverlay
 import com.example.presentation.components.SaveSearchShortcutDialog
 import com.example.presentation.components.SmartSearchHubOverlay
 import com.example.presentation.components.TimelineJumpBar
+import com.example.presentation.components.VaultPinDialog
+import com.example.presentation.components.createDeviceVaultUnlockIntent
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -251,6 +260,7 @@ fun HomeSearchScreen(
     onImportPickedPhotos: (List<Uri>) -> Unit,
     onAddCustomFolder: (Uri) -> Unit,
     onSelectPersonCluster: (Long) -> Unit = {},
+    onSelectPeopleTogether: (Set<Long>, String) -> Unit = { _, _ -> },
     onOpenPeopleTab: () -> Unit = {},
     onRenameCluster: (Long, String) -> Unit = { _, _ -> },
     onMergeClusters: (Long, Long) -> Unit = { _, _ -> },
@@ -298,6 +308,21 @@ fun HomeSearchScreen(
     topSceneTags: List<String> = emptyList(),
     onRemovePhotosFromPerson: (List<Long>, Long) -> Unit = { _, _ -> },
     onOpenCleanupMode: (String) -> Unit = {},
+    lockedPhotoCount: Int = 0,
+    hasVaultPin: Boolean = false,
+    onOpenLockedVault: () -> Unit = {},
+    onCloseLockedVault: () -> Unit = {},
+    onSetPhotosLocked: (List<Long>, Boolean) -> Unit = { _, _ -> },
+    onSetVaultPinAndOpen: (String) -> Unit = {},
+    onVerifyVaultPinAndOpen: (String, (Boolean) -> Unit) -> Unit = { _, cb -> cb(false) },
+    isExportingPdf: Boolean = false,
+    onExportSelectedToPdf: (List<IndexedPhotoEntity>) -> Unit = {},
+    onCreateSlideshowFromSelected: (List<IndexedPhotoEntity>) -> Unit = {},
+    isScanningBestShots: Boolean = false,
+    bestShotReport: BestShotScanReport? = null,
+    onRunBestShotScan: () -> Unit = {},
+    onClearBestShotReport: () -> Unit = {},
+    onRemoveFromBestShotReport: (List<Long>) -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     totalFilteredCount: Int = photos.size,
     onLoadMorePhotos: () -> Unit = {}
@@ -311,8 +336,15 @@ fun HomeSearchScreen(
     var isSearchHubOpen by remember { mutableStateOf(false) }
     var showSaveShortcutDialog by remember { mutableStateOf(false) }
     var showCleanupSheet by remember { mutableStateOf(false) }
+    var showBestShotCleaner by remember { mutableStateOf(false) }
+    var showVaultPinDialog by remember { mutableStateOf(false) }
+    var vaultPinError by remember { mutableStateOf<String?>(null) }
     var renameTarget by remember { mutableStateOf<com.example.data.local.FaceClusterEntity?>(null) }
     var reviewClusterId by remember { mutableStateOf<Long?>(null) }
+
+    BackHandler(enabled = criteria.lockedVaultOnly) {
+        onCloseLockedVault()
+    }
 
     val activeVisibleClusters = remember(faceClusters) {
         faceClusters.filter { !it.isHidden }
@@ -398,7 +430,67 @@ fun HomeSearchScreen(
             onReviewDuplicates = { onOpenCleanupMode("DUPLICATES") },
             onReviewLargeFiles = { onOpenCleanupMode("LARGE") },
             onReviewScreenshots = { onOpenCleanupMode("SCREENSHOTS") },
+            onOpenBestShotCleaner = {
+                showBestShotCleaner = true
+                onRunBestShotScan()
+            },
             onDismiss = { showCleanupSheet = false }
+        )
+    }
+
+    val deviceVaultUnlockLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            onOpenLockedVault()
+        } else {
+            onShowMessage("Unlock cancelled")
+        }
+    }
+
+    fun requestUnlockPrivateVault() {
+        if (criteria.lockedVaultOnly) {
+            onCloseLockedVault()
+            return
+        }
+        val sysIntent = createDeviceVaultUnlockIntent(context)
+        if (sysIntent != null) {
+            try {
+                deviceVaultUnlockLauncher.launch(sysIntent)
+            } catch (_: Throwable) {
+                vaultPinError = null
+                showVaultPinDialog = true
+            }
+        } else {
+            vaultPinError = null
+            showVaultPinDialog = true
+        }
+    }
+
+    if (showVaultPinDialog) {
+        VaultPinDialog(
+            hasExistingPin = hasVaultPin,
+            errorText = vaultPinError,
+            onDismiss = {
+                showVaultPinDialog = false
+                vaultPinError = null
+            },
+            onSubmitPin = { entered ->
+                if (!hasVaultPin) {
+                    onSetVaultPinAndOpen(entered)
+                    showVaultPinDialog = false
+                    vaultPinError = null
+                } else {
+                    onVerifyVaultPinAndOpen(entered) { ok ->
+                        if (ok) {
+                            showVaultPinDialog = false
+                            vaultPinError = null
+                        } else {
+                            vaultPinError = "Incorrect PIN. Try again."
+                        }
+                    }
+                }
+            }
         )
     }
 
@@ -423,6 +515,7 @@ fun HomeSearchScreen(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && pendingDeleteIds.isNotEmpty()) {
             onDeleteSelectedFromIndex(pendingDeleteIds)
+            onRemoveFromBestShotReport(pendingDeleteIds)
         }
         pendingDeleteIds = emptyList()
     }
@@ -445,7 +538,7 @@ fun HomeSearchScreen(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Bol kar photo khojein (Hindi / English)…")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Bol kar khojein (e.g. 'A and B', '2024 bills')…")
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         try {
@@ -516,6 +609,44 @@ fun HomeSearchScreen(
                         ) {
                             Icon(Icons.Filled.FilterNone, contentDescription = "Find similar photos")
                         }
+                    }
+                    IconButton(
+                        onClick = {
+                            val selectedList = photos.filter { it.id in selectedIds }
+                            if (selectedList.isNotEmpty()) {
+                                onCreateSlideshowFromSelected(selectedList)
+                            }
+                        },
+                        modifier = Modifier.testTag("batch_make_slideshow_button")
+                    ) {
+                        Icon(Icons.Filled.MovieCreation, contentDescription = "Make slideshow video from selected photos")
+                    }
+                    IconButton(
+                        onClick = {
+                            val selectedList = photos.filter { it.id in selectedIds }
+                            if (selectedList.isNotEmpty()) {
+                                onExportSelectedToPdf(selectedList)
+                            }
+                        },
+                        enabled = !isExportingPdf,
+                        modifier = Modifier.testTag("batch_export_pdf_button")
+                    ) {
+                        if (isExportingPdf) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        } else {
+                            Icon(Icons.Filled.PictureAsPdf, contentDescription = "Export selected photos as PDF")
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            onSetPhotosLocked(selectedIds.toList(), !criteria.lockedVaultOnly)
+                        },
+                        modifier = Modifier.testTag("batch_lock_vault_button")
+                    ) {
+                        Icon(
+                            imageVector = if (criteria.lockedVaultOnly) Icons.Filled.LockOpen else Icons.Filled.Lock,
+                            contentDescription = if (criteria.lockedVaultOnly) "Unlock from Private Vault" else "Lock in Private Vault"
+                        )
                     }
                     IconButton(
                         onClick = {
@@ -838,37 +969,111 @@ fun HomeSearchScreen(
                         )
                     }
 
-                    if (cleanupSummary.totalActionableItems > 0) {
-                        item(key = "cleanup_action") {
-                            FilterChip(
-                                selected = criteria.onlyExactDuplicates,
-                                onClick = { showCleanupSheet = true },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Filled.CleaningServices,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = "Clean Up",
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                border = null,
-                                colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                ),
-                                modifier = Modifier.testTag("quick_chip_cleanup")
-                            )
-                        }
+                    item(key = "vault_action") {
+                        FilterChip(
+                            selected = criteria.lockedVaultOnly,
+                            onClick = { requestUnlockPrivateVault() },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (criteria.lockedVaultOnly) Icons.Filled.LockOpen else Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (lockedPhotoCount > 0) "Vault ($lockedPhotoCount)" else "Vault",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier.testTag("quick_chip_vault")
+                        )
+                    }
+
+                    item(key = "cleanup_action") {
+                        FilterChip(
+                            selected = criteria.onlyExactDuplicates,
+                            onClick = { showCleanupSheet = true },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.CleaningServices,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = "Clean Up",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier.testTag("quick_chip_cleanup")
+                        )
                     }
                 }
+                }
+
+                // Active Private Locked Vault Header Banner
+                if (criteria.lockedVaultOnly) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .testTag("private_vault_banner")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.LockOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Private Vault Unlocked",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    text = "Long-press photos to unlock or export PDF · Hidden from gallery & search",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onCloseLockedVault,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("lock_vault_exit_button")
+                            ) {
+                                Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Lock", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
                 }
 
                 // Recent Searches Row (shown smoothly when search field is focused and empty)
@@ -1787,6 +1992,7 @@ fun HomeSearchScreen(
             recentSearches = recentSearches,
             topSceneTags = topSceneTags,
             onSelectPerson = onSelectPersonCluster,
+            onSelectPeopleTogether = onSelectPeopleTogether,
             onApplyShortcut = onApplySearchShortcut,
             onDeleteShortcut = onDeleteSearchShortcut,
             onSelectYear = { yr -> onSelectTimelineYear(yr) },
@@ -1796,6 +2002,33 @@ fun HomeSearchScreen(
             onSelectCategory = onSelectCategoryFromSearch,
             onRemoveRecentSearch = onRemoveRecentSearch,
             onClearRecentSearches = onClearRecentSearches
+        )
+    }
+
+    if (showBestShotCleaner) {
+        BestShotCleanerOverlay(
+            isScanning = isScanningBestShots,
+            report = bestShotReport,
+            onClose = {
+                showBestShotCleaner = false
+                onClearBestShotReport()
+            },
+            onDeletePhotos = { targets ->
+                val ids = targets.map { it.id }
+                val uris = targets.map { Uri.parse(it.contentUri) }
+                val pending = MediaActionHelper.tryDeleteMediaStoreUris(context, uris)
+                if (pending != null) {
+                    pendingDeleteIds = ids
+                    deleteRequestLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                } else {
+                    onDeleteSelectedFromIndex(ids)
+                    onRemoveFromBestShotReport(ids)
+                }
+            },
+            onPhotoClick = { id ->
+                showBestShotCleaner = false
+                onPhotoClick(id)
+            }
         )
     }
     }

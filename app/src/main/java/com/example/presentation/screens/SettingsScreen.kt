@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.Tune
@@ -113,6 +115,10 @@ fun SettingsScreen(
     onCancelUpdateDownload: () -> Unit = {},
     onInstallReadyUpdate: () -> Unit = {},
     onAutoCheckUpdatesChange: (Boolean) -> Unit,
+    isBackupBusy: Boolean = false,
+    onExportOfflineBackup: (Uri) -> Unit = {},
+    onImportOfflineBackup: (Uri) -> Unit = {},
+    onTriggerBackgroundAutoScan: () -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -135,6 +141,18 @@ fun SettingsScreen(
             }
             onAddCustomFolder(treeUri)
         }
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { destUri ->
+        if (destUri != null) onExportOfflineBackup(destUri)
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { srcUri ->
+        if (srcUri != null) onImportOfflineBackup(srcUri)
     }
 
     LazyColumn(
@@ -222,18 +240,26 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Background scanning", style = MaterialTheme.typography.titleSmall)
+                        Text("Background auto-scan", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Keeps scanning when closed or screen locked. Set battery to Unrestricted for huge galleries.",
+                            text = "Auto-scans new photos while charging or screen off. Set battery to Unrestricted for 35k+ libraries.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    TextButton(
-                        onClick = { PermissionManager.openBatteryOptimizationSettings(context) },
-                        modifier = Modifier.testTag("settings_battery_optimization_button")
-                    ) {
-                        Text("Battery")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = onTriggerBackgroundAutoScan,
+                            modifier = Modifier.testTag("settings_queue_bg_scan_button")
+                        ) {
+                            Text("Queue")
+                        }
+                        TextButton(
+                            onClick = { PermissionManager.openBatteryOptimizationSettings(context) },
+                            modifier = Modifier.testTag("settings_battery_optimization_button")
+                        ) {
+                            Text("Battery")
+                        }
                     }
                 }
 
@@ -297,7 +323,55 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Appearance
+        // 2. Offline Backup & Restore (Face Names, Shortcuts, Favorites, Private Vault)
+        item {
+            SettingsSectionCard(title = "Backup & Restore (Offline)", icon = Icons.Filled.Backup) {
+                Text(
+                    text = "Save all your Face Names (e.g. family & spouse names), 1-tap Search Shortcuts, Favorites, and Private Vault list into one offline file. Restore anytime even on a new phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            val stamp = java.text.SimpleDateFormat("yyyyMMdd", Locale.US).format(java.util.Date())
+                            exportBackupLauncher.launch("SmartPhotoFinder_Backup_$stamp.json")
+                        },
+                        enabled = !isBackupBusy,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_export_backup_button")
+                    ) {
+                        if (isBackupBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export")
+                    }
+                    OutlinedButton(
+                        onClick = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
+                        enabled = !isBackupBusy,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_import_backup_button")
+                    ) {
+                        Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Restore")
+                    }
+                }
+            }
+        }
+
+        // 3. Appearance
         item {
             SettingsSectionCard(title = "Appearance") {
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {

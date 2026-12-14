@@ -79,6 +79,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.FaceClusterEntity
+import com.example.data.local.FilterQueryBuilder
 import com.example.data.local.FolderCountRow
 import com.example.data.local.PlaceCountRow
 import com.example.data.local.SavedSearchShortcutEntity
@@ -134,6 +135,7 @@ fun SmartSearchHubOverlay(
     recentSearches: List<String>,
     topSceneTags: List<String>,
     onSelectPerson: (Long) -> Unit,
+    onSelectPeopleTogether: (Set<Long>, String) -> Unit = { _, _ -> },
     onApplyShortcut: (SavedSearchShortcutEntity) -> Unit,
     onDeleteShortcut: (SavedSearchShortcutEntity) -> Unit,
     onSelectYear: (Int) -> Unit,
@@ -160,6 +162,57 @@ fun SmartSearchHubOverlay(
         val active = faceClusters.filter { !it.isHidden }
         val recurring = active.filter { it.photoCount >= 2 || !it.isUnnamedPerson() || it.isPinned }
         if (recurring.isNotEmpty()) recurring else active
+    }
+
+    val matchedTogetherPeople = remember(visiblePeople, draftQuery) {
+        val parsed = FilterQueryBuilder.parseNaturalSearchQuery(draftQuery, preserveConjunctions = true)
+        val segments = FilterQueryBuilder.splitMultiPersonQuerySegments(parsed.remainingQuery)
+        if (segments.size < 2 || visiblePeople.size < 2) {
+            emptyList()
+        } else {
+            val ranked = visiblePeople.sortedWith(
+                compareByDescending<FaceClusterEntity> { it.isPinned }
+                    .thenByDescending { it.photoCount }
+            )
+            val resolved = mutableListOf<FaceClusterEntity>()
+            val usedIds = HashSet<Long>()
+            var allMatched = true
+            for (seg in segments) {
+                val s = seg.trim()
+                val sl = s.lowercase()
+                val hit = ranked.firstOrNull { c ->
+                    c.id !in usedIds && (
+                        c.displayName.equals(s, ignoreCase = true) ||
+                            c.contactName?.equals(s, ignoreCase = true) == true
+                        )
+                } ?: if (s.length >= 2) {
+                    ranked.firstOrNull { c ->
+                        c.id !in usedIds && (
+                            c.displayName.lowercase().startsWith(sl) ||
+                                c.contactName?.lowercase()?.startsWith(sl) == true
+                            )
+                    }
+                } else {
+                    null
+                } ?: if (s.length >= 3) {
+                    ranked.firstOrNull { c ->
+                        c.id !in usedIds && (
+                            c.displayName.lowercase().contains(sl) ||
+                                c.contactName?.lowercase()?.contains(sl) == true
+                            )
+                    }
+                } else {
+                    null
+                }
+                if (hit == null) {
+                    allMatched = false
+                    break
+                }
+                usedIds.add(hit.id)
+                resolved.add(hit)
+            }
+            if (allMatched && resolved.size >= 2) resolved else emptyList()
+        }
     }
 
     val matchedPeople = remember(visiblePeople, cleanQuery) {
@@ -277,7 +330,7 @@ fun SmartSearchHubOverlay(
                         ) {
                             if (draftQuery.isEmpty()) {
                                 Text(
-                                    text = "Search people, 2024, Delhi, bills…",
+                                    text = "Search people, A and B, 2024, bills…",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -362,6 +415,71 @@ fun SmartSearchHubOverlay(
                 modifier = Modifier.weight(1f)
             ) {
                 if (cleanQuery.isNotEmpty()) {
+                    // Instant 1-tap MULTI-PERSON TOGETHER match ("A and B", "B2 aur Neeraj")
+                    if (matchedTogetherPeople.size >= 2) {
+                        item(key = "live_together_people_card") {
+                            val namesLabel = matchedTogetherPeople.joinToString(" & ") { it.displayName }
+                            val idsSet = matchedTogetherPeople.map { it.id }.toSet()
+                            SearchHubSectionHeader(title = "Together in Same Photo")
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable {
+                                        onSelectPeopleTogether(idsSet, namesLabel)
+                                        onClose()
+                                    }
+                                    .testTag("search_hub_together_people_card")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
+                                        matchedTogetherPeople.take(3).forEach { person ->
+                                            PersonFaceAvatar(cluster = person, size = 40.dp)
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Photos with $namesLabel",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Only photos containing all ${matchedTogetherPeople.size} people together",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.primary
+                                    ) {
+                                        Text(
+                                            text = "Open",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Instant 1-tap Person Matches FIRST (ranked exact/prefix first) so typing "B" or "B2"
                     // opens that person's complete photo album in 1 tap (<5ms)!
                     if (matchedPeople.isNotEmpty()) {
@@ -812,12 +930,22 @@ fun SmartSearchHubOverlay(
 
                     // 6. Smart Hindi / English Voice & Search Prompts
                     item(key = "hub_smart_prompts") {
+                        val namedPeople = remember(visiblePeople) {
+                            visiblePeople.filter { !it.isUnnamedPerson() }.take(2)
+                        }
+                        val dynamicPrompts = remember(namedPeople) {
+                            if (namedPeople.size >= 2) {
+                                listOf("${namedPeople[0].displayName} and ${namedPeople[1].displayName}") + SmartVoicePrompts
+                            } else {
+                                SmartVoicePrompts
+                            }
+                        }
                         SearchHubSectionHeader(title = "Try Asking or Typing")
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(SmartVoicePrompts, key = { "prompt_$it" }) { prompt ->
+                            items(dynamicPrompts, key = { "prompt_$it" }) { prompt ->
                                 InputChip(
                                     selected = false,
                                     onClick = {

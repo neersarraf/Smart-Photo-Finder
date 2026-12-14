@@ -25,16 +25,23 @@ import com.example.data.studio.SavedStudioPhoto
 import com.example.data.update.GitHubUpdateChecker
 import com.example.data.update.InAppApkUpdater
 import com.example.data.indexing.MediaStoreAutoObserver
+import com.example.data.export.OnlineAudioSearchService
+import com.example.data.export.SlideshowVideoExporter
 import com.example.domain.model.AppSettings
+import com.example.domain.model.AutoAlbum
+import com.example.domain.model.AutoAlbumType
 import com.example.domain.model.CleanupSummary
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.FaceFilterMode
 import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.LocationFilterMode
+import com.example.domain.model.OnlineAudioTrack
 import com.example.domain.model.PhotoCategory
 import com.example.domain.model.PhotoFilterCriteria
 import com.example.domain.model.PhotoSortOption
+import com.example.domain.model.SlideshowConfig
+import com.example.domain.model.SlideshowExportState
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.TimelineYearSummary
 import com.example.domain.model.UpdateCheckState
@@ -308,6 +315,22 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         .catch { emit(0) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    val lockedPhotoCount: StateFlow<Int> = repository.lockedPhotoCount
+        .catch { emit(0) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    private val _isExportingPdf = MutableStateFlow(false)
+    val isExportingPdf: StateFlow<Boolean> = _isExportingPdf.asStateFlow()
+
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
+    private val _isScanningBestShots = MutableStateFlow(false)
+    val isScanningBestShots: StateFlow<Boolean> = _isScanningBestShots.asStateFlow()
+
+    private val _bestShotReport = MutableStateFlow<com.example.data.ai.BestShotScanReport?>(null)
+    val bestShotReport: StateFlow<com.example.data.ai.BestShotScanReport?> = _bestShotReport.asStateFlow()
+
     val cleanupSummary: StateFlow<CleanupSummary> = repository.cleanupSummary
         .conflate()
         .debounce { if (repository.indexingProgress.value.isRunning) 2500L else 0L }
@@ -568,8 +591,9 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     /**
      * Instant search submission:
-     * If the submitted query exact-matches a named person (e.g. "B2"), routes straight to that person's
-     * indexed face cluster (<5ms) with their face banner & quick filters instead of running a text query.
+     * 1. Multi-person "A and B" / "B2 aur Neeraj" -> ONLY photos where ALL mentioned people appear TOGETHER (peopleMatchAll = true).
+     * 2. Single named person (e.g. "B2", "B2 2024") -> routes straight to that person's indexed face cluster (<5ms).
+     * 3. Otherwise -> fast FTS + natural language search.
      */
     fun submitSearchQuery(rawQuery: String) {
         val trimmed = rawQuery.trim()
@@ -577,25 +601,34 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             updateSearchQuery("")
             return
         }
-        val exactMatchedClusters = findExactPersonMatches(trimmed)
-        if (exactMatchedClusters.isNotEmpty()) {
-            clearActivePersonSearchState()
-            _selectedTimelineYear.value = null
-            _selectedTimelineMonth.value = null
-            resetGalleryWindow()
-            val matchedIds = exactMatchedClusters.map { it.id }.toSet()
-            _filterCriteria.value = PhotoFilterCriteria(
-                faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
-                selectedClusterIds = matchedIds,
-                peopleMatchAll = false,
-                sortBy = PhotoSortOption.DATE_DESC
+        val parsed = FilterQueryBuilder.parseNaturalSearchQuery(trimmed, preserveConjunctions = true)
+
+        // 1. Multi-person TOGETHER search ("A and B", "B2 aur Neeraj 2024", "A & B")
+        val togetherPeople = resolveMultiPersonTogether(parsed.remainingQuery)
+        if (togetherPeople.size >= 2) {
+            applyParsedPeopleFilter(
+                clusters = togetherPeople,
+                matchAllTogether = true,
+                parsed = parsed,
+                historyLabel = trimmed,
+                message = "Showing photos with ${togetherPeople.joinToString(" & ") { it.displayName }} together"
             )
-            commitSearchToHistory(trimmed)
-            if (matchedIds.size == 1) {
-                launchDeferredClusterRecall(matchedIds.first())
-            }
             return
         }
+
+        // 2. Single exact person match (supports optional date/category/favorite modifiers too, e.g. "B2 2024")
+        val exactMatchedClusters = findExactPersonMatches(parsed.remainingQuery)
+        if (exactMatchedClusters.isNotEmpty()) {
+            applyParsedPeopleFilter(
+                clusters = exactMatchedClusters,
+                matchAllTogether = false,
+                parsed = parsed,
+                historyLabel = trimmed,
+                message = null
+            )
+            return
+        }
+
         resetGalleryWindow()
         _filterCriteria.update {
             it.copy(
@@ -606,6 +639,111 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         commitSearchToHistory(trimmed)
+    }
+
+    fun selectPeopleTogetherFromSearch(clusterIds: Set<Long>, namesLabel: String) {
+        if (clusterIds.size < 2) return
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        _filterCriteria.value = PhotoFilterCriteria(
+            faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+            selectedClusterIds = clusterIds,
+            peopleMatchAll = true,
+            sortBy = PhotoSortOption.DATE_DESC
+        )
+        commitSearchToHistory(namesLabel)
+        showMessage("Showing photos with $namesLabel together")
+    }
+
+    private fun applyParsedPeopleFilter(
+        clusters: List<FaceClusterEntity>,
+        matchAllTogether: Boolean,
+        parsed: FilterQueryBuilder.NaturalQueryParsed,
+        historyLabel: String,
+        message: String?
+    ) {
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        val matchedIds = clusters.map { it.id }.toSet()
+        val hasDate = parsed.dateFromMillis != null || parsed.dateToMillis != null
+        _filterCriteria.value = PhotoFilterCriteria(
+            faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
+            selectedClusterIds = matchedIds,
+            peopleMatchAll = matchAllTogether,
+            onlySingleFace = parsed.soloOnly && !matchAllTogether,
+            smilingOnly = parsed.smilingOnly,
+            categories = parsed.categories,
+            favoritesOnly = parsed.favoritesOnly,
+            datePreset = if (hasDate) com.example.domain.model.DatePreset.CUSTOM else null,
+            dateFromMillis = parsed.dateFromMillis,
+            dateToMillis = parsed.dateToMillis,
+            sortBy = PhotoSortOption.DATE_DESC
+        )
+        commitSearchToHistory(historyLabel)
+        if (!matchAllTogether && matchedIds.size == 1) {
+            launchDeferredClusterRecall(matchedIds.first())
+        }
+        if (message != null) {
+            showMessage(message)
+        }
+    }
+
+    private fun resolveMultiPersonTogether(remainingQuery: String): List<FaceClusterEntity> {
+        val segments = FilterQueryBuilder.splitMultiPersonQuerySegments(remainingQuery)
+        if (segments.size < 2) return emptyList()
+        val activeClusters = faceClusters.value
+            .filter { !it.isHidden }
+            .sortedWith(
+                compareByDescending<FaceClusterEntity> { it.isPinned }
+                    .thenByDescending { it.photoCount }
+            )
+        if (activeClusters.size < 2) return emptyList()
+
+        val resolved = mutableListOf<FaceClusterEntity>()
+        val usedIds = HashSet<Long>()
+
+        for (segment in segments) {
+            val seg = segment.trim()
+            if (seg.isEmpty()) return emptyList()
+            val segLower = seg.lowercase()
+
+            // Tier 1: Exact case-insensitive match (works even for 1-letter names like "A" and "B")
+            val match = activeClusters.firstOrNull { c ->
+                c.id !in usedIds && (
+                    c.displayName.equals(seg, ignoreCase = true) ||
+                        c.contactName?.equals(seg, ignoreCase = true) == true
+                    )
+            } ?: if (seg.length >= 2) {
+                // Tier 2: Prefix match (e.g. "Neer" -> "Neeraj")
+                activeClusters.firstOrNull { c ->
+                    c.id !in usedIds && (
+                        c.displayName.lowercase().startsWith(segLower) ||
+                            c.contactName?.lowercase()?.startsWith(segLower) == true
+                        )
+                }
+            } else {
+                null
+            } ?: if (seg.length >= 3) {
+                // Tier 3: Substring match (e.g. "Sharma" -> "Rahul Sharma")
+                activeClusters.firstOrNull { c ->
+                    c.id !in usedIds && (
+                        c.displayName.lowercase().contains(segLower) ||
+                            c.contactName?.lowercase()?.contains(segLower) == true
+                        )
+                }
+            } else {
+                null
+            }
+
+            if (match == null) return emptyList()
+            usedIds.add(match.id)
+            resolved.add(match)
+        }
+        return if (resolved.size >= 2) resolved else emptyList()
     }
 
     private fun findExactPersonMatches(name: String): List<FaceClusterEntity> {
@@ -648,36 +786,44 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun applyVoiceSearchQuery(transcript: String) {
         val clean = transcript.trim()
         if (clean.isEmpty()) return
-        clearActivePersonSearchState()
-        _selectedTimelineYear.value = null
-        _selectedTimelineMonth.value = null
-        resetGalleryWindow()
+        val parsed = FilterQueryBuilder.parseNaturalSearchQuery(clean, preserveConjunctions = true)
 
-        // If user said "B2" or "B2 ke photos dikhao" (pure person request), open B2's face album directly (<5ms)
-        val cleanCore = FilterQueryBuilder.extractCleanFtsQuery(clean)
-        val hasExtraConstraints = Regex(
-            "\\b(20[0-3][0-9]|today|aaj|yesterday|kal|week|hafte|month|mahine|year|saal|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|solo|akela|akele|screenshot|bill|receipt|note|favorite|favourite)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(clean)
-        val exactPerson = if (!hasExtraConstraints && cleanCore.isNotEmpty()) {
-            findExactPersonMatches(cleanCore)
+        // 1. Multi-person voice search: "A and B", "B2 aur Neeraj ke photos dikhao", "A with B 2024"
+        // Shows ONLY photos where ALL spoken people appear TOGETHER!
+        val togetherPeople = resolveMultiPersonTogether(parsed.remainingQuery)
+        if (togetherPeople.size >= 2) {
+            val namesLabel = togetherPeople.joinToString(" & ") { it.displayName }
+            applyParsedPeopleFilter(
+                clusters = togetherPeople,
+                matchAllTogether = true,
+                parsed = parsed,
+                historyLabel = clean,
+                message = "Showing photos with $namesLabel together"
+            )
+            return
+        }
+
+        // 2. Single person voice search: "B2", "B2 ke photos dikhao", "B2 2024" -> opens B2 directly (<5ms)
+        val exactPerson = if (parsed.remainingQuery.isNotEmpty()) {
+            findExactPersonMatches(parsed.remainingQuery)
         } else {
             emptyList()
         }
         if (exactPerson.isNotEmpty()) {
-            val matchedIds = exactPerson.map { it.id }.toSet()
-            _filterCriteria.value = PhotoFilterCriteria(
-                faceFilterMode = FaceFilterMode.SPECIFIC_PEOPLE,
-                selectedClusterIds = matchedIds,
-                peopleMatchAll = false,
-                sortBy = PhotoSortOption.DATE_DESC
+            applyParsedPeopleFilter(
+                clusters = exactPerson,
+                matchAllTogether = false,
+                parsed = parsed,
+                historyLabel = clean,
+                message = "Showing ${exactPerson.first().displayName}'s photos"
             )
-            commitSearchToHistory(cleanCore)
-            if (matchedIds.size == 1) launchDeferredClusterRecall(matchedIds.first())
-            showMessage("Showing ${exactPerson.first().displayName}'s photos")
             return
         }
 
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
         _filterCriteria.update {
             it.copy(
                 searchQuery = clean,
@@ -1410,9 +1556,7 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun rejectFaceMatch(candidate: FaceMatchCandidate) {
         viewModelScope.launch {
             repository.rejectFaceMatch(candidate.faceId, candidate.targetCluster.id)
-            _borderlineCandidates.update { list ->
-                list.filterNot { it.faceId == candidate.faceId && it.targetCluster.id == candidate.targetCluster.id }
-            }
+            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
         }
     }
 
@@ -1522,6 +1666,186 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             com.example.data.indexing.BackgroundIndexingScheduler.schedulePeriodicCatchUp(
                 context = getApplication(),
                 chargingOnly = enabled
+            )
+            showMessage(
+                if (enabled) "Auto-scan scheduled for charging only"
+                else "Auto-scan enabled in background"
+            )
+        }
+    }
+
+    fun triggerBackgroundAutoScanNow() {
+        val chargingOnly = settings.value.chargingOnlyIndexing
+        com.example.data.indexing.BackgroundIndexingScheduler.scheduleContinuation(
+            context = getApplication(),
+            chargingOnly = chargingOnly,
+            initialDelaySeconds = 2L
+        )
+        showMessage(
+            if (chargingOnly) "Background auto-scan queued (will run automatically while charging)"
+            else "Background auto-scan queued — runs even if you close the app"
+        )
+    }
+
+    // --- Private Locked Vault ---
+
+    fun openLockedVault() {
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        _filterCriteria.value = PhotoFilterCriteria(
+            lockedVaultOnly = true,
+            sortBy = PhotoSortOption.DATE_DESC
+        )
+    }
+
+    fun closeLockedVault() {
+        if (_filterCriteria.value.lockedVaultOnly) {
+            _filterCriteria.value = PhotoFilterCriteria()
+            showMessage("Private Vault locked")
+        }
+    }
+
+    fun setPhotoLocked(photoId: Long, locked: Boolean) {
+        viewModelScope.launch {
+            repository.setPhotoLocked(photoId, locked)
+            showMessage(if (locked) "Moved to Private Vault (hidden from gallery)" else "Restored from Private Vault")
+        }
+    }
+
+    fun setPhotosLocked(photoIds: List<Long>, locked: Boolean) {
+        if (photoIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.setPhotosLocked(photoIds, locked)
+            _selectedPhotoIds.value = emptySet()
+            showMessage(
+                if (locked) "Locked ${photoIds.size} photo${if (photoIds.size == 1) "" else "s"} in Private Vault"
+                else "Unlocked ${photoIds.size} photo${if (photoIds.size == 1) "" else "s"} to gallery"
+            )
+        }
+    }
+
+    fun setVaultPinAndOpen(pin: String) {
+        viewModelScope.launch {
+            repository.setVaultPin(pin)
+            openLockedVault()
+            showMessage("Vault PIN created · Private Vault unlocked")
+        }
+    }
+
+    fun verifyVaultPinAndOpen(pin: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = repository.verifyVaultPin(pin)
+            if (ok) {
+                openLockedVault()
+            }
+            onResult(ok)
+        }
+    }
+
+    // --- Batch Multi-Photo PDF Export ---
+
+    fun exportPhotosToPdf(
+        photosToExport: List<IndexedPhotoEntity>,
+        titlePrefix: String = "SmartPhoto"
+    ) {
+        if (photosToExport.isEmpty() || _isExportingPdf.value) return
+        viewModelScope.launch {
+            _isExportingPdf.value = true
+            try {
+                val res = repository.exportPhotosToPdf(photosToExport, titlePrefix)
+                res.onSuccess { exported ->
+                    _selectedPhotoIds.value = emptySet()
+                    com.example.data.export.MultiPhotoPdfExporter.launchSharePdfChooser(
+                        context = getApplication(),
+                        pdfUri = exported.shareUri,
+                        pageCount = exported.pageCount
+                    )
+                    showMessage("PDF ready (${exported.pageCount} page${if (exported.pageCount == 1) "" else "s"})")
+                }.onFailure { err ->
+                    showMessage(err.message ?: "Could not export PDF")
+                }
+            } finally {
+                _isExportingPdf.value = false
+            }
+        }
+    }
+
+    // --- Offline Backup & Restore (Face Names, Shortcuts, Favorites, Vault) ---
+
+    fun exportOfflineBackup(destinationUri: Uri) {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            try {
+                repository.exportBackupToUri(destinationUri)
+                    .onSuccess { summary ->
+                        showMessage(
+                            "Backup saved: ${summary.clusterCount} people, ${summary.shortcutCount} shortcuts, ${summary.photoStateCount} favorites/vault"
+                        )
+                    }
+                    .onFailure { err ->
+                        showMessage("Backup failed: ${err.message ?: "Unable to write file"}")
+                    }
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    fun importOfflineBackup(sourceUri: Uri) {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            try {
+                repository.importBackupFromUri(sourceUri)
+                    .onSuccess { summary ->
+                        showMessage(
+                            "Restored ${summary.clustersRestored} people names, ${summary.shortcutsRestored} shortcuts & ${summary.photoStatesRestored} photo states"
+                        )
+                    }
+                    .onFailure { err ->
+                        showMessage("Restore failed: ${err.message ?: "Invalid backup file"}")
+                    }
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    // --- Best Shot & Blurry / Closed-Eyes Cleaner ---
+
+    fun runBestShotScan() {
+        if (_isScanningBestShots.value) return
+        viewModelScope.launch {
+            _isScanningBestShots.value = true
+            try {
+                _bestShotReport.value = repository.analyzeBestShots()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                showMessage("Could not analyze burst/blurry photos right now")
+            } finally {
+                _isScanningBestShots.value = false
+            }
+        }
+    }
+
+    fun clearBestShotReport() {
+        _bestShotReport.value = null
+    }
+
+    fun removeDeletedFromBestShotReport(deletedIds: List<Long>) {
+        if (deletedIds.isEmpty()) return
+        val delSet = deletedIds.toHashSet()
+        _bestShotReport.update { report ->
+            report?.copy(
+                burstGroups = report.burstGroups.mapNotNull { g ->
+                    val remaining = g.photos.filterNot { it.photo.id in delSet }
+                    if (remaining.size >= 2) g.copy(photos = remaining) else null
+                },
+                blurryOrBlinkPhotos = report.blurryOrBlinkPhotos.filterNot { it.photo.id in delSet }
             )
         }
     }
@@ -1725,6 +2049,233 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
         }
         _updateDownloadState.value = UpdateDownloadState.ReadyToInstall(state.tagName, state.apkFilePath)
         InAppApkUpdater.launchSystemApkInstaller(app, apkFile)
+    }
+
+    // --- Auto-Albums (Trips, Holidays & Events) + Slideshow Video Maker + Online Audio Search ---
+
+    private val _autoAlbums = MutableStateFlow<List<AutoAlbum>>(emptyList())
+    val autoAlbums: StateFlow<List<AutoAlbum>> = _autoAlbums.asStateFlow()
+
+    private val _isGeneratingAutoAlbums = MutableStateFlow(false)
+    val isGeneratingAutoAlbums: StateFlow<Boolean> = _isGeneratingAutoAlbums.asStateFlow()
+
+    private val _slideshowPhotoUris = MutableStateFlow<List<String>>(emptyList())
+    val slideshowPhotoUris: StateFlow<List<String>> = _slideshowPhotoUris.asStateFlow()
+
+    private val _slideshowConfig = MutableStateFlow(SlideshowConfig())
+    val slideshowConfig: StateFlow<SlideshowConfig> = _slideshowConfig.asStateFlow()
+
+    private val _slideshowExportState = MutableStateFlow<SlideshowExportState>(SlideshowExportState.Idle)
+    val slideshowExportState: StateFlow<SlideshowExportState> = _slideshowExportState.asStateFlow()
+
+    private val _onlineAudioQuery = MutableStateFlow("")
+    val onlineAudioQuery: StateFlow<String> = _onlineAudioQuery.asStateFlow()
+
+    private val _onlineAudioResults = MutableStateFlow<List<OnlineAudioTrack>>(emptyList())
+    val onlineAudioResults: StateFlow<List<OnlineAudioTrack>> = _onlineAudioResults.asStateFlow()
+
+    private val _isSearchingOnlineAudio = MutableStateFlow(false)
+    val isSearchingOnlineAudio: StateFlow<Boolean> = _isSearchingOnlineAudio.asStateFlow()
+
+    private val _onlineAudioError = MutableStateFlow<String?>(null)
+    val onlineAudioError: StateFlow<String?> = _onlineAudioError.asStateFlow()
+
+    private var autoAlbumsJob: Job? = null
+    private var onlineAudioJob: Job? = null
+    private var slideshowExportJob: Job? = null
+
+    fun refreshAutoAlbums(force: Boolean = false) {
+        if (_isGeneratingAutoAlbums.value && !force) return
+        autoAlbumsJob?.cancel()
+        autoAlbumsJob = viewModelScope.launch {
+            _isGeneratingAutoAlbums.value = true
+            try {
+                _autoAlbums.value = repository.generateAutoAlbums()
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (_: Throwable) {
+                // Keep existing list on transient error
+            } finally {
+                _isGeneratingAutoAlbums.value = false
+            }
+        }
+    }
+
+    fun openAutoAlbumInGallery(album: AutoAlbum) {
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        _filterCriteria.value = PhotoFilterCriteria(
+            visualMatchedPhotoIds = album.photoIds,
+            visualMatchLabel = "${album.title} · ${album.dateRangeLabel}",
+            sortBy = PhotoSortOption.DATE_ASC
+        )
+    }
+
+    fun prepareSlideshowFromAlbum(album: AutoAlbum, onReady: () -> Unit = {}) {
+        viewModelScope.launch {
+            val targetIds = album.highlightPhotoIds.ifEmpty { album.photoIds.take(24) }
+            val photos = repository.getPhotosByIdsPreservingOrder(targetIds)
+            val uris = photos.map { it.contentUri }.ifEmpty { album.coverUris }
+            _slideshowPhotoUris.value = uris
+            val sub = buildString {
+                append(album.dateRangeLabel)
+                if (!album.locationLabel.isNullOrBlank()) {
+                    append(" · ")
+                    append(album.locationLabel)
+                }
+            }
+            _slideshowConfig.value = SlideshowConfig(
+                title = album.title,
+                subtitle = sub
+            )
+            _slideshowExportState.value = SlideshowExportState.Idle
+            val defaultAudioMood = when (album.type) {
+                AutoAlbumType.TRIP -> "travel acoustic instrumental"
+                AutoAlbumType.HOLIDAY -> "festive celebration upbeat"
+                AutoAlbumType.EVENT -> "happy memories acoustic"
+            }
+            if (_onlineAudioResults.value.isEmpty()) {
+                searchOnlineAudio(defaultAudioMood)
+            }
+            onReady()
+        }
+    }
+
+    fun prepareSlideshowFromPhotos(
+        photos: List<IndexedPhotoEntity>,
+        title: String = "My Memories",
+        subtitle: String = "${photos.size} photos"
+    ) {
+        _slideshowPhotoUris.value = photos.take(30).map { it.contentUri }
+        _slideshowConfig.value = SlideshowConfig(
+            title = title,
+            subtitle = subtitle
+        )
+        _slideshowExportState.value = SlideshowExportState.Idle
+        if (_onlineAudioResults.value.isEmpty()) {
+            searchOnlineAudio("bollywood romantic soft")
+        }
+    }
+
+    fun prepareSlideshowFromUris(uris: List<Uri>, title: String = "My Slideshow") {
+        _slideshowPhotoUris.value = uris.take(30).map { it.toString() }
+        _slideshowConfig.value = SlideshowConfig(
+            title = title,
+            subtitle = "${uris.size} photo${if (uris.size == 1) "" else "s"}"
+        )
+        _slideshowExportState.value = SlideshowExportState.Idle
+        if (_onlineAudioResults.value.isEmpty()) {
+            searchOnlineAudio("travel acoustic instrumental")
+        }
+    }
+
+    fun addSlideshowPhotoUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        _slideshowPhotoUris.update { cur ->
+            (cur + uris.map { it.toString() }).distinct().take(30)
+        }
+        _slideshowExportState.value = SlideshowExportState.Idle
+    }
+
+    fun removeSlideshowPhotoAt(index: Int) {
+        _slideshowPhotoUris.update { cur ->
+            if (index in cur.indices) cur.toMutableList().apply { removeAt(index) } else cur
+        }
+        _slideshowExportState.value = SlideshowExportState.Idle
+    }
+
+    fun moveSlideshowPhoto(fromIndex: Int, toIndex: Int) {
+        _slideshowPhotoUris.update { cur ->
+            if (fromIndex in cur.indices && toIndex in cur.indices && fromIndex != toIndex) {
+                cur.toMutableList().apply {
+                    val item = removeAt(fromIndex)
+                    add(toIndex, item)
+                }
+            } else {
+                cur
+            }
+        }
+    }
+
+    fun updateSlideshowConfig(transform: (SlideshowConfig) -> SlideshowConfig) {
+        _slideshowConfig.update(transform)
+        if (_slideshowExportState.value is SlideshowExportState.Completed ||
+            _slideshowExportState.value is SlideshowExportState.Error
+        ) {
+            _slideshowExportState.value = SlideshowExportState.Idle
+        }
+    }
+
+    fun searchOnlineAudio(query: String) {
+        val clean = query.trim()
+        _onlineAudioQuery.value = clean
+        if (clean.isEmpty()) {
+            _onlineAudioError.value = null
+            return
+        }
+        onlineAudioJob?.cancel()
+        onlineAudioJob = viewModelScope.launch {
+            _isSearchingOnlineAudio.value = true
+            _onlineAudioError.value = null
+            val res = OnlineAudioSearchService.searchAudioTracks(clean)
+            res.onSuccess { tracks ->
+                _onlineAudioResults.value = tracks
+                if (tracks.isEmpty()) {
+                    _onlineAudioError.value = "No songs found for \"$clean\". Try another title or mood."
+                }
+            }.onFailure { err ->
+                _onlineAudioError.value = "Could not connect to online audio search. Check internet and retry."
+            }
+            _isSearchingOnlineAudio.value = false
+        }
+    }
+
+    fun selectSlideshowAudio(track: OnlineAudioTrack?) {
+        _slideshowConfig.update { it.copy(selectedAudio = track) }
+        if (track != null) {
+            showMessage("Selected audio: ${track.title}")
+        }
+    }
+
+    fun exportSlideshowVideo() {
+        val uris = _slideshowPhotoUris.value
+        if (uris.isEmpty()) {
+            showMessage("Add at least 1 photo first")
+            return
+        }
+        if (_slideshowExportState.value is SlideshowExportState.Exporting) return
+
+        slideshowExportJob?.cancel()
+        slideshowExportJob = viewModelScope.launch {
+            _slideshowExportState.value = SlideshowExportState.Exporting(0.02f, "Starting video render…")
+            val result = SlideshowVideoExporter.exportSlideshow(
+                context = getApplication(),
+                photoUris = uris,
+                config = _slideshowConfig.value,
+                onProgress = { progress, status ->
+                    _slideshowExportState.value = SlideshowExportState.Exporting(progress, status)
+                }
+            )
+            _slideshowExportState.value = result
+            when (result) {
+                is SlideshowExportState.Completed -> showMessage("HD Video saved to Movies/SmartPhoto Movies")
+                is SlideshowExportState.Error -> showMessage(result.message)
+                else -> Unit
+            }
+        }
+    }
+
+    fun cancelSlideshowExport() {
+        slideshowExportJob?.cancel()
+        slideshowExportJob = null
+        _slideshowExportState.value = SlideshowExportState.Idle
+        showMessage("Video export cancelled")
+    }
+
+    fun resetSlideshowExportState() {
+        _slideshowExportState.value = SlideshowExportState.Idle
     }
 
     fun showMessage(msg: String) {

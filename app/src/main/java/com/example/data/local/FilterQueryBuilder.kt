@@ -218,11 +218,13 @@ object FilterQueryBuilder {
             if (criteria.peopleMatchAll && criteria.selectedClusterIds.size > 1) {
                 whereClauses.add(
                     """
-                    (
-                        SELECT COUNT(DISTINCT pf.clusterId)
+                    p.id IN (
+                        SELECT pf.photoId
                         FROM photo_faces pf
-                        WHERE pf.photoId = p.id AND pf.clusterId IN ($placeholders)
-                    ) = ?
+                        WHERE pf.clusterId IN ($placeholders)
+                        GROUP BY pf.photoId
+                        HAVING COUNT(DISTINCT pf.clusterId) = ?
+                    )
                     """.trimIndent()
                 )
                 args.addAll(criteria.selectedClusterIds)
@@ -230,9 +232,10 @@ object FilterQueryBuilder {
             } else {
                 whereClauses.add(
                     """
-                    EXISTS (
-                        SELECT 1 FROM photo_faces pf
-                        WHERE pf.photoId = p.id AND pf.clusterId IN ($placeholders)
+                    p.id IN (
+                        SELECT DISTINCT pf.photoId
+                        FROM photo_faces pf
+                        WHERE pf.clusterId IN ($placeholders)
                     )
                     """.trimIndent()
                 )
@@ -350,7 +353,13 @@ object FilterQueryBuilder {
             )
         }
 
-        // 13. Favorites & Exclude Screenshots
+        // 13. Private Locked Vault, Favorites & Exclude Screenshots
+        if (criteria.lockedVaultOnly) {
+            whereClauses.add("p.isLocked = 1")
+        } else {
+            // Locked private photos & documents never leak into regular gallery, search, or people albums
+            whereClauses.add("p.isLocked = 0")
+        }
         if (criteria.favoritesOnly) {
             whereClauses.add("p.isFavorite = 1")
         }
@@ -409,7 +418,7 @@ object FilterQueryBuilder {
             p.createdAt, p.modifiedAt, p.latitude, p.longitude, p.city, p.state, p.country,
             p.category, p.categoryConfidence, p.userOverrideCategory, p.faceCount,
             '' AS ocrText, p.hasExifCamera, p.cameraMakeModel, p.sizeHash,
-            p.isIndexed, p.faceIndexed, p.ocrIndexed, p.isFavorite, '' AS visualSignature,
+            p.isIndexed, p.faceIndexed, p.ocrIndexed, p.isFavorite, p.isLocked, '' AS visualSignature,
             p.aiTags
         """.trimIndent()
 
@@ -537,7 +546,7 @@ object FilterQueryBuilder {
         }
     }
 
-    private data class NaturalQueryParsed(
+    internal data class NaturalQueryParsed(
         val remainingQuery: String,
         val dateFromMillis: Long? = null,
         val dateToMillis: Long? = null,
@@ -562,7 +571,10 @@ object FilterQueryBuilder {
         "dec" to Calendar.DECEMBER, "december" to Calendar.DECEMBER
     )
 
-    private fun parseNaturalSearchQuery(raw: String): NaturalQueryParsed {
+    internal fun parseNaturalSearchQuery(
+        raw: String,
+        preserveConjunctions: Boolean = false
+    ): NaturalQueryParsed {
         var text = raw.trim()
         if (text.isEmpty()) return NaturalQueryParsed("")
 
@@ -674,14 +686,14 @@ object FilterQueryBuilder {
             cats.add(com.example.domain.model.PhotoCategory.ID_CARD)
         }
 
-        // Strip conversational English + Hinglish voice filler words when meaningful tokens remain
-        val cleaned = text.replace(
-            Regex(
-                "\\b(in|from|at|of|with|my|show|find|me|all|the|photos?|pics?|pictures?|images?|ka|ke|ki|ko|mein|se|wale|wali|wala|dikhao|dikha|nikalo|khojo|dhundo|sab|saare|sari|mera|meri|mere|foto)\\b",
-                RegexOption.IGNORE_CASE
-            ),
-            " "
-        )
+        // Strip conversational English + Hinglish voice filler words when meaningful tokens remain.
+        // When preserveConjunctions = true, keep "with" intact so "A with B" splits cleanly into people!
+        val fillerPattern = if (preserveConjunctions) {
+            "\\b(in|from|at|of|my|show|find|me|all|the|photos?|pics?|pictures?|images?|ka|ke|ki|ko|mein|se|wale|wali|wala|dikhao|dikha|nikalo|khojo|dhundo|sab|saare|sari|mera|meri|mere|foto|together|dono|donon|both|only|sirf|bas|khali|ek)\\b"
+        } else {
+            "\\b(in|from|at|of|with|my|show|find|me|all|the|photos?|pics?|pictures?|images?|ka|ke|ki|ko|mein|se|wale|wali|wala|dikhao|dikha|nikalo|khojo|dhundo|sab|saare|sari|mera|meri|mere|foto|together|dono|donon|both|only|sirf|bas|khali)\\b"
+        }
+        val cleaned = text.replace(Regex(fillerPattern, RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
@@ -702,6 +714,32 @@ object FilterQueryBuilder {
             soloOnly = soloOnly,
             smilingOnly = smilingOnly
         )
+    }
+
+    private val MULTI_PERSON_CONJUNCTION_REGEX = Regex(
+        """(?:\s+(?:and|aur|with|saath|sath)\s+|\s*&\s*|\s*\+\s*|\s*,\s*|\s+(?:के\s+साथ|साथ|और|व)\s+)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Splits queries like "A and B", "B2 aur Neeraj", "B2 with Neeraj", "A & B & C",
+     * or Hindi voice "B2 और Neeraj" into individual person-name segments.
+     * Returns emptyList() if no multi-person conjunction is present (so "Ram Kumar" stays intact).
+     */
+    fun splitMultiPersonQuerySegments(query: String): List<String> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        if (!MULTI_PERSON_CONJUNCTION_REGEX.containsMatchIn(trimmed)) return emptyList()
+        val segments = trimmed
+            .split(MULTI_PERSON_CONJUNCTION_REGEX)
+            .map { part ->
+                part.trim()
+                    .trim(',', '.', '?', '!', '"', '\'')
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            }
+            .filter { it.isNotBlank() }
+        return if (segments.size >= 2) segments else emptyList()
     }
 
     fun yearBoundsMillis(year: Int): Pair<Long, Long> {

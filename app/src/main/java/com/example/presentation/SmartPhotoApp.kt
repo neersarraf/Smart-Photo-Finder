@@ -9,10 +9,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesomeMotion
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.outlined.AutoAwesomeMotion
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.LocationOn
@@ -54,6 +56,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.domain.model.AppSettings
 import com.example.domain.model.UpdateCheckState
+import com.example.presentation.navigation.AutoAlbumsRoute
 import com.example.presentation.navigation.CameraSearchRoute
 import com.example.presentation.navigation.DocumentsRoute
 import com.example.presentation.navigation.HomeSearchRoute
@@ -63,8 +66,10 @@ import com.example.presentation.navigation.PhotoDetailRoute
 import com.example.presentation.navigation.PhotoStudioRoute
 import com.example.presentation.navigation.PlacesRoute
 import com.example.presentation.navigation.SettingsRoute
+import com.example.presentation.navigation.SlideshowMakerRoute
 import com.example.presentation.components.PickFaceToSearchDialog
 import com.example.presentation.screens.AdvancedFilterBottomSheet
+import com.example.presentation.screens.AutoAlbumsScreen
 import com.example.presentation.screens.CameraSearchScreen
 import com.example.presentation.screens.DocumentsHubScreen
 import com.example.presentation.screens.HomeSearchScreen
@@ -74,6 +79,7 @@ import com.example.presentation.screens.PhotoDetailScreen
 import com.example.presentation.screens.PhotoStudioScreen
 import com.example.presentation.screens.PlacesHubScreen
 import com.example.presentation.screens.SettingsScreen
+import com.example.presentation.screens.SlideshowMakerScreen
 import com.example.presentation.viewmodel.SmartPhotoViewModel
 import com.example.ui.theme.SmartPhotoFinderTheme
 
@@ -87,8 +93,9 @@ private data class TopLevelTab(
 
 private val TopLevelTabs = listOf(
     TopLevelTab(HomeSearchRoute, "Photos", Icons.Filled.PhotoLibrary, Icons.Outlined.PhotoLibrary, "nav_tab_search"),
+    TopLevelTab(AutoAlbumsRoute, "Albums", Icons.Filled.AutoAwesomeMotion, Icons.Outlined.AutoAwesomeMotion, "nav_tab_albums"),
     TopLevelTab(PeopleRoute, "People", Icons.Filled.Face, Icons.Outlined.Face, "nav_tab_people"),
-    TopLevelTab(DocumentsRoute, "Documents", Icons.Filled.Description, Icons.Outlined.Description, "nav_tab_documents"),
+    TopLevelTab(DocumentsRoute, "Docs", Icons.Filled.Description, Icons.Outlined.Description, "nav_tab_documents"),
     TopLevelTab(PlacesRoute, "Places", Icons.Filled.LocationOn, Icons.Outlined.LocationOn, "nav_tab_places")
 )
 
@@ -158,11 +165,25 @@ private fun SmartPhotoLoadedContent(
     val isPersonVisualSearchActive by viewModel.isPersonVisualSearchActive.collectAsStateWithLifecycle()
     val activePersonSearchPreview by viewModel.activePersonSearchPreview.collectAsStateWithLifecycle()
     val activePersonSearchStrict by viewModel.activePersonSearchStrict.collectAsStateWithLifecycle()
+    val lockedPhotoCount by viewModel.lockedPhotoCount.collectAsStateWithLifecycle()
+    val isExportingPdf by viewModel.isExportingPdf.collectAsStateWithLifecycle()
+    val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
+    val isScanningBestShots by viewModel.isScanningBestShots.collectAsStateWithLifecycle()
+    val bestShotReport by viewModel.bestShotReport.collectAsStateWithLifecycle()
     val savedSearchShortcuts by viewModel.savedSearchShortcuts.collectAsStateWithLifecycle()
     val timelineYears by viewModel.timelineYears.collectAsStateWithLifecycle()
     val selectedTimelineYear by viewModel.selectedTimelineYear.collectAsStateWithLifecycle()
     val selectedTimelineMonth by viewModel.selectedTimelineMonth.collectAsStateWithLifecycle()
     val cleanupSummary by viewModel.cleanupSummary.collectAsStateWithLifecycle()
+    val autoAlbums by viewModel.autoAlbums.collectAsStateWithLifecycle()
+    val isGeneratingAutoAlbums by viewModel.isGeneratingAutoAlbums.collectAsStateWithLifecycle()
+    val slideshowPhotoUris by viewModel.slideshowPhotoUris.collectAsStateWithLifecycle()
+    val slideshowConfig by viewModel.slideshowConfig.collectAsStateWithLifecycle()
+    val slideshowExportState by viewModel.slideshowExportState.collectAsStateWithLifecycle()
+    val onlineAudioQuery by viewModel.onlineAudioQuery.collectAsStateWithLifecycle()
+    val onlineAudioResults by viewModel.onlineAudioResults.collectAsStateWithLifecycle()
+    val isSearchingOnlineAudio by viewModel.isSearchingOnlineAudio.collectAsStateWithLifecycle()
+    val onlineAudioError by viewModel.onlineAudioError.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -190,6 +211,7 @@ private fun SmartPhotoLoadedContent(
 
         val showMainChrome = currentDest != null && (
             currentDest.hasRoute<HomeSearchRoute>() ||
+                currentDest.hasRoute<AutoAlbumsRoute>() ||
                 currentDest.hasRoute<PeopleRoute>() ||
                 currentDest.hasRoute<DocumentsRoute>() ||
                 currentDest.hasRoute<PlacesRoute>()
@@ -400,6 +422,7 @@ private fun SmartPhotoLoadedContent(
                                     onImportPickedPhotos = viewModel::importPickedPhotos,
                                     onAddCustomFolder = viewModel::addCustomFolder,
                                     onSelectPersonCluster = viewModel::selectPersonFromSearch,
+                                    onSelectPeopleTogether = viewModel::selectPeopleTogetherFromSearch,
                                     onOpenPeopleTab = { navigateToTab(PeopleRoute) },
                                     onRenameCluster = viewModel::renameCluster,
                                     onMergeClusters = viewModel::mergeClusters,
@@ -447,6 +470,74 @@ private fun SmartPhotoLoadedContent(
                                     topSceneTags = topSceneTags,
                                     onRemovePhotosFromPerson = viewModel::removeSelectedPhotosFromPerson,
                                     onOpenCleanupMode = viewModel::openCleanupFilter,
+                                    lockedPhotoCount = lockedPhotoCount,
+                                    hasVaultPin = settings.hasVaultPin,
+                                    onOpenLockedVault = viewModel::openLockedVault,
+                                    onCloseLockedVault = viewModel::closeLockedVault,
+                                    onSetPhotosLocked = viewModel::setPhotosLocked,
+                                    onSetVaultPinAndOpen = viewModel::setVaultPinAndOpen,
+                                    onVerifyVaultPinAndOpen = viewModel::verifyVaultPinAndOpen,
+                                    isExportingPdf = isExportingPdf,
+                                    onExportSelectedToPdf = { list -> viewModel.exportPhotosToPdf(list) },
+                                    onCreateSlideshowFromSelected = { list ->
+                                        viewModel.clearSelection()
+                                        viewModel.prepareSlideshowFromPhotos(
+                                            photos = list,
+                                            title = viewModel.buildDefaultShortcutTitle(criteria)
+                                        )
+                                        navController.navigate(SlideshowMakerRoute)
+                                    },
+                                    isScanningBestShots = isScanningBestShots,
+                                    bestShotReport = bestShotReport,
+                                    onRunBestShotScan = viewModel::runBestShotScan,
+                                    onClearBestShotReport = viewModel::clearBestShotReport,
+                                    onRemoveFromBestShotReport = viewModel::removeDeletedFromBestShotReport,
+                                    onShowMessage = viewModel::showMessage
+                                )
+                            }
+
+                            composable<AutoAlbumsRoute> {
+                                AutoAlbumsScreen(
+                                    albums = autoAlbums,
+                                    isGenerating = isGeneratingAutoAlbums,
+                                    totalPhotoCount = totalPhotoCount,
+                                    onRefreshAlbums = { viewModel.refreshAutoAlbums(force = true) },
+                                    onOpenAlbumPhotos = { album ->
+                                        viewModel.openAutoAlbumInGallery(album)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onMakeAlbumSlideshow = { album ->
+                                        viewModel.prepareSlideshowFromAlbum(album) {
+                                            navController.navigate(SlideshowMakerRoute)
+                                        }
+                                    },
+                                    onCreateCustomSlideshow = { uris ->
+                                        viewModel.prepareSlideshowFromUris(uris)
+                                        navController.navigate(SlideshowMakerRoute)
+                                    },
+                                    onStartGalleryScan = { viewModel.startIncrementalSync(forceFullReindex = false) }
+                                )
+                            }
+
+                            composable<SlideshowMakerRoute> {
+                                SlideshowMakerScreen(
+                                    photoUris = slideshowPhotoUris,
+                                    config = slideshowConfig,
+                                    exportState = slideshowExportState,
+                                    onlineAudioQuery = onlineAudioQuery,
+                                    onlineAudioResults = onlineAudioResults,
+                                    isSearchingAudio = isSearchingOnlineAudio,
+                                    audioSearchError = onlineAudioError,
+                                    onBack = { navController.popBackStack() },
+                                    onAddPhotos = viewModel::addSlideshowPhotoUris,
+                                    onRemovePhotoAt = viewModel::removeSlideshowPhotoAt,
+                                    onMovePhoto = viewModel::moveSlideshowPhoto,
+                                    onUpdateConfig = viewModel::updateSlideshowConfig,
+                                    onSearchOnlineAudio = viewModel::searchOnlineAudio,
+                                    onSelectAudio = viewModel::selectSlideshowAudio,
+                                    onExportVideo = viewModel::exportSlideshowVideo,
+                                    onCancelExport = viewModel::cancelSlideshowExport,
+                                    onResetExport = viewModel::resetSlideshowExportState,
                                     onShowMessage = viewModel::showMessage
                                 )
                             }
@@ -565,6 +656,10 @@ private fun SmartPhotoLoadedContent(
                                     onCancelUpdateDownload = viewModel::cancelUpdateDownload,
                                     onInstallReadyUpdate = viewModel::installReadyUpdate,
                                     onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
+                                    isBackupBusy = isBackupBusy,
+                                    onExportOfflineBackup = viewModel::exportOfflineBackup,
+                                    onImportOfflineBackup = viewModel::importOfflineBackup,
+                                    onTriggerBackgroundAutoScan = viewModel::triggerBackgroundAutoScanNow,
                                     onShowMessage = viewModel::showMessage
                                 )
                             }
@@ -623,6 +718,8 @@ private fun SmartPhotoLoadedContent(
                                     onLoadContacts = viewModel::loadContacts,
                                     onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
                                     onOpenPhotoStudio = { id -> navController.navigate(PhotoStudioRoute(id)) },
+                                    onToggleLocked = viewModel::setPhotoLocked,
+                                    onExportPdf = { photoItem -> viewModel.exportPhotosToPdf(listOf(photoItem), photoItem.fileName.substringBeforeLast('.')) },
                                     onDeletePhoto = { id -> viewModel.deletePhotosFromIndex(listOf(id)) },
                                     onShowMessage = viewModel::showMessage
                                 )

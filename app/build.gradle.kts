@@ -56,9 +56,14 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      ndk {
+        // Modern Android phones (2018+) are arm64-v8a; trims x86/x86_64/armeabi-v7a TFLite & MLKit .so (~45-55% smaller APK)
+        abiFilters += listOf("arm64-v8a")
+      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")
@@ -79,6 +84,20 @@ android {
   }
   androidResources {
     noCompress += "tflite"
+    // Keep English & Hindi resources only; strips 80+ unused library language packs
+    localeFilters += listOf("en", "hi")
+  }
+  packaging {
+    resources {
+      excludes += setOf(
+        "/META-INF/{AL2.0,LGPL2.1}",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/*.kotlin_module",
+        "DebugProbesKt.bin",
+        "kotlin-tooling-metadata.json"
+      )
+    }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {

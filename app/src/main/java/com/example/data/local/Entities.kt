@@ -25,6 +25,7 @@ import com.example.domain.model.PhotoCategory
         Index(value = ["faceIndexed"]),
         Index(value = ["ocrIndexed"]),
         Index(value = ["isFavorite"]),
+        Index(value = ["isLocked"]),
         Index(value = ["createdAt", "category"]),
         Index(value = ["folderName", "createdAt"])
     ]
@@ -61,6 +62,7 @@ data class IndexedPhotoEntity(
     val faceIndexed: Boolean = false,
     val ocrIndexed: Boolean = false,
     val isFavorite: Boolean = false,
+    val isLocked: Boolean = false,
     val visualSignature: String = "",
     val aiTags: String = ""
 ) {

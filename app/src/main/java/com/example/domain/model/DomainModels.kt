@@ -120,6 +120,7 @@ data class PhotoFilterCriteria(
     val onlyLargeOrDuplicates: Boolean = false,
     val onlyExactDuplicates: Boolean = false,
     val favoritesOnly: Boolean = false,
+    val lockedVaultOnly: Boolean = false,
     val excludeScreenshots: Boolean = false,
     val visualMatchedPhotoIds: List<Long>? = null,
     val visualMatchLabel: String? = null,
@@ -145,6 +146,7 @@ data class PhotoFilterCriteria(
         if (onlyLargeOrDuplicates) count++
         if (onlyExactDuplicates) count++
         if (favoritesOnly) count++
+        if (lockedVaultOnly) count++
         if (excludeScreenshots) count++
         if (visualMatchedPhotoIds != null) count++
         return count
@@ -174,7 +176,8 @@ data class AppSettings(
     val customFolderUris: Set<String> = emptySet(),
     val githubRepoSlug: String = "",
     val autoCheckUpdates: Boolean = true,
-    val dismissedUpdateTag: String = ""
+    val dismissedUpdateTag: String = "",
+    val hasVaultPin: Boolean = false
 )
 
 enum class SigningCompatibility {
@@ -352,4 +355,80 @@ fun SavedSearchCriteriaPayload.toPhotoFilterCriteria(): PhotoFilterCriteria = Ph
     onlyExactDuplicates = onlyExactDuplicates,
     sortBy = PhotoSortOption.entries.firstOrNull { it.name == sortBy } ?: PhotoSortOption.DATE_DESC
 )
+
+enum class AutoAlbumType(val label: String) {
+    TRIP("Trip"),
+    HOLIDAY("Holiday"),
+    EVENT("Event")
+}
+
+data class AutoAlbum(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val type: AutoAlbumType,
+    val startMillis: Long,
+    val endMillis: Long,
+    val dateRangeLabel: String,
+    val locationLabel: String? = null,
+    val distanceFromHomeKm: Int? = null,
+    val centerLatitude: Double? = null,
+    val centerLongitude: Double? = null,
+    val photoIds: List<Long>,
+    val coverUris: List<String>,
+    val highlightPhotoIds: List<Long> = photoIds.take(24)
+) {
+    val photoCount: Int get() = photoIds.size
+}
+
+data class OnlineAudioTrack(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val albumName: String = "",
+    val genre: String = "",
+    val previewUrl: String,
+    val artworkUrl: String? = null,
+    val durationMillis: Long = 30_000L,
+    val isLocalFile: Boolean = false
+)
+
+enum class SlideshowAspectRatio(val label: String, val width: Int, val height: Int) {
+    PORTRAIT_9_16("9:16 Reel", 720, 1280),
+    LANDSCAPE_16_9("16:9 Cinema", 1280, 720),
+    SQUARE_1_1("1:1 Square", 960, 960)
+}
+
+enum class SlideshowTransition(val label: String) {
+    KEN_BURNS("Ken Burns"),
+    CROSSFADE("Crossfade"),
+    SLIDE_LEFT("Slide"),
+    ZOOM_PULSE("Zoom Pulse")
+}
+
+data class SlideshowConfig(
+    val title: String = "My Memories",
+    val subtitle: String = "",
+    val aspectRatio: SlideshowAspectRatio = SlideshowAspectRatio.PORTRAIT_9_16,
+    val transition: SlideshowTransition = SlideshowTransition.KEN_BURNS,
+    val secondsPerSlide: Float = 2.5f,
+    val showTitleCard: Boolean = true,
+    val selectedAudio: OnlineAudioTrack? = null
+)
+
+sealed interface SlideshowExportState {
+    data object Idle : SlideshowExportState
+    data class Exporting(
+        val progress: Float,
+        val statusLabel: String
+    ) : SlideshowExportState
+    data class Completed(
+        val filePath: String,
+        val contentUri: String,
+        val fileName: String,
+        val durationSeconds: Int,
+        val fileSizeBytes: Long
+    ) : SlideshowExportState
+    data class Error(val message: String) : SlideshowExportState
+}
 

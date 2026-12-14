@@ -28,7 +28,7 @@ data class FtsRecord(
         LocationCacheEntity::class,
         SavedSearchShortcutEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class SmartPhotoDatabase : RoomDatabase() {
@@ -309,6 +309,13 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "indexed_photos", "isLocked", "INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_indexed_photos_isLocked ON indexed_photos(isLocked)")
+            }
+        }
+
         fun getInstance(context: Context): SmartPhotoDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -322,7 +329,8 @@ abstract class SmartPhotoDatabase : RoomDatabase() {
                         MIGRATION_3_4,
                         MIGRATION_4_5,
                         MIGRATION_5_6,
-                        MIGRATION_6_7
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
                     )
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {

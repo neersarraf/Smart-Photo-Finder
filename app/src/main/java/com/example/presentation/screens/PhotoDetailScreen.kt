@@ -51,6 +51,9 @@ import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FilterNone
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.AlertDialog
@@ -136,6 +139,8 @@ fun PhotoDetailScreen(
     onLoadContacts: (String) -> Unit,
     onRefreshPermissions: () -> Unit,
     onOpenPhotoStudio: (Long) -> Unit = {},
+    onToggleLocked: (Long, Boolean) -> Unit = { _, _ -> },
+    onExportPdf: (IndexedPhotoEntity) -> Unit = {},
     onDeletePhoto: (Long) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -461,6 +466,30 @@ fun PhotoDetailScreen(
                         imageVector = if (photo.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
                         contentDescription = if (photo.isFavorite) "Remove from favorites" else "Add to favorites",
                         tint = if (photo.isFavorite) Color(0xFFFF5A79) else Color.White
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val willLock = !photo.isLocked
+                        onToggleLocked(photo.id, willLock)
+                        if (willLock && pagerPhotos.size <= 1) onBack()
+                    },
+                    modifier = Modifier.testTag("detail_lock_vault_button")
+                ) {
+                    Icon(
+                        imageVector = if (photo.isLocked) Icons.Filled.LockOpen else Icons.Filled.Lock,
+                        contentDescription = if (photo.isLocked) "Unlock from Private Vault" else "Lock in Private Vault",
+                        tint = if (photo.isLocked) Color(0xFFFBBF24) else Color.White
+                    )
+                }
+                IconButton(
+                    onClick = { onExportPdf(photo) },
+                    modifier = Modifier.testTag("detail_export_pdf_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PictureAsPdf,
+                        contentDescription = "Export photo as PDF",
+                        tint = Color.White
                     )
                 }
                 IconButton(

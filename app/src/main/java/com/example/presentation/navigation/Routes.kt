@@ -28,3 +28,10 @@ data class PhotoDetailRoute(val photoId: Long)
 
 @Serializable
 data class PhotoStudioRoute(val photoId: Long)
+
+@Serializable
+data object AutoAlbumsRoute
+
+@Serializable
+data object SlideshowMakerRoute
+

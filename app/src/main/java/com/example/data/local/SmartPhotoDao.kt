@@ -526,11 +526,77 @@ interface SmartPhotoDao {
     @Query("SELECT * FROM saved_search_shortcuts ORDER BY createdAt DESC")
     fun observeSavedSearchShortcuts(): Flow<List<SavedSearchShortcutEntity>>
 
+    @Query("SELECT * FROM saved_search_shortcuts ORDER BY createdAt DESC")
+    suspend fun getAllSavedSearchShortcuts(): List<SavedSearchShortcutEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSavedSearchShortcut(shortcut: SavedSearchShortcutEntity): Long
 
     @Query("DELETE FROM saved_search_shortcuts WHERE id = :id")
     suspend fun deleteSavedSearchShortcut(id: Long)
+
+    // Private Locked Vault (Fingerprint / Device Screen Lock / Offline PIN)
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE isLocked = 1")
+    fun observeLockedPhotoCount(): Flow<Int>
+
+    @Query("UPDATE indexed_photos SET isLocked = :locked WHERE id = :photoId")
+    suspend fun setPhotoLocked(photoId: Long, locked: Boolean)
+
+    @Query("UPDATE indexed_photos SET isLocked = :locked WHERE id IN (:photoIds)")
+    suspend fun setPhotosLocked(photoIds: List<Long>, locked: Boolean)
+
+    // Backup & Restore helpers (compact snapshot of user-customized photo states)
+    @Query(
+        """
+        SELECT * FROM indexed_photos
+        WHERE isFavorite = 1 OR isLocked = 1 OR userOverrideCategory IS NOT NULL
+        """
+    )
+    suspend fun getCustomizedPhotosForBackup(): List<IndexedPhotoEntity>
+
+    @Query("SELECT * FROM indexed_photos WHERE fileName = :fileName AND fileSizeBytes = :fileSizeBytes LIMIT 1")
+    suspend fun findPhotoByNameAndSize(fileName: String, fileSizeBytes: Long): IndexedPhotoEntity?
+
+    // Best-Shot & Blurry/Closed-Eyes Cleaner queries
+    @Query(
+        """
+        SELECT * FROM indexed_photos
+        WHERE isLocked = 0 AND createdAt > 0
+          AND COALESCE(userOverrideCategory, category) = 'PHOTO'
+        ORDER BY createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getRecentPhotosForBestShotScan(limit: Int = 5000): List<IndexedPhotoEntity>
+
+    @Query(
+        """
+        SELECT DISTINCT p.* FROM indexed_photos p
+        INNER JOIN photo_faces pf ON pf.photoId = p.id
+        WHERE p.isLocked = 0
+          AND pf.leftEyeOpenProb >= 0.0 AND pf.leftEyeOpenProb < 0.35
+          AND pf.rightEyeOpenProb >= 0.0 AND pf.rightEyeOpenProb < 0.35
+        ORDER BY p.createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getClosedEyePhotos(limit: Int = 250): List<IndexedPhotoEntity>
+
+    // Fast lightweight projection for Auto-Album Generator (GPS + Date clustering over 35k+ photos)
+    @Query(
+        """
+        SELECT id, contentUri, createdAt, latitude, longitude, city, country, faceCount, isFavorite, width, height, aiTags
+        FROM indexed_photos
+        WHERE isLocked = 0
+          AND createdAt > 0
+          AND COALESCE(userOverrideCategory, category) = 'PHOTO'
+        ORDER BY createdAt ASC
+        """
+    )
+    suspend fun getPhotosForAutoAlbums(): List<AutoAlbumPhotoRow>
+
+    @Query("SELECT * FROM indexed_photos WHERE id IN (:ids)")
+    suspend fun getPhotosByIds(ids: List<Long>): List<IndexedPhotoEntity>
 }
 
 data class AssetSyncSnapshot(
@@ -544,3 +610,19 @@ data class PhotoIdUriRow(
     val id: Long,
     val contentUri: String
 )
+
+data class AutoAlbumPhotoRow(
+    val id: Long,
+    val contentUri: String,
+    val createdAt: Long,
+    val latitude: Double?,
+    val longitude: Double?,
+    val city: String?,
+    val country: String?,
+    val faceCount: Int,
+    val isFavorite: Boolean,
+    val width: Int,
+    val height: Int,
+    val aiTags: String
+)
+

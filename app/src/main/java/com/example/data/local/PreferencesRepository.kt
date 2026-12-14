@@ -43,6 +43,7 @@ class PreferencesRepository(private val context: Context) {
         val LAST_SYNCED_FINGERPRINT = stringPreferencesKey("last_synced_media_fingerprint")
         val LAST_SYNC_COMPLETED_AT = longPreferencesKey("last_sync_completed_at")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_delimited")
+        val VAULT_PIN_HASH = stringPreferencesKey("vault_pin_hash_v1")
     }
 
     private val safeData: Flow<Preferences> = context.smartPhotoDataStore.data
@@ -74,7 +75,8 @@ class PreferencesRepository(private val context: Context) {
             customFolderUris = prefs[Keys.CUSTOM_FOLDERS] ?: emptySet(),
             githubRepoSlug = prefs[Keys.GITHUB_REPO_SLUG] ?: BuildConfig.DEFAULT_GITHUB_REPO,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
-            dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG] ?: ""
+            dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG] ?: "",
+            hasVaultPin = !prefs[Keys.VAULT_PIN_HASH].isNullOrBlank()
         )
     }
 
@@ -222,5 +224,26 @@ class PreferencesRepository(private val context: Context) {
         runCatching {
             context.smartPhotoDataStore.edit { it[Keys.DISMISSED_UPDATE_TAG] = tag }
         }
+    }
+
+    suspend fun setVaultPin(pin: String) {
+        val clean = pin.trim()
+        if (clean.length < 4) return
+        val hashed = hashPin(clean)
+        runCatching {
+            context.smartPhotoDataStore.edit { it[Keys.VAULT_PIN_HASH] = hashed }
+        }
+    }
+
+    suspend fun verifyVaultPin(pin: String): Boolean {
+        val stored = safeData.map { it[Keys.VAULT_PIN_HASH].orEmpty() }.first()
+        if (stored.isBlank()) return false
+        return stored == hashPin(pin.trim())
+    }
+
+    private fun hashPin(pin: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("spf_vault_salt_v1:$pin".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 }
