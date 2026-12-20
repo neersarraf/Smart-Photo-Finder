@@ -938,3 +938,152 @@ private fun CropActionPill(
         }
     }
 }
+
+@Composable
+fun StudioFramesAndStampPanel(
+    state: com.example.data.studio.PhotoEditState,
+    formattedDateLabel: String,
+    onSelectFrame: (com.example.data.studio.PhotoFrameStyle) -> Unit,
+    onToggleDateStamp: (Boolean) -> Unit,
+    onToggleAmberStyle: (Boolean) -> Unit,
+    onSelectPosition: (com.example.data.studio.StampPosition) -> Unit,
+    onWatermarkChange: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Gallery & Polaroid Frame Chips
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(com.example.data.studio.PhotoFrameStyle.entries) { style ->
+                val selected = state.frameStyle == style
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) StudioGold else StudioSurfaceCard,
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clickable { onSelectFrame(style) }
+                        .testTag("studio_frame_${style.name.lowercase()}")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = style.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) Color.Black else StudioTextPrimary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+
+        // Date Stamp & Position Row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (state.showDateStamp) StudioGold.copy(alpha = 0.22f) else StudioSurfaceCard,
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clickable { onToggleDateStamp(!state.showDateStamp) }
+                    .testTag("studio_date_stamp_toggle")
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (state.showDateStamp) "Date: $formattedDateLabel" else "Add Date Stamp",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (state.showDateStamp) StudioGold else StudioTextPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (state.stampWarmAmber) Color(0x33FFA63E) else StudioSurfaceCard,
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clickable { onToggleAmberStyle(!state.stampWarmAmber) }
+                    .testTag("studio_stamp_color_toggle")
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (state.stampWarmAmber) "35mm Amber" else "Clean White",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (state.stampWarmAmber) Color(0xFFFFA63E) else StudioTextPrimary
+                    )
+                }
+            }
+        }
+
+        // Stamp Position Pills + Custom Watermark Input
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            com.example.data.studio.StampPosition.entries.forEach { pos ->
+                val selected = state.stampPosition == pos
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) StudioAccent.copy(alpha = 0.22f) else StudioSurfaceCard,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 40.dp)
+                        .clickable { onSelectPosition(pos) }
+                        .testTag("studio_stamp_pos_${pos.name.lowercase()}")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = pos.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) StudioAccent else StudioTextMuted,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+
+        androidx.compose.material3.OutlinedTextField(
+            value = state.customWatermark,
+            onValueChange = { onWatermarkChange(it.take(28)) },
+            placeholder = {
+                Text(
+                    text = "Optional signature / location stamp...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextMuted
+                )
+            },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodySmall.copy(color = Color.White),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .testTag("studio_custom_watermark_input")
+        )
+    }
+}
+

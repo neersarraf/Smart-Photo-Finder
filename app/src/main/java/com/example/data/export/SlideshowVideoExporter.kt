@@ -12,6 +12,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
@@ -30,7 +31,9 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.domain.model.AudioAnalysisResult
 import com.example.domain.model.SlideshowConfig
 import com.example.domain.model.SlideshowExportState
+import com.example.domain.model.SlideshowTextStyle
 import com.example.domain.model.SlideshowTransition
+import com.example.domain.model.SlideshowVisualEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -333,28 +336,67 @@ object SlideshowVideoExporter {
             colorFilter = activeColorFilter
         }
         val scrimPaint = Paint()
+        val effectPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val titleTypeface = when (config.textStyle) {
+            SlideshowTextStyle.CINEMA_SERIF -> Typeface.create(Typeface.SERIF, Typeface.BOLD_ITALIC)
+            SlideshowTextStyle.BOLD_EDITORIAL -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            SlideshowTextStyle.POLAROID_STRIP -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            SlideshowTextStyle.MODERN_GLASS -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+            color = when (config.textStyle) {
+                SlideshowTextStyle.CINEMA_SERIF -> Color.rgb(255, 244, 214)
+                SlideshowTextStyle.POLAROID_STRIP -> Color.rgb(24, 24, 30)
+                else -> Color.WHITE
+            }
             textAlign = Paint.Align.CENTER
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textSize = min(width, height) * 0.068f
-            setShadowLayer(12f, 0f, 3f, Color.argb(185, 0, 0, 0))
+            typeface = titleTypeface
+            textSize = min(width, height) * when (config.textStyle) {
+                SlideshowTextStyle.BOLD_EDITORIAL -> 0.074f
+                SlideshowTextStyle.POLAROID_STRIP -> 0.056f
+                else -> 0.066f
+            }
+            letterSpacing = when (config.textStyle) {
+                SlideshowTextStyle.BOLD_EDITORIAL -> 0.10f
+                SlideshowTextStyle.CINEMA_SERIF -> 0.05f
+                else -> 0f
+            }
+            if (config.textStyle != SlideshowTextStyle.POLAROID_STRIP) {
+                setShadowLayer(12f, 0f, 3f, Color.argb(185, 0, 0, 0))
+            }
         }
         val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(235, 240, 240, 248)
+            color = if (config.textStyle == SlideshowTextStyle.POLAROID_STRIP) {
+                Color.rgb(92, 92, 102)
+            } else {
+                Color.argb(235, 240, 240, 248)
+            }
             textAlign = Paint.Align.CENTER
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-            textSize = min(width, height) * 0.036f
-            setShadowLayer(8f, 0f, 2f, Color.argb(160, 0, 0, 0))
+            typeface = when (config.textStyle) {
+                SlideshowTextStyle.CINEMA_SERIF -> Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+                else -> Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            }
+            textSize = min(width, height) * 0.035f
+            if (config.textStyle != SlideshowTextStyle.POLAROID_STRIP) {
+                setShadowLayer(8f, 0f, 2f, Color.argb(160, 0, 0, 0))
+            }
         }
         val captionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+            color = if (config.textStyle == SlideshowTextStyle.POLAROID_STRIP) {
+                Color.rgb(26, 26, 32)
+            } else {
+                Color.WHITE
+            }
             textAlign = Paint.Align.CENTER
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textSize = min(width, height) * 0.040f
+            typeface = titleTypeface
+            textSize = min(width, height) * 0.039f
         }
         val captionBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(170, 12, 14, 20)
+            color = when (config.textStyle) {
+                SlideshowTextStyle.POLAROID_STRIP -> Color.argb(238, 248, 245, 238)
+                SlideshowTextStyle.BOLD_EDITORIAL -> Color.argb(205, 10, 12, 18)
+                else -> Color.argb(172, 12, 14, 22)
+            }
         }
 
         var currentSlide: PreparedSlide? = firstSlide
@@ -416,6 +458,11 @@ object SlideshowVideoExporter {
                             }
                         }
 
+                        // Atmospheric Film Visual Effect (Vignette, 35mm Grain, Warm Light Leak)
+                        if (config.visualEffect != SlideshowVisualEffect.NONE) {
+                            drawVisualEffect(canvas, width, height, config.visualEffect, renderedFrames, effectPaint)
+                        }
+
                         // Opening Title Card on Slide 0
                         if (encodedSlides == 0 && config.showTitleCard && config.title.isNotBlank()) {
                             val titleAlpha = when {
@@ -423,15 +470,15 @@ object SlideshowVideoExporter {
                                 t > 0.78f -> ((1f - t) / 0.22f).coerceIn(0f, 1f)
                                 else -> 1f
                             }
-                            drawTitleOverlay(canvas, width, height, config.title, config.subtitle, titleAlpha, titlePaint, subtitlePaint)
+                            drawTitleOverlay(canvas, width, height, config.title, config.subtitle, config.textStyle, titleAlpha, titlePaint, subtitlePaint)
                         } else if (slide.caption.isNotBlank()) {
-                            // Per-Slide Frosted Caption Pill
+                            // Per-Slide Styled Caption Overlay
                             val capAlpha = when {
                                 t < 0.14f -> (t / 0.14f)
                                 t > 0.84f -> ((1f - t) / 0.16f).coerceIn(0f, 1f)
                                 else -> 1f
                             }
-                            drawSlideCaption(canvas, width, height, slide.caption, capAlpha, captionPaint, captionBgPaint)
+                            drawSlideCaption(canvas, width, height, slide.caption, config.textStyle, capAlpha, captionPaint, captionBgPaint)
                         }
                     } finally {
                         inputSurface.unlockCanvasAndPost(canvas)
@@ -539,12 +586,76 @@ object SlideshowVideoExporter {
         }
     }
 
+    private fun drawVisualEffect(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        effect: SlideshowVisualEffect,
+        frameIndex: Int,
+        paint: Paint
+    ) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        when (effect) {
+            SlideshowVisualEffect.NONE -> Unit
+            SlideshowVisualEffect.SOFT_VIGNETTE -> {
+                paint.shader = RadialGradient(
+                    w / 2f, h / 2f, max(w, h) * 0.72f,
+                    intArrayOf(Color.TRANSPARENT, Color.TRANSPARENT, Color.argb(128, 4, 6, 12)),
+                    floatArrayOf(0f, 0.58f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(0f, 0f, w, h, paint)
+                paint.shader = null
+            }
+            SlideshowVisualEffect.FILM_GRAIN -> {
+                // Soft vintage vignette + subtle moving 35mm organic grain specks
+                paint.shader = RadialGradient(
+                    w / 2f, h / 2f, max(w, h) * 0.72f,
+                    intArrayOf(Color.TRANSPARENT, Color.argb(115, 10, 8, 6)),
+                    floatArrayOf(0.52f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(0f, 0f, w, h, paint)
+                paint.shader = null
+
+                var seed = (frameIndex * 1103515245 + 12345) and 0x7FFFFFFF
+                val speckSize = (min(w, h) * 0.0042f).coerceAtLeast(2f)
+                for (i in 0 until 210) {
+                    seed = (seed * 1103515245 + 12345) and 0x7FFFFFFF
+                    val gx = ((seed % 10000) / 10000f) * w
+                    seed = (seed * 1103515245 + 12345) and 0x7FFFFFFF
+                    val gy = ((seed % 10000) / 10000f) * h
+                    val bright = (i and 1) == 0
+                    paint.color = if (bright) Color.argb(30, 255, 248, 232) else Color.argb(34, 10, 10, 12)
+                    canvas.drawRect(gx, gy, gx + speckSize, gy + speckSize, paint)
+                }
+            }
+            SlideshowVisualEffect.WARM_LIGHT_LEAK -> {
+                val pulse = 0.72f + 0.28f * sin(frameIndex * 0.06).toFloat()
+                paint.shader = RadialGradient(
+                    w * 0.14f, h * 0.16f, max(w, h) * 0.65f,
+                    intArrayOf(
+                        Color.argb((98 * pulse).toInt(), 255, 168, 72),
+                        Color.argb((42 * pulse).toInt(), 255, 104, 120),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(0f, 0f, w, h, paint)
+                paint.shader = null
+            }
+        }
+    }
+
     private fun drawTitleOverlay(
         canvas: Canvas,
         width: Int,
         height: Int,
         title: String,
         subtitle: String,
+        textStyle: SlideshowTextStyle,
         alphaFraction: Float,
         titlePaint: Paint,
         subtitlePaint: Paint
@@ -552,11 +663,32 @@ object SlideshowVideoExporter {
         val alphaInt = (alphaFraction.coerceIn(0f, 1f) * 255f).toInt()
         if (alphaInt <= 2) return
 
+        val rawTitle = if (textStyle == SlideshowTextStyle.BOLD_EDITORIAL) title.uppercase(Locale.getDefault()) else title
+        val displayTitle = if (rawTitle.length > 34) rawTitle.take(33) + "…" else rawTitle
+        val displaySub = if (subtitle.length > 46) subtitle.take(45) + "…" else subtitle
+
+        if (textStyle == SlideshowTextStyle.POLAROID_STRIP) {
+            val stripH = height * 0.20f
+            val stripTop = height - stripH
+            val stripPaint = Paint().apply {
+                color = Color.argb((alphaInt * 0.94f).toInt(), 248, 245, 238)
+            }
+            canvas.drawRect(0f, stripTop, width.toFloat(), height.toFloat(), stripPaint)
+            titlePaint.alpha = alphaInt
+            subtitlePaint.alpha = (alphaInt * 0.85f).toInt()
+            val baseY = stripTop + stripH * 0.48f
+            canvas.drawText(displayTitle, width / 2f, baseY, titlePaint)
+            if (displaySub.isNotBlank()) {
+                canvas.drawText(displaySub, width / 2f, baseY + titlePaint.textSize * 0.95f, subtitlePaint)
+            }
+            return
+        }
+
         val gradTop = height * 0.56f
         val gradPaint = Paint().apply {
             shader = LinearGradient(
                 0f, gradTop, 0f, height.toFloat(),
-                Color.TRANSPARENT, Color.argb((alphaInt * 0.82f).toInt(), 8, 10, 16),
+                Color.TRANSPARENT, Color.argb((alphaInt * 0.84f).toInt(), 8, 10, 16),
                 Shader.TileMode.CLAMP
             )
         }
@@ -565,11 +697,19 @@ object SlideshowVideoExporter {
         titlePaint.alpha = alphaInt
         subtitlePaint.alpha = (alphaInt * 0.9f).toInt()
 
-        val displayTitle = if (title.length > 34) title.take(33) + "…" else title
         val baseY = height * 0.84f
+        if (textStyle == SlideshowTextStyle.BOLD_EDITORIAL) {
+            val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(alphaInt, 233, 180, 90)
+            }
+            val barW = width * 0.14f
+            canvas.drawRoundRect(
+                RectF((width - barW) / 2f, baseY - titlePaint.textSize * 1.18f, (width + barW) / 2f, baseY - titlePaint.textSize * 1.05f),
+                6f, 6f, barPaint
+            )
+        }
         canvas.drawText(displayTitle, width / 2f, baseY, titlePaint)
-        if (subtitle.isNotBlank()) {
-            val displaySub = if (subtitle.length > 46) subtitle.take(45) + "…" else subtitle
+        if (displaySub.isNotBlank()) {
             canvas.drawText(displaySub, width / 2f, baseY + titlePaint.textSize * 0.95f, subtitlePaint)
         }
     }
@@ -579,6 +719,7 @@ object SlideshowVideoExporter {
         width: Int,
         height: Int,
         caption: String,
+        textStyle: SlideshowTextStyle,
         alphaFraction: Float,
         captionPaint: Paint,
         bgPaint: Paint
@@ -586,9 +727,10 @@ object SlideshowVideoExporter {
         val alphaInt = (alphaFraction.coerceIn(0f, 1f) * 255f).toInt()
         if (alphaInt <= 2) return
 
-        val displayText = if (caption.length > 44) caption.take(43) + "…" else caption
+        val raw = if (textStyle == SlideshowTextStyle.BOLD_EDITORIAL) caption.uppercase(Locale.getDefault()) else caption
+        val displayText = if (raw.length > 44) raw.take(43) + "…" else raw
         val textWidth = captionPaint.measureText(displayText)
-        val padH = width * 0.04f
+        val padH = width * 0.042f
         val padV = height * 0.018f
         val fm = captionPaint.fontMetrics
         val textH = fm.descent - fm.ascent
@@ -597,10 +739,15 @@ object SlideshowVideoExporter {
         val left = (width - pillW) / 2f
         val bottom = height * 0.92f
         val top = bottom - pillH
+        val corner = if (textStyle == SlideshowTextStyle.POLAROID_STRIP || textStyle == SlideshowTextStyle.BOLD_EDITORIAL) {
+            14f
+        } else {
+            pillH / 2f
+        }
 
-        bgPaint.alpha = (alphaInt * 0.72f).toInt()
+        bgPaint.alpha = if (textStyle == SlideshowTextStyle.POLAROID_STRIP) (alphaInt * 0.94f).toInt() else (alphaInt * 0.74f).toInt()
         captionPaint.alpha = alphaInt
-        canvas.drawRoundRect(RectF(left, top, left + pillW, bottom), pillH / 2f, pillH / 2f, bgPaint)
+        canvas.drawRoundRect(RectF(left, top, left + pillW, bottom), corner, corner, bgPaint)
         val baseline = top + padV - fm.ascent
         canvas.drawText(displayText, width / 2f, baseline, captionPaint)
     }

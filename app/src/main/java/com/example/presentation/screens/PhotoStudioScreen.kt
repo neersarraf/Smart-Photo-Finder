@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.CropRotate
+import androidx.compose.material.icons.filled.FilterFrames
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Tune
@@ -84,6 +85,7 @@ import com.example.data.studio.StudioToolTab
 import com.example.data.studio.SubjectMaskData
 import com.example.presentation.components.StudioCropPanel
 import com.example.presentation.components.StudioFocusReticleOverlay
+import com.example.presentation.components.StudioFramesAndStampPanel
 import com.example.presentation.components.StudioPortraitPanel
 import com.example.presentation.components.StudioProAdjustPanel
 import com.example.presentation.components.StudioRemasterPanel
@@ -647,11 +649,42 @@ fun PhotoStudioScreen(
                             onCommitHistory = { pushHistory(editState) }
                         )
                     }
+
+                    StudioToolTab.FRAMES -> {
+                        val formattedDate = remember(photo.createdAt) {
+                            val ts = if (photo.createdAt > 0L) photo.createdAt else System.currentTimeMillis()
+                            java.text.SimpleDateFormat("dd MMM yyyy", java.util.Locale.US).format(java.util.Date(ts))
+                        }
+                        StudioFramesAndStampPanel(
+                            state = editState,
+                            formattedDateLabel = formattedDate,
+                            onSelectFrame = { frame ->
+                                updateAndCommit { it.copy(frameStyle = frame) }
+                            },
+                            onToggleDateStamp = { enabled ->
+                                updateAndCommit {
+                                    it.copy(
+                                        showDateStamp = enabled,
+                                        dateStampText = if (enabled) formattedDate else it.dateStampText
+                                    )
+                                }
+                            },
+                            onToggleAmberStyle = { amber ->
+                                updateAndCommit { it.copy(stampWarmAmber = amber) }
+                            },
+                            onSelectPosition = { pos ->
+                                updateAndCommit { it.copy(stampPosition = pos) }
+                            },
+                            onWatermarkChange = { text ->
+                                editState = editState.copy(customWatermark = text)
+                            }
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = StudioDockOutline)
 
-                // Bottom 5-Tab Studio Bar
+                // Bottom 6-Tab Studio Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -666,6 +699,7 @@ fun PhotoStudioScreen(
                             StudioToolTab.STYLES -> Icons.Filled.Palette
                             StudioToolTab.ADJUST -> Icons.Filled.Tune
                             StudioToolTab.CROP -> Icons.Filled.CropRotate
+                            StudioToolTab.FRAMES -> Icons.Filled.FilterFrames
                         }
                         val hasActiveEdits = when (tab) {
                             StudioToolTab.REMASTER -> editState.remasterEnabled || editState.smartHdr > 0.01f
@@ -675,6 +709,7 @@ fun PhotoStudioScreen(
                                 kotlin.math.abs(editState.valueOf(it)) > 0.01f
                             }
                             StudioToolTab.CROP -> editState.hasGeometryEdits()
+                            StudioToolTab.FRAMES -> editState.hasFrameOrStamp()
                         }
 
                         Column(

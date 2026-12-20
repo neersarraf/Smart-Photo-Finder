@@ -260,11 +260,57 @@ interface SmartPhotoDao {
     @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE fileSizeBytes >= 5242880")
     fun observeLargePhotoBytes(): Flow<Long>
 
-    @Query("SELECT COUNT(*) FROM indexed_photos WHERE COALESCE(userOverrideCategory, category) = 'SCREENSHOT'")
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE isLocked = 0 AND COALESCE(userOverrideCategory, category) = 'SCREENSHOT'")
     fun observeScreenshotCount(): Flow<Int>
 
-    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE COALESCE(userOverrideCategory, category) = 'SCREENSHOT'")
+    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE isLocked = 0 AND COALESCE(userOverrideCategory, category) = 'SCREENSHOT'")
     fun observeScreenshotBytes(): Flow<Long>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE isLocked = 0 AND COALESCE(userOverrideCategory, category) = 'SCREENSHOT' AND createdAt > 0 AND createdAt < :cutoffMillis")
+    fun observeOldScreenshotCount(cutoffMillis: Long): Flow<Int>
+
+    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE isLocked = 0 AND COALESCE(userOverrideCategory, category) = 'SCREENSHOT' AND createdAt > 0 AND createdAt < :cutoffMillis")
+    fun observeOldScreenshotBytes(cutoffMillis: Long): Flow<Long>
+
+    @Query("SELECT COUNT(*) FROM indexed_photos WHERE isLocked = 0 AND LOWER(folderName) LIKE '%whatsapp%'")
+    fun observeWhatsappPhotoCount(): Flow<Int>
+
+    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM indexed_photos WHERE isLocked = 0 AND LOWER(folderName) LIKE '%whatsapp%'")
+    fun observeWhatsappPhotoBytes(): Flow<Long>
+
+    @Query("SELECT DISTINCT folderName FROM indexed_photos WHERE isLocked = 0 AND LOWER(folderName) LIKE '%whatsapp%'")
+    suspend fun getWhatsappFolderNames(): List<String>
+
+    @Query(
+        """
+        SELECT id, sizeHash, fileSizeBytes, width, height, createdAt
+        FROM indexed_photos
+        WHERE isLocked = 0
+          AND sizeHash != ''
+          AND sizeHash IN (
+              SELECT sizeHash FROM indexed_photos
+              WHERE isLocked = 0 AND sizeHash != ''
+              GROUP BY sizeHash
+              HAVING COUNT(*) > 1
+          )
+        ORDER BY sizeHash ASC, (width * height) DESC, createdAt DESC
+        """
+    )
+    fun observeDuplicateCandidateRows(): Flow<List<DuplicatePhotoRow>>
+
+    @Query(
+        """
+        SELECT id, contentUri, latitude, longitude, city, country, createdAt
+        FROM indexed_photos
+        WHERE isLocked = 0
+          AND latitude IS NOT NULL
+          AND longitude IS NOT NULL
+          AND (latitude != 0.0 OR longitude != 0.0)
+        ORDER BY createdAt DESC
+        LIMIT 12000
+        """
+    )
+    suspend fun getGeoTaggedPhotosForMap(): List<MapPhotoPinRow>
 
     @Query("DELETE FROM indexed_photos WHERE assetId IN (:assetIds)")
     suspend fun deleteByAssetIds(assetIds: List<String>)
@@ -670,4 +716,24 @@ data class AutoAlbumPhotoRow(
     val height: Int,
     val aiTags: String
 )
+
+data class DuplicatePhotoRow(
+    val id: Long,
+    val sizeHash: String,
+    val fileSizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val createdAt: Long
+)
+
+data class MapPhotoPinRow(
+    val id: Long,
+    val contentUri: String,
+    val latitude: Double,
+    val longitude: Double,
+    val city: String?,
+    val country: String?,
+    val createdAt: Long
+)
+
 

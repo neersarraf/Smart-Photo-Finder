@@ -1,5 +1,10 @@
 package com.example.presentation
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,6 +63,7 @@ import com.example.domain.model.AppSettings
 import com.example.domain.model.UpdateCheckState
 import com.example.presentation.navigation.AutoAlbumsRoute
 import com.example.presentation.navigation.CameraSearchRoute
+import com.example.presentation.navigation.CollageMakerRoute
 import com.example.presentation.navigation.DocumentsRoute
 import com.example.presentation.navigation.HomeSearchRoute
 import com.example.presentation.navigation.OnboardingRoute
@@ -71,6 +77,7 @@ import com.example.presentation.components.PickFaceToSearchDialog
 import com.example.presentation.screens.AdvancedFilterBottomSheet
 import com.example.presentation.screens.AutoAlbumsScreen
 import com.example.presentation.screens.CameraSearchScreen
+import com.example.presentation.screens.CollageMakerScreen
 import com.example.presentation.screens.DocumentsHubScreen
 import com.example.presentation.screens.HomeSearchScreen
 import com.example.presentation.screens.OnboardingScreen
@@ -81,6 +88,8 @@ import com.example.presentation.screens.PlacesHubScreen
 import com.example.presentation.screens.SettingsScreen
 import com.example.presentation.screens.SlideshowMakerScreen
 import com.example.presentation.viewmodel.SmartPhotoViewModel
+import com.example.ui.theme.GlassBorderDark
+import com.example.ui.theme.GlassSurfaceDark
 import com.example.ui.theme.SmartPhotoFinderTheme
 
 private data class TopLevelTab(
@@ -188,9 +197,17 @@ private fun SmartPhotoLoadedContent(
     val onlineAudioResults by viewModel.onlineAudioResults.collectAsStateWithLifecycle()
     val isSearchingOnlineAudio by viewModel.isSearchingOnlineAudio.collectAsStateWithLifecycle()
     val onlineAudioError by viewModel.onlineAudioError.collectAsStateWithLifecycle()
+    val mapPhotoClusters by viewModel.mapPhotoClusters.collectAsStateWithLifecycle()
+    val collagePhotoUris by viewModel.collagePhotoUris.collectAsStateWithLifecycle()
+    val collageConfig by viewModel.collageConfig.collectAsStateWithLifecycle()
+    val collageExportState by viewModel.collageExportState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showFilterSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(places.size) {
+        viewModel.refreshMapPhotoClusters()
+    }
 
     LaunchedEffect(snackbarMessage) {
         snackbarMessage?.let {
@@ -281,13 +298,14 @@ private fun SmartPhotoLoadedContent(
                 containerColor = MaterialTheme.colorScheme.background,
                 bottomBar = {
                     if (showMainChrome && !useNavRail) {
+                        val isDarkSurface = MaterialTheme.colorScheme.background.red < 0.2f
                         androidx.compose.foundation.layout.Column {
                             HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
+                                thickness = 1.dp,
+                                color = if (isDarkSurface) GlassBorderDark else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
                             )
                             NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.background,
+                                containerColor = if (isDarkSurface) GlassSurfaceDark else MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
                                 tonalElevation = 0.dp
                             ) {
                                 TopLevelTabs.forEach { tab ->
@@ -298,7 +316,7 @@ private fun SmartPhotoLoadedContent(
                                         colors = NavigationBarItemDefaults.colors(
                                             selectedIconColor = MaterialTheme.colorScheme.primary,
                                             selectedTextColor = MaterialTheme.colorScheme.primary,
-                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                            indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = if (isDarkSurface) 0.22f else 0.14f),
                                             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                             unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                                         ),
@@ -365,7 +383,21 @@ private fun SmartPhotoLoadedContent(
                     Box(modifier = Modifier.weight(1f)) {
                         NavHost(
                             navController = navController,
-                            startDestination = startDestination
+                            startDestination = startDestination,
+                            enterTransition = {
+                                fadeIn(animationSpec = tween(210, easing = FastOutSlowInEasing)) +
+                                    scaleIn(initialScale = 0.985f, animationSpec = tween(210, easing = FastOutSlowInEasing))
+                            },
+                            exitTransition = {
+                                fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing))
+                            },
+                            popEnterTransition = {
+                                fadeIn(animationSpec = tween(190, easing = FastOutSlowInEasing)) +
+                                    scaleIn(initialScale = 0.99f, animationSpec = tween(190, easing = FastOutSlowInEasing))
+                            },
+                            popExitTransition = {
+                                fadeOut(animationSpec = tween(150, easing = FastOutSlowInEasing))
+                            }
                         ) {
                             composable<OnboardingRoute> {
                                 OnboardingScreen(
@@ -474,6 +506,7 @@ private fun SmartPhotoLoadedContent(
                                     topSceneTags = topSceneTags,
                                     onRemovePhotosFromPerson = viewModel::removeSelectedPhotosFromPerson,
                                     onOpenCleanupMode = viewModel::openCleanupFilter,
+                                    onAutoSelectRedundantDuplicates = viewModel::selectRedundantDuplicatesForCleanup,
                                     lockedPhotoCount = lockedPhotoCount,
                                     hasVaultPin = settings.hasVaultPin,
                                     onOpenLockedVault = viewModel::openLockedVault,
@@ -490,6 +523,11 @@ private fun SmartPhotoLoadedContent(
                                             title = viewModel.buildDefaultShortcutTitle(criteria)
                                         )
                                         navController.navigate(SlideshowMakerRoute)
+                                    },
+                                    onCreateCollageFromSelected = { list ->
+                                        viewModel.clearSelection()
+                                        viewModel.prepareCollageFromPhotos(list)
+                                        navController.navigate(CollageMakerRoute)
                                     },
                                     isScanningBestShots = isScanningBestShots,
                                     bestShotReport = bestShotReport,
@@ -539,6 +577,10 @@ private fun SmartPhotoLoadedContent(
                                         viewModel.prepareSlideshowFromUris(uris)
                                         navController.navigate(SlideshowMakerRoute)
                                     },
+                                    onCreateCollage = { uris ->
+                                        viewModel.prepareCollageFromUris(uris)
+                                        navController.navigate(CollageMakerRoute)
+                                    },
                                     onStartGalleryScan = { viewModel.startIncrementalSync(forceFullReindex = false) }
                                 )
                             }
@@ -566,6 +608,20 @@ private fun SmartPhotoLoadedContent(
                                     onCancelExport = viewModel::cancelSlideshowExport,
                                     onResetExport = viewModel::resetSlideshowExportState,
                                     onShowMessage = viewModel::showMessage
+                                )
+                            }
+
+                            composable<CollageMakerRoute> {
+                                CollageMakerScreen(
+                                    photoUris = collagePhotoUris,
+                                    config = collageConfig,
+                                    exportState = collageExportState,
+                                    onUpdateConfig = viewModel::updateCollageConfig,
+                                    onSwapPhotos = viewModel::swapCollagePhotos,
+                                    onReplacePhotos = viewModel::replaceCollagePhotoUris,
+                                    onExportCollage = viewModel::exportCollageImage,
+                                    onResetExportState = viewModel::resetCollageExportState,
+                                    onBack = { navController.popBackStack() }
                                 )
                             }
 
@@ -630,6 +686,9 @@ private fun SmartPhotoLoadedContent(
                             }
 
                             composable<PlacesRoute> {
+                                LaunchedEffect(Unit) {
+                                    viewModel.refreshMapPhotoClusters()
+                                }
                                 PlacesHubScreen(
                                     placesByCountry = placesByCountry,
                                     permissions = permissions,
@@ -646,7 +705,17 @@ private fun SmartPhotoLoadedContent(
                                             navigateToTab(HomeSearchRoute)
                                         }
                                     },
-                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) }
+                                    onRefreshPermissions = { viewModel.refreshPermissions(autoSyncIfGranted = false) },
+                                    mapClusters = mapPhotoClusters,
+                                    onOpenMapClusterPhotos = { cluster ->
+                                        viewModel.openMapClusterInGallery(cluster)
+                                        navigateToTab(HomeSearchRoute)
+                                    },
+                                    onMakeMapClusterVideo = { cluster ->
+                                        viewModel.prepareSlideshowFromMapCluster(cluster) {
+                                            navController.navigate(SlideshowMakerRoute)
+                                        }
+                                    }
                                 )
                             }
 

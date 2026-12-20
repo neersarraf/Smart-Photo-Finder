@@ -357,8 +357,141 @@ class PhotoStudioEngine {
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
-        if (!state.hasGeometryEdits()) return out
-        return applyGeometryTransform(out, state)
+        val afterGeo = if (state.hasGeometryEdits()) applyGeometryTransform(out, state) else out
+        if (!state.hasFrameOrStamp()) return afterGeo
+        return applyFrameAndStamp(afterGeo, state)
+    }
+
+    private fun applyFrameAndStamp(input: Bitmap, state: PhotoEditState): Bitmap {
+        val imgW = input.width
+        val imgH = input.height
+        val minSide = min(imgW, imgH).toFloat().coerceAtLeast(100f)
+
+        val sidePad: Int
+        val topPad: Int
+        val bottomPad: Int
+        val bgColor: Int
+        val innerBorderColor: Int
+
+        when (state.frameStyle) {
+            PhotoFrameStyle.NONE -> {
+                sidePad = 0
+                topPad = 0
+                bottomPad = 0
+                bgColor = android.graphics.Color.TRANSPARENT
+                innerBorderColor = android.graphics.Color.TRANSPARENT
+            }
+            PhotoFrameStyle.WHITE_MAT -> {
+                val p = (minSide * 0.055f).roundToInt().coerceAtLeast(12)
+                sidePad = p
+                topPad = p
+                bottomPad = p
+                bgColor = android.graphics.Color.rgb(250, 250, 252)
+                innerBorderColor = android.graphics.Color.argb(38, 20, 24, 34)
+            }
+            PhotoFrameStyle.CINEMA_DARK -> {
+                val p = (minSide * 0.058f).roundToInt().coerceAtLeast(12)
+                sidePad = p
+                topPad = p
+                bottomPad = p
+                bgColor = android.graphics.Color.rgb(12, 14, 20)
+                innerBorderColor = android.graphics.Color.argb(125, 233, 180, 90)
+            }
+            PhotoFrameStyle.POLAROID_INSTANT -> {
+                val p = (minSide * 0.052f).roundToInt().coerceAtLeast(12)
+                sidePad = p
+                topPad = p
+                bottomPad = (minSide * 0.165f).roundToInt().coerceAtLeast(36)
+                bgColor = android.graphics.Color.rgb(249, 246, 239)
+                innerBorderColor = android.graphics.Color.argb(42, 40, 34, 26)
+            }
+        }
+
+        val finalW = imgW + sidePad * 2
+        val finalH = imgH + topPad + bottomPad
+        val framed = Bitmap.createBitmap(finalW, finalH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(framed)
+
+        if (state.frameStyle != PhotoFrameStyle.NONE) {
+            canvas.drawColor(bgColor)
+        }
+        canvas.drawBitmap(input, sidePad.toFloat(), topPad.toFloat(), null)
+        if (framed !== input) {
+            input.recycle()
+        }
+
+        if (state.frameStyle != PhotoFrameStyle.NONE) {
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = max(1.5f, minSide * 0.0025f)
+                color = innerBorderColor
+            }
+            canvas.drawRect(
+                sidePad.toFloat(),
+                topPad.toFloat(),
+                (sidePad + imgW).toFloat(),
+                (topPad + imgH).toFloat(),
+                borderPaint
+            )
+        }
+
+        val datePart = if (state.showDateStamp) state.dateStampText.trim() else ""
+        val customPart = state.customWatermark.trim()
+        val combinedStamp = listOf(customPart, datePart).filter { it.isNotEmpty() }.joinToString("  ·  ")
+        if (combinedStamp.isEmpty()) return framed
+
+        val isPolaroidChin = state.frameStyle == PhotoFrameStyle.POLAROID_INSTANT
+        val textSizePx = (minSide * if (isPolaroidChin) 0.036f else 0.033f).coerceIn(18f, 96f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = textSizePx
+            letterSpacing = if (state.stampWarmAmber && !isPolaroidChin) 0.10f else 0.04f
+            typeface = when {
+                isPolaroidChin -> android.graphics.Typeface.create(
+                    android.graphics.Typeface.SERIF,
+                    android.graphics.Typeface.ITALIC
+                )
+                state.stampWarmAmber -> android.graphics.Typeface.create(
+                    android.graphics.Typeface.MONOSPACE,
+                    android.graphics.Typeface.BOLD
+                )
+                else -> android.graphics.Typeface.create(
+                    android.graphics.Typeface.SANS_SERIF,
+                    android.graphics.Typeface.BOLD
+                )
+            }
+            color = when {
+                isPolaroidChin -> android.graphics.Color.rgb(34, 30, 26)
+                state.stampWarmAmber -> android.graphics.Color.rgb(255, 166, 62)
+                else -> android.graphics.Color.argb(238, 255, 255, 255)
+            }
+            if (!isPolaroidChin) {
+                setShadowLayer(
+                    max(4f, textSizePx * 0.28f),
+                    0f,
+                    max(2f, textSizePx * 0.08f),
+                    if (state.stampWarmAmber) android.graphics.Color.argb(190, 255, 90, 10) else android.graphics.Color.argb(190, 0, 0, 0)
+                )
+            }
+            textAlign = when (state.stampPosition) {
+                StampPosition.BOTTOM_LEFT -> Paint.Align.LEFT
+                StampPosition.BOTTOM_CENTER -> Paint.Align.CENTER
+                StampPosition.BOTTOM_RIGHT -> Paint.Align.RIGHT
+            }
+        }
+
+        val insetX = max(24f, minSide * 0.042f)
+        val drawX = when (state.stampPosition) {
+            StampPosition.BOTTOM_LEFT -> sidePad + insetX
+            StampPosition.BOTTOM_CENTER -> finalW * 0.5f
+            StampPosition.BOTTOM_RIGHT -> (sidePad + imgW) - insetX
+        }
+        val drawY = if (isPolaroidChin) {
+            (topPad + imgH) + bottomPad * 0.56f + textSizePx * 0.24f
+        } else {
+            (topPad + imgH) - max(22f, minSide * 0.04f)
+        }
+        canvas.drawText(combinedStamp.take(44), drawX, drawY, paint)
+        return framed
     }
 
     private fun applyGeometryTransform(input: Bitmap, state: PhotoEditState): Bitmap {

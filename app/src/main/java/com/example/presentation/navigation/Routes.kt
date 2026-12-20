@@ -35,3 +35,7 @@ data object AutoAlbumsRoute
 @Serializable
 data object SlideshowMakerRoute
 
+@Serializable
+data object CollageMakerRoute
+
+

@@ -50,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -109,11 +110,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.export.AudioBeatAndTrimProcessor
@@ -125,7 +129,10 @@ import com.example.domain.model.SlideshowAspectRatio
 import com.example.domain.model.SlideshowColorFilter
 import com.example.domain.model.SlideshowConfig
 import com.example.domain.model.SlideshowExportState
+import com.example.domain.model.SlideshowTemplate
+import com.example.domain.model.SlideshowTextStyle
 import com.example.domain.model.SlideshowTransition
+import com.example.domain.model.SlideshowVisualEffect
 import com.example.presentation.util.FormatUtils
 import com.example.ui.theme.MonoMetricStyle
 import kotlinx.coroutines.delay
@@ -650,53 +657,179 @@ fun SlideshowMakerScreen(
                                             scaleY = kenBurnsScale
                                         }
                                 )
-                                if (idx == 0 && config.showTitleCard && config.title.isNotBlank()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    0.55f to Color.Transparent,
-                                                    1.0f to Color.Black.copy(alpha = 0.82f)
+                                // Live Atmospheric Film Effect (1:1 parity with exported MP4)
+                                when (config.visualEffect) {
+                                    SlideshowVisualEffect.NONE -> Unit
+                                    SlideshowVisualEffect.SOFT_VIGNETTE -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(
+                                                    Brush.radialGradient(
+                                                        0.52f to Color.Transparent,
+                                                        1.0f to Color.Black.copy(alpha = 0.52f)
+                                                    )
+                                                )
+                                        )
+                                    }
+                                    SlideshowVisualEffect.FILM_GRAIN -> {
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            drawRect(
+                                                brush = Brush.radialGradient(
+                                                    0.5f to Color.Transparent,
+                                                    1.0f to Color(0xFF0A0806).copy(alpha = 0.45f)
                                                 )
                                             )
-                                    )
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier
-                                            .align(Alignment.BottomCenter)
-                                            .padding(horizontal = 12.dp, vertical = 14.dp)
-                                    ) {
-                                        Text(
-                                            text = config.title,
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            textAlign = TextAlign.Center
+                                            var seed = (idx * 9187 + 1337) and 0x7FFFFFFF
+                                            for (g in 0 until 90) {
+                                                seed = (seed * 1103515245 + 12345) and 0x7FFFFFFF
+                                                val gx = ((seed % 1000) / 1000f) * size.width
+                                                seed = (seed * 1103515245 + 12345) and 0x7FFFFFFF
+                                                val gy = ((seed % 1000) / 1000f) * size.height
+                                                drawRect(
+                                                    color = if ((g and 1) == 0) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.18f),
+                                                    topLeft = Offset(gx, gy),
+                                                    size = Size(2f, 2f)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    SlideshowVisualEffect.WARM_LIGHT_LEAK -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(
+                                                    Brush.radialGradient(
+                                                        colors = listOf(
+                                                            Color(0xFFFFA848).copy(alpha = 0.36f),
+                                                            Color(0xFFFF6878).copy(alpha = 0.15f),
+                                                            Color.Transparent
+                                                        ),
+                                                        center = Offset(40f, 40f),
+                                                        radius = 520f
+                                                    )
+                                                )
                                         )
-                                        if (config.subtitle.isNotBlank()) {
+                                    }
+                                }
+
+                                val overlayFontFamily = when (config.textStyle) {
+                                    SlideshowTextStyle.CINEMA_SERIF -> FontFamily.Serif
+                                    SlideshowTextStyle.POLAROID_STRIP -> FontFamily.Monospace
+                                    else -> FontFamily.SansSerif
+                                }
+                                val overlayFontStyle = if (config.textStyle == SlideshowTextStyle.CINEMA_SERIF) {
+                                    FontStyle.Italic
+                                } else {
+                                    FontStyle.Normal
+                                }
+                                val isPolaroid = config.textStyle == SlideshowTextStyle.POLAROID_STRIP
+                                val isEditorial = config.textStyle == SlideshowTextStyle.BOLD_EDITORIAL
+
+                                if (idx == 0 && config.showTitleCard && config.title.isNotBlank()) {
+                                    if (isPolaroid) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .fillMaxWidth()
+                                                .background(Color(0xF2F8F5EE))
+                                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                        ) {
                                             Text(
-                                                text = config.subtitle,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.White.copy(alpha = 0.86f),
+                                                text = config.title,
+                                                style = MaterialTheme.typography.titleMedium.copy(
+                                                    fontFamily = overlayFontFamily,
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = Color(0xFF1A1A20),
                                                 maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis,
+                                                textAlign = TextAlign.Center
                                             )
+                                            if (config.subtitle.isNotBlank()) {
+                                                Text(
+                                                    text = config.subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color(0xFF5C5C66),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(
+                                                    Brush.verticalGradient(
+                                                        0.55f to Color.Transparent,
+                                                        1.0f to Color.Black.copy(alpha = 0.84f)
+                                                    )
+                                                )
+                                        )
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .padding(horizontal = 12.dp, vertical = 14.dp)
+                                        ) {
+                                            if (isEditorial) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(34.dp)
+                                                        .height(3.dp)
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(Color(0xFFE9B45A))
+                                                )
+                                                Spacer(Modifier.height(6.dp))
+                                            }
+                                            Text(
+                                                text = if (isEditorial) config.title.uppercase() else config.title,
+                                                style = MaterialTheme.typography.titleMedium.copy(
+                                                    fontFamily = overlayFontFamily,
+                                                    fontStyle = overlayFontStyle,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = if (isEditorial) 1.5.sp else 0.sp
+                                                ),
+                                                color = if (config.textStyle == SlideshowTextStyle.CINEMA_SERIF) {
+                                                    Color(0xFFFFF4D6)
+                                                } else {
+                                                    Color.White
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                textAlign = TextAlign.Center
+                                            )
+                                            if (config.subtitle.isNotBlank()) {
+                                                Text(
+                                                    text = config.subtitle,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = overlayFontFamily),
+                                                    color = Color.White.copy(alpha = 0.86f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 } else if (!slideCaption.isNullOrBlank()) {
                                     Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = Color.Black.copy(alpha = 0.66f),
+                                        shape = RoundedCornerShape(if (isPolaroid || isEditorial) 8.dp else 999.dp),
+                                        color = if (isPolaroid) Color(0xF0F8F5EE) else Color.Black.copy(alpha = 0.68f),
+                                        border = if (!isPolaroid) BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)) else null,
                                         modifier = Modifier
                                             .align(Alignment.BottomCenter)
                                             .padding(horizontal = 12.dp, vertical = 12.dp)
                                     ) {
                                         Text(
-                                            text = slideCaption,
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                                            color = Color.White,
+                                            text = if (isEditorial) slideCaption.uppercase() else slideCaption,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontFamily = overlayFontFamily,
+                                                fontStyle = overlayFontStyle,
+                                                fontWeight = FontWeight.SemiBold,
+                                                letterSpacing = if (isEditorial) 1.sp else 0.sp
+                                            ),
+                                            color = if (isPolaroid) Color(0xFF1A1A20) else Color.White,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                             textAlign = TextAlign.Center,
@@ -739,6 +872,89 @@ fun SlideshowMakerScreen(
                                     tint = Color.White,
                                     modifier = Modifier.size(if (isPlayingPreview) 20.dp else 30.dp)
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1B. One-Tap Cinema Templates Strip
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "One-Tap Cinema Templates",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                }
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(SlideshowTemplate.entries, key = { it.name }) { tmpl ->
+                        val isActive = config.activeTemplate == tmpl
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isActive) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            },
+                            border = BorderStroke(
+                                width = if (isActive) 1.5.dp else 1.dp,
+                                color = if (isActive) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f)
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    onUpdateConfig {
+                                        it.copy(
+                                            activeTemplate = tmpl,
+                                            colorFilter = tmpl.colorFilter,
+                                            transition = tmpl.transition,
+                                            secondsPerSlide = tmpl.secondsPerSlide,
+                                            textStyle = tmpl.textStyle,
+                                            visualEffect = tmpl.visualEffect
+                                        )
+                                    }
+                                    onShowMessage("Applied ${tmpl.label} template")
+                                }
+                                .testTag("slideshow_template_${tmpl.name.lowercase()}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tmpl.accentHex))
+                                        .border(1.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                                )
+                                Column {
+                                    Text(
+                                        text = tmpl.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "${tmpl.colorFilter.label} · ${tmpl.visualEffect.label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -1052,7 +1268,7 @@ fun SlideshowMakerScreen(
                     items(SlideshowColorFilter.entries, key = { it.name }) { look ->
                         FilterChip(
                             selected = config.colorFilter == look,
-                            onClick = { onUpdateConfig { it.copy(colorFilter = look) } },
+                            onClick = { onUpdateConfig { it.copy(colorFilter = look, activeTemplate = null) } },
                             shape = RoundedCornerShape(999.dp),
                             leadingIcon = {
                                 Box(
@@ -1070,6 +1286,38 @@ fun SlideshowMakerScreen(
                 }
 
                 Text(
+                    text = "Atmospheric Visual Effect",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(SlideshowVisualEffect.entries, key = { it.name }) { fx ->
+                        FilterChip(
+                            selected = config.visualEffect == fx,
+                            onClick = { onUpdateConfig { it.copy(visualEffect = fx, activeTemplate = null) } },
+                            shape = RoundedCornerShape(999.dp),
+                            label = { Text(fx.label) },
+                            modifier = Modifier.testTag("visual_effect_${fx.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Title & Caption Typography",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(SlideshowTextStyle.entries, key = { it.name }) { style ->
+                        FilterChip(
+                            selected = config.textStyle == style,
+                            onClick = { onUpdateConfig { it.copy(textStyle = style, activeTemplate = null) } },
+                            shape = RoundedCornerShape(999.dp),
+                            label = { Text(style.label) },
+                            modifier = Modifier.testTag("text_style_${style.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Text(
                     text = "Slide Motion & Transition",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                 )
@@ -1077,7 +1325,7 @@ fun SlideshowMakerScreen(
                     items(SlideshowTransition.entries, key = { it.name }) { style ->
                         FilterChip(
                             selected = config.transition == style,
-                            onClick = { onUpdateConfig { it.copy(transition = style) } },
+                            onClick = { onUpdateConfig { it.copy(transition = style, activeTemplate = null) } },
                             shape = RoundedCornerShape(999.dp),
                             label = { Text(style.label) }
                         )

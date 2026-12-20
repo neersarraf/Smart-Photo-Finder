@@ -7,14 +7,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,10 +55,14 @@ import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -95,9 +104,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
 import com.example.data.local.FaceClusterEntity
 import com.example.data.local.PlaceCountRow
 import com.example.data.permissions.PermissionManager
+import com.example.domain.model.MapPhotoCluster
+import com.example.ui.theme.CinemaGlowBlue
+import com.example.ui.theme.CinemaGlowGold
+import com.example.ui.theme.GlassBorderDark
+import com.example.ui.theme.GlassSurfaceDark
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
 import com.example.data.permissions.PermissionSnapshot
 import com.example.data.repository.FaceMatchCandidate
 import com.example.data.repository.SimilarClusterSuggestion
@@ -1237,7 +1261,10 @@ fun PlacesHubScreen(
     onCityClick: (String) -> Unit,
     onCountryClick: (String) -> Unit,
     onNearMeClick: () -> Unit,
-    onRefreshPermissions: () -> Unit
+    onRefreshPermissions: () -> Unit,
+    mapClusters: List<MapPhotoCluster> = emptyList(),
+    onOpenMapClusterPhotos: (MapPhotoCluster) -> Unit = { cluster -> onCityClick(cluster.label) },
+    onMakeMapClusterVideo: (MapPhotoCluster) -> Unit = {}
 ) {
     val context = LocalContext.current
     val locPermLauncher = rememberLauncherForActivityResult(
@@ -1254,14 +1281,23 @@ fun PlacesHubScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text("Places", style = MaterialTheme.typography.headlineMedium)
+            Text("Places & Photo Map", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "Your photos organized by city and country.",
+                text = "Explore your memories on an offline GPS map or browse by city.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(12.dp))
+
+            if (mapClusters.isNotEmpty()) {
+                InteractiveOfflinePhotoMapCard(
+                    clusters = mapClusters,
+                    onOpenPhotos = onOpenMapClusterPhotos,
+                    onMakeTripVideo = onMakeMapClusterVideo
+                )
+                Spacer(Modifier.height(12.dp))
+            }
 
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1434,3 +1470,364 @@ fun PlacesHubScreen(
         }
     }
 }
+
+@Composable
+private fun InteractiveOfflinePhotoMapCard(
+    clusters: List<MapPhotoCluster>,
+    onOpenPhotos: (MapPhotoCluster) -> Unit,
+    onMakeTripVideo: (MapPhotoCluster) -> Unit
+) {
+    val context = LocalContext.current
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var selectedClusterId by remember(clusters) { mutableStateOf(clusters.firstOrNull()?.id) }
+    val selectedCluster = remember(clusters, selectedClusterId) {
+        clusters.firstOrNull { it.id == selectedClusterId }
+    }
+
+    // Compute geographic bounds with breathing padding so pins fill the viewport naturally
+    val bounds = remember(clusters) {
+        var minLat = Double.MAX_VALUE
+        var maxLat = -Double.MAX_VALUE
+        var minLng = Double.MAX_VALUE
+        var maxLng = -Double.MAX_VALUE
+        for (c in clusters) {
+            minLat = min(minLat, c.latitude)
+            maxLat = max(maxLat, c.latitude)
+            minLng = min(minLng, c.longitude)
+            maxLng = max(maxLng, c.longitude)
+        }
+        val latSpan = (maxLat - minLat).coerceAtLeast(0.6)
+        val lngSpan = (maxLng - minLng).coerceAtLeast(0.8)
+        val padLat = latSpan * 0.24
+        val padLng = lngSpan * 0.22
+        doubleArrayOf(minLat - padLat, maxLat + padLat, minLng - padLng, maxLng + padLng)
+    }
+
+    val pinLabelPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+            textSize = 28f
+        }
+    }
+    val gridCoordPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(95, 165, 185, 225)
+            textSize = 22f
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xFF0A0E1A),
+        border = BorderStroke(1.dp, GlassBorderDark),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(312.dp)
+            .testTag("interactive_photo_map_card")
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Interactive darkroom vector atlas canvas
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(clusters, bounds) {
+                        detectTransformGestures { _, pan, gestureZoom, _ ->
+                            val newZoom = (zoom * gestureZoom).coerceIn(1f, 5f)
+                            zoom = newZoom
+                            val maxPanX = size.width * (newZoom - 1f) * 0.55f
+                            val maxPanY = size.height * (newZoom - 1f) * 0.55f
+                            panOffset = Offset(
+                                x = (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
+                                y = (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
+                            )
+                        }
+                    }
+                    .pointerInput(clusters, bounds, zoom, panOffset) {
+                        detectTapGestures { tap ->
+                            val w = size.width.toFloat()
+                            val h = size.height.toFloat()
+                            val cx = w / 2f
+                            val cy = h / 2f
+                            val minLat = bounds[0]
+                            val maxLat = bounds[1]
+                            val minLng = bounds[2]
+                            val maxLng = bounds[3]
+                            var bestId: String? = null
+                            var bestDist = 72f
+                            for (c in clusters) {
+                                val nx = ((c.longitude - minLng) / (maxLng - minLng)).toFloat()
+                                val ny = (1.0 - (c.latitude - minLat) / (maxLat - minLat)).toFloat()
+                                val px = cx + (nx * w - cx) * zoom + panOffset.x
+                                val py = cy + (ny * h - cy) * zoom + panOffset.y
+                                val dist = hypot(tap.x - px, tap.y - py)
+                                if (dist < bestDist) {
+                                    bestDist = dist
+                                    bestId = c.id
+                                }
+                            }
+                            if (bestId != null) {
+                                selectedClusterId = bestId
+                            }
+                        }
+                    }
+            ) {
+                val w = size.width
+                val h = size.height
+                val cx = w / 2f
+                val cy = h / 2f
+
+                // Deep Cinema Darkroom ocean/atlas background
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0xFF142038), Color(0xFF0A0F1D), Color(0xFF06080F)),
+                        center = Offset(cx, cy * 0.8f),
+                        radius = max(w, h) * 0.9f
+                    )
+                )
+
+                // Subtle lat/lng graticule lines
+                val gridLines = 5
+                for (i in 1 until gridLines) {
+                    val gx = w * i / gridLines
+                    val gy = h * i / gridLines
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.06f),
+                        start = Offset(gx, 0f),
+                        end = Offset(gx, h),
+                        strokeWidth = 1f
+                    )
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.06f),
+                        start = Offset(0f, gy),
+                        end = Offset(w, gy),
+                        strokeWidth = 1f
+                    )
+                }
+
+                // Subtle coordinate caption in top-left
+                val minLat = bounds[0]
+                val maxLat = bounds[1]
+                val minLng = bounds[2]
+                val maxLng = bounds[3]
+                drawContext.canvas.nativeCanvas.drawText(
+                    "${clusters.size} GPS clusters · Pinch to zoom",
+                    28f,
+                    44f,
+                    gridCoordPaint
+                )
+
+                // Connecting faint travel arc between top 8 clusters chronologically/by density
+                val projected = clusters.map { c ->
+                    val nx = ((c.longitude - minLng) / (maxLng - minLng)).toFloat()
+                    val ny = (1.0 - (c.latitude - minLat) / (maxLat - minLat)).toFloat()
+                    val px = cx + (nx * w - cx) * zoom + panOffset.x
+                    val py = cy + (ny * h - cy) * zoom + panOffset.y
+                    c to Offset(px, py)
+                }
+
+                if (projected.size >= 2) {
+                    val arcCount = min(projected.size - 1, 10)
+                    for (i in 0 until arcCount) {
+                        val a = projected[i].second
+                        val b = projected[i + 1].second
+                        drawLine(
+                            color = CinemaGlowBlue.copy(alpha = 0.22f),
+                            start = a,
+                            end = b,
+                            strokeWidth = 2f
+                        )
+                    }
+                }
+
+                // Draw glowing pins (unselected first, selected last on top)
+                val ordered = projected.sortedBy { it.first.id == selectedClusterId }
+                for ((cluster, pt) in ordered) {
+                    if (pt.x < -60f || pt.x > w + 60f || pt.y < -60f || pt.y > h + 60f) continue
+                    val isSelected = cluster.id == selectedClusterId
+                    val baseRadius = (16f + ln(cluster.photoCount.toFloat() + 1f) * 5.5f).coerceIn(16f, 34f)
+                    val pinColor = if (isSelected) CinemaGlowGold else CinemaGlowBlue
+
+                    // Outer ambient glow
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(pinColor.copy(alpha = if (isSelected) 0.55f else 0.32f), Color.Transparent),
+                            center = pt,
+                            radius = baseRadius * if (isSelected) 2.5f else 1.9f
+                        ),
+                        radius = baseRadius * if (isSelected) 2.5f else 1.9f,
+                        center = pt
+                    )
+
+                    // Solid glossy pin badge
+                    drawCircle(
+                        color = pinColor,
+                        radius = baseRadius,
+                        center = pt
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = if (isSelected) 0.92f else 0.45f),
+                        radius = baseRadius,
+                        center = pt,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = if (isSelected) 3.5f else 1.8f)
+                    )
+
+                    // Photo count inside pin
+                    val countText = if (cluster.photoCount >= 1000) "${cluster.photoCount / 1000}k" else "${cluster.photoCount}"
+                    pinLabelPaint.textSize = (baseRadius * 0.92f).coerceIn(20f, 30f)
+                    pinLabelPaint.color = if (isSelected) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                    drawContext.canvas.nativeCanvas.drawText(
+                        countText,
+                        pt.x,
+                        pt.y + pinLabelPaint.textSize * 0.34f,
+                        pinLabelPaint
+                    )
+                }
+            }
+
+            // Zoom controls in top-right (accessible 48.dp touch targets)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = GlassSurfaceDark,
+                    border = BorderStroke(1.dp, GlassBorderDark)
+                ) {
+                    IconButton(
+                        onClick = { zoom = (zoom * 1.4f).coerceAtMost(5f) },
+                        modifier = Modifier.testTag("map_zoom_in_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Zoom in photo map",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = GlassSurfaceDark,
+                    border = BorderStroke(1.dp, GlassBorderDark)
+                ) {
+                    IconButton(
+                        onClick = {
+                            val next = (zoom / 1.4f).coerceAtLeast(1f)
+                            zoom = next
+                            if (next <= 1.01f) panOffset = Offset.Zero
+                        },
+                        modifier = Modifier.testTag("map_zoom_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Remove,
+                            contentDescription = "Zoom out photo map",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            // Frosted Glass Callout Card at bottom of map
+            AnimatedVisibility(
+                visible = selectedCluster != null,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(12.dp)
+            ) {
+                selectedCluster?.let { cluster ->
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = GlassSurfaceDark,
+                        border = BorderStroke(1.dp, GlassBorderDark),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("map_callout_card")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(50.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                            ) {
+                                if (cluster.samplePhotoUri != null) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(Uri.parse(cluster.samplePhotoUri))
+                                            .size(160)
+                                            .bitmapConfig(Bitmap.Config.RGB_565)
+                                            .build(),
+                                        contentDescription = cluster.label,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = cluster.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${cluster.photoCount} photos · ${cluster.country}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = { onOpenPhotos(cluster) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.testTag("map_callout_view_photos_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PhotoLibrary,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Photos", style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (cluster.photoCount >= 2) {
+                                IconButton(
+                                    onClick = { onMakeTripVideo(cluster) },
+                                    modifier = Modifier.testTag("map_callout_trip_video_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Movie,
+                                        contentDescription = "Make trip slideshow video",
+                                        tint = CinemaGlowGold,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

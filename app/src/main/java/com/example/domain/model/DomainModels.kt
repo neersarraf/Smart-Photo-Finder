@@ -159,13 +159,22 @@ data class PhotoFilterCriteria(
 data class CleanupSummary(
     val duplicateCount: Int = 0,
     val duplicateBytes: Long = 0L,
+    val redundantDuplicateIds: List<Long> = emptyList(),
+    val redundantDuplicateBytes: Long = 0L,
     val largeCount: Int = 0,
     val largeBytes: Long = 0L,
     val screenshotCount: Int = 0,
-    val screenshotBytes: Long = 0L
+    val screenshotBytes: Long = 0L,
+    val oldScreenshotCount: Int = 0,
+    val oldScreenshotBytes: Long = 0L,
+    val whatsappCount: Int = 0,
+    val whatsappBytes: Long = 0L
 ) {
     val totalActionableItems: Int
         get() = duplicateCount + largeCount + screenshotCount
+
+    val totalReclaimableBytes: Long
+        get() = redundantDuplicateBytes + largeBytes + oldScreenshotBytes
 }
 
 data class AppSettings(
@@ -496,12 +505,94 @@ enum class SlideshowColorFilter(
     )
 }
 
+enum class SlideshowTextStyle(val label: String) {
+    MODERN_GLASS("Modern Glass"),
+    CINEMA_SERIF("Cinema Serif"),
+    BOLD_EDITORIAL("Bold Editorial"),
+    POLAROID_STRIP("Polaroid Strip")
+}
+
+enum class SlideshowVisualEffect(val label: String) {
+    NONE("Clean"),
+    SOFT_VIGNETTE("Cinema Vignette"),
+    FILM_GRAIN("35mm Grain"),
+    WARM_LIGHT_LEAK("Light Leak")
+}
+
+enum class SlideshowTemplate(
+    val label: String,
+    val accentHex: Long,
+    val colorFilter: SlideshowColorFilter,
+    val transition: SlideshowTransition,
+    val secondsPerSlide: Float,
+    val textStyle: SlideshowTextStyle,
+    val visualEffect: SlideshowVisualEffect
+) {
+    TRAVEL_VLOG(
+        label = "Travel Vlog",
+        accentHex = 0xFF39A2AE,
+        colorFilter = SlideshowColorFilter.CINEMA_TEAL,
+        transition = SlideshowTransition.KEN_BURNS,
+        secondsPerSlide = 2.5f,
+        textStyle = SlideshowTextStyle.BOLD_EDITORIAL,
+        visualEffect = SlideshowVisualEffect.SOFT_VIGNETTE
+    ),
+    WEDDING_GOLD(
+        label = "Wedding Gold",
+        accentHex = 0xFFE9B45A,
+        colorFilter = SlideshowColorFilter.WARM_GOLDEN,
+        transition = SlideshowTransition.CROSSFADE,
+        secondsPerSlide = 3.5f,
+        textStyle = SlideshowTextStyle.CINEMA_SERIF,
+        visualEffect = SlideshowVisualEffect.WARM_LIGHT_LEAK
+    ),
+    RETRO_FILM(
+        label = "Retro 35mm",
+        accentHex = 0xFFC49468,
+        colorFilter = SlideshowColorFilter.VINTAGE_FILM,
+        transition = SlideshowTransition.KEN_BURNS,
+        secondsPerSlide = 2.5f,
+        textStyle = SlideshowTextStyle.POLAROID_STRIP,
+        visualEffect = SlideshowVisualEffect.FILM_GRAIN
+    ),
+    BIRTHDAY_POP(
+        label = "Birthday Pop",
+        accentHex = 0xFF6BA4FF,
+        colorFilter = SlideshowColorFilter.CRISP_VIVID,
+        transition = SlideshowTransition.ZOOM_PULSE,
+        secondsPerSlide = 1.5f,
+        textStyle = SlideshowTextStyle.MODERN_GLASS,
+        visualEffect = SlideshowVisualEffect.NONE
+    ),
+    MINIMAL_EDITORIAL(
+        label = "Minimal",
+        accentHex = 0xFFB0B8C8,
+        colorFilter = SlideshowColorFilter.ORIGINAL,
+        transition = SlideshowTransition.SLIDE_LEFT,
+        secondsPerSlide = 2.5f,
+        textStyle = SlideshowTextStyle.MODERN_GLASS,
+        visualEffect = SlideshowVisualEffect.SOFT_VIGNETTE
+    ),
+    MOODY_NOIR(
+        label = "Moody Noir",
+        accentHex = 0xFF5A5E6B,
+        colorFilter = SlideshowColorFilter.NOIR_BW,
+        transition = SlideshowTransition.CROSSFADE,
+        secondsPerSlide = 3.5f,
+        textStyle = SlideshowTextStyle.CINEMA_SERIF,
+        visualEffect = SlideshowVisualEffect.FILM_GRAIN
+    )
+}
+
 data class SlideshowConfig(
     val title: String = "My Memories",
     val subtitle: String = "",
     val aspectRatio: SlideshowAspectRatio = SlideshowAspectRatio.PORTRAIT_9_16,
     val transition: SlideshowTransition = SlideshowTransition.KEN_BURNS,
     val colorFilter: SlideshowColorFilter = SlideshowColorFilter.ORIGINAL,
+    val textStyle: SlideshowTextStyle = SlideshowTextStyle.MODERN_GLASS,
+    val visualEffect: SlideshowVisualEffect = SlideshowVisualEffect.SOFT_VIGNETTE,
+    val activeTemplate: SlideshowTemplate? = null,
     val secondsPerSlide: Float = 2.5f,
     val showTitleCard: Boolean = true,
     val slideCaptions: Map<String, String> = emptyMap(),
@@ -526,4 +617,66 @@ sealed interface SlideshowExportState {
     ) : SlideshowExportState
     data class Error(val message: String) : SlideshowExportState
 }
+
+data class MapPhotoCluster(
+    val id: String,
+    val label: String,
+    val country: String,
+    val latitude: Double,
+    val longitude: Double,
+    val photoCount: Int,
+    val samplePhotoUri: String?,
+    val photoIds: List<Long>
+)
+
+enum class CollageLayout(val label: String, val slotCount: Int) {
+    SPLIT_VERTICAL("2 Vertical", 2),
+    SPLIT_HORIZONTAL("2 Stacked", 2),
+    HERO_THREE("3 Hero", 3),
+    GRID_FOUR("4 Grid", 4),
+    POLAROID_STRIP("Polaroid", 3),
+    BENTO_SIX("6 Bento", 6)
+}
+
+enum class CollageAspectRatio(val label: String, val width: Int, val height: Int) {
+    SQUARE_1_1("1:1 Square", 1440, 1440),
+    PORTRAIT_4_5("4:5 Post", 1440, 1800),
+    STORY_9_16("9:16 Story", 1080, 1920),
+    CINEMA_16_9("16:9 Wide", 1920, 1080)
+}
+
+enum class CollageBackground(
+    val label: String,
+    val startHex: Long,
+    val endHex: Long,
+    val isDark: Boolean
+) {
+    OBSIDIAN("Obsidian", 0xFF0A0C12, 0xFF181C28, true),
+    ALABASTER("Alabaster", 0xFFFDFDFF, 0xFFEFF1F7, false),
+    WARM_CREAM("Warm Cream", 0xFFFAF3E6, 0xFFF1E2C8, false),
+    SUNSET_GLOW("Sunset", 0xFF2B132C, 0xFF6B2D38, true),
+    SAPPHIRE_MIST("Sapphire", 0xFF0D1D3A, 0xFF1B3A63, true)
+}
+
+data class CollageConfig(
+    val layout: CollageLayout = CollageLayout.GRID_FOUR,
+    val aspectRatio: CollageAspectRatio = CollageAspectRatio.SQUARE_1_1,
+    val background: CollageBackground = CollageBackground.OBSIDIAN,
+    val colorFilter: SlideshowColorFilter = SlideshowColorFilter.ORIGINAL,
+    val spacingDp: Float = 10f,
+    val cornerRadiusDp: Float = 14f,
+    val caption: String = ""
+)
+
+sealed interface CollageExportState {
+    data object Idle : CollageExportState
+    data object Exporting : CollageExportState
+    data class Completed(
+        val contentUri: String,
+        val fileName: String,
+        val fileSizeBytes: Long
+    ) : CollageExportState
+    data class Error(val message: String) : CollageExportState
+}
+
 

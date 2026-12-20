@@ -35,6 +35,7 @@ import com.example.domain.model.PhotoFilterCriteria
 import com.example.data.ai.SimilarPhotoEngine
 import com.example.data.ai.SimilarSearchResult
 import com.example.domain.model.CleanupSummary
+import com.example.domain.model.MapPhotoCluster
 import com.example.domain.model.SavedSearchCriteriaPayload
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.TimelineMonthSummary
@@ -252,19 +253,59 @@ class SmartPhotoRepository(
         return decoded to byCluster
     }
 
+    private val oldScreenshotCutoffMillis: Long
+        get() = System.currentTimeMillis() - 30L * 24L * 3600L * 1000L
+
     val cleanupSummary: Flow<CleanupSummary> = combine(
-        combine(dao.observeDuplicatePhotoCount(), dao.observeDuplicateTotalBytes()) { c, b -> c to b },
+        combine(
+            dao.observeDuplicatePhotoCount(),
+            dao.observeDuplicateTotalBytes(),
+            dao.observeDuplicateCandidateRows()
+        ) { c, b, rows -> Triple(c, b, rows) },
         combine(dao.observeLargePhotoCount(), dao.observeLargePhotoBytes()) { c, b -> c to b },
-        combine(dao.observeScreenshotCount(), dao.observeScreenshotBytes()) { c, b -> c to b }
-    ) { dup, large, screen ->
+        combine(dao.observeScreenshotCount(), dao.observeScreenshotBytes()) { c, b -> c to b },
+        combine(
+            dao.observeOldScreenshotCount(oldScreenshotCutoffMillis),
+            dao.observeOldScreenshotBytes(oldScreenshotCutoffMillis)
+        ) { c, b -> c to b },
+        combine(dao.observeWhatsappPhotoCount(), dao.observeWhatsappPhotoBytes()) { c, b -> c to b }
+    ) { dupTriple, large, screen, oldScreen, whatsapp ->
+        val dupRows = dupTriple.third
+        val redundantIds = ArrayList<Long>()
+        var redundantBytes = 0L
+        if (dupRows.isNotEmpty()) {
+            val grouped = dupRows.groupBy { it.sizeHash }
+            for ((_, group) in grouped) {
+                if (group.size <= 1) continue
+                // Keep the highest-resolution (or newest) copy, mark remaining as safely redundant
+                val sorted = group.sortedWith(
+                    compareByDescending<com.example.data.local.DuplicatePhotoRow> { it.width.toLong() * it.height.toLong() }
+                        .thenByDescending { it.createdAt }
+                )
+                for (i in 1 until sorted.size) {
+                    redundantIds.add(sorted[i].id)
+                    redundantBytes += sorted[i].fileSizeBytes
+                }
+            }
+        }
         CleanupSummary(
-            duplicateCount = dup.first,
-            duplicateBytes = dup.second,
+            duplicateCount = dupTriple.first,
+            duplicateBytes = dupTriple.second,
+            redundantDuplicateIds = redundantIds,
+            redundantDuplicateBytes = redundantBytes,
             largeCount = large.first,
             largeBytes = large.second,
             screenshotCount = screen.first,
-            screenshotBytes = screen.second
+            screenshotBytes = screen.second,
+            oldScreenshotCount = oldScreen.first,
+            oldScreenshotBytes = oldScreen.second,
+            whatsappCount = whatsapp.first,
+            whatsappBytes = whatsapp.second
         )
+    }
+
+    suspend fun getWhatsappFolderNames(): List<String> = withContext(Dispatchers.IO) {
+        dao.getWhatsappFolderNames()
     }
 
     suspend fun ensureFtsBackfilledIfEmpty(): Boolean = withContext(Dispatchers.IO) {
@@ -1733,6 +1774,48 @@ class SmartPhotoRepository(
             dao.getPhotosByIds(chunk).forEach { fetched[it.id] = it }
         }
         ids.mapNotNull { fetched[it] }
+    }
+
+    suspend fun computeMapPhotoClusters(): List<MapPhotoCluster> = withContext(Dispatchers.Default) {
+        val pins = dao.getGeoTaggedPhotosForMap()
+        if (pins.isEmpty()) return@withContext emptyList()
+
+        // Cluster by named city when available, otherwise by ~25 km quantized lat/lng grid cell
+        val grouped = LinkedHashMap<String, MutableList<com.example.data.local.MapPhotoPinRow>>()
+        for (pin in pins) {
+            val cleanCity = pin.city?.trim().orEmpty()
+            val cleanCountry = pin.country?.trim().orEmpty()
+            val key = if (cleanCity.isNotEmpty()) {
+                "city:${cleanCity.lowercase(Locale.US)}|${cleanCountry.lowercase(Locale.US)}"
+            } else {
+                val latCell = kotlin.math.round(pin.latitude * 4.0) / 4.0
+                val lngCell = kotlin.math.round(pin.longitude * 4.0) / 4.0
+                "geo:$latCell,$lngCell"
+            }
+            grouped.getOrPut(key) { ArrayList() }.add(pin)
+        }
+
+        grouped.entries
+            .map { (key, rows) ->
+                val avgLat = rows.map { it.latitude }.average()
+                val avgLng = rows.map { it.longitude }.average()
+                val primary = rows.first()
+                val cityLabel = primary.city?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: String.format(Locale.US, "%.2f°, %.2f°", avgLat, avgLng)
+                val countryLabel = primary.country?.trim()?.takeIf { it.isNotEmpty() } ?: "GPS Pin"
+                MapPhotoCluster(
+                    id = key,
+                    label = cityLabel,
+                    country = countryLabel,
+                    latitude = avgLat,
+                    longitude = avgLng,
+                    photoCount = rows.size,
+                    samplePhotoUri = primary.contentUri,
+                    photoIds = rows.map { it.id }
+                )
+            }
+            .sortedByDescending { it.photoCount }
+            .take(80)
     }
 
     companion object {

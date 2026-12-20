@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -308,6 +309,7 @@ fun HomeSearchScreen(
     topSceneTags: List<String> = emptyList(),
     onRemovePhotosFromPerson: (List<Long>, Long) -> Unit = { _, _ -> },
     onOpenCleanupMode: (String) -> Unit = {},
+    onAutoSelectRedundantDuplicates: () -> Unit = {},
     lockedPhotoCount: Int = 0,
     hasVaultPin: Boolean = false,
     onOpenLockedVault: () -> Unit = {},
@@ -318,6 +320,7 @@ fun HomeSearchScreen(
     isExportingPdf: Boolean = false,
     onExportSelectedToPdf: (List<IndexedPhotoEntity>) -> Unit = {},
     onCreateSlideshowFromSelected: (List<IndexedPhotoEntity>) -> Unit = {},
+    onCreateCollageFromSelected: (List<IndexedPhotoEntity>) -> Unit = {},
     isScanningBestShots: Boolean = false,
     bestShotReport: BestShotScanReport? = null,
     onRunBestShotScan: () -> Unit = {},
@@ -428,8 +431,11 @@ fun HomeSearchScreen(
         StorageCleanupBottomSheet(
             summary = cleanupSummary,
             onReviewDuplicates = { onOpenCleanupMode("DUPLICATES") },
+            onAutoSelectRedundantDuplicates = onAutoSelectRedundantDuplicates,
             onReviewLargeFiles = { onOpenCleanupMode("LARGE") },
             onReviewScreenshots = { onOpenCleanupMode("SCREENSHOTS") },
+            onReviewOldScreenshots = { onOpenCleanupMode("OLD_SCREENSHOTS") },
+            onReviewWhatsappMedia = { onOpenCleanupMode("WHATSAPP") },
             onOpenBestShotCleaner = {
                 showBestShotCleaner = true
                 onRunBestShotScan()
@@ -608,6 +614,19 @@ fun HomeSearchScreen(
                             modifier = Modifier.testTag("batch_find_similar_button")
                         ) {
                             Icon(Icons.Filled.FilterNone, contentDescription = "Find similar photos")
+                        }
+                    }
+                    if (selectedIds.size >= 2) {
+                        IconButton(
+                            onClick = {
+                                val selectedList = photos.filter { it.id in selectedIds }
+                                if (selectedList.size >= 2) {
+                                    onCreateCollageFromSelected(selectedList)
+                                }
+                            },
+                            modifier = Modifier.testTag("batch_make_collage_button")
+                        ) {
+                            Icon(Icons.Filled.GridView, contentDescription = "Create HD collage from selected photos")
                         }
                     }
                     IconButton(

@@ -26,6 +26,7 @@ import com.example.data.update.GitHubUpdateChecker
 import com.example.data.update.InAppApkUpdater
 import com.example.data.indexing.MediaStoreAutoObserver
 import com.example.data.export.AudioBeatAndTrimProcessor
+import com.example.data.export.CollageBitmapRenderer
 import com.example.data.export.OnlineAudioSearchService
 import com.example.data.export.SlideshowVideoExporter
 import com.example.domain.model.AppSettings
@@ -33,11 +34,15 @@ import com.example.domain.model.AudioAnalysisResult
 import com.example.domain.model.AutoAlbum
 import com.example.domain.model.AutoAlbumType
 import com.example.domain.model.CleanupSummary
+import com.example.domain.model.CollageConfig
+import com.example.domain.model.CollageExportState
+import com.example.domain.model.CollageLayout
 import com.example.domain.model.DeviceContact
 import com.example.domain.model.FaceFilterMode
 import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.IndexingProgress
 import com.example.domain.model.LocationFilterMode
+import com.example.domain.model.MapPhotoCluster
 import com.example.domain.model.OnThisDayMemory
 import com.example.domain.model.OnlineAudioTrack
 import com.example.domain.model.PeopleHighlightReel
@@ -1017,20 +1022,59 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openCleanupFilter(mode: String) {
-        _filterCriteria.value = when (mode) {
-            "DUPLICATES" -> PhotoFilterCriteria(
-                onlyExactDuplicates = true,
-                sortBy = PhotoSortOption.SIZE_DESC
-            )
-            "LARGE" -> PhotoFilterCriteria(
-                minSizeBytes = 5L * 1024L * 1024L,
-                sortBy = PhotoSortOption.SIZE_DESC
-            )
-            "SCREENSHOTS" -> PhotoFilterCriteria(
-                categories = setOf(PhotoCategory.SCREENSHOT),
-                sortBy = PhotoSortOption.DATE_DESC
-            )
-            else -> PhotoFilterCriteria()
+        when (mode) {
+            "DUPLICATES" -> {
+                _filterCriteria.value = PhotoFilterCriteria(
+                    onlyExactDuplicates = true,
+                    sortBy = PhotoSortOption.SIZE_DESC
+                )
+            }
+            "LARGE" -> {
+                _filterCriteria.value = PhotoFilterCriteria(
+                    minSizeBytes = 5L * 1024L * 1024L,
+                    sortBy = PhotoSortOption.SIZE_DESC
+                )
+            }
+            "SCREENSHOTS" -> {
+                _filterCriteria.value = PhotoFilterCriteria(
+                    categories = setOf(PhotoCategory.SCREENSHOT),
+                    sortBy = PhotoSortOption.DATE_DESC
+                )
+            }
+            "OLD_SCREENSHOTS" -> {
+                val cutoff = System.currentTimeMillis() - 30L * 24L * 3600L * 1000L
+                _filterCriteria.value = PhotoFilterCriteria(
+                    categories = setOf(PhotoCategory.SCREENSHOT),
+                    dateToMillis = cutoff,
+                    sortBy = PhotoSortOption.DATE_ASC
+                )
+            }
+            "WHATSAPP" -> {
+                viewModelScope.launch {
+                    val waFolders = repository.getWhatsappFolderNames().toSet()
+                    if (waFolders.isNotEmpty()) {
+                        _filterCriteria.value = PhotoFilterCriteria(
+                            folders = waFolders,
+                            sortBy = PhotoSortOption.SIZE_DESC
+                        )
+                    } else {
+                        showMessage("No WhatsApp media folders indexed yet")
+                    }
+                }
+            }
+            else -> _filterCriteria.value = PhotoFilterCriteria()
+        }
+    }
+
+    fun selectRedundantDuplicatesForCleanup() {
+        val redundant = cleanupSummary.value.redundantDuplicateIds
+        _filterCriteria.value = PhotoFilterCriteria(
+            onlyExactDuplicates = true,
+            sortBy = PhotoSortOption.SIZE_DESC
+        )
+        if (redundant.isNotEmpty()) {
+            _selectedPhotoIds.value = redundant.toSet()
+            showMessage("Selected ${redundant.size} redundant copies · Highest-res originals kept safe")
         }
     }
 
@@ -2421,6 +2465,137 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun resetSlideshowExportState() {
         _slideshowExportState.value = SlideshowExportState.Idle
+    }
+
+    // ─── Interactive Offline Photo Map ───
+    private val _mapPhotoClusters = MutableStateFlow<List<MapPhotoCluster>>(emptyList())
+    val mapPhotoClusters: StateFlow<List<MapPhotoCluster>> = _mapPhotoClusters.asStateFlow()
+
+    fun refreshMapPhotoClusters() {
+        viewModelScope.launch {
+            _mapPhotoClusters.value = repository.computeMapPhotoClusters()
+        }
+    }
+
+    fun openMapClusterInGallery(cluster: MapPhotoCluster) {
+        clearActivePersonSearchState()
+        _selectedTimelineYear.value = null
+        _selectedTimelineMonth.value = null
+        resetGalleryWindow()
+        _filterCriteria.value = PhotoFilterCriteria(
+            visualMatchedPhotoIds = cluster.photoIds,
+            visualMatchLabel = "${cluster.label} · ${cluster.country}",
+            sortBy = PhotoSortOption.DATE_DESC
+        )
+    }
+
+    fun prepareSlideshowFromMapCluster(cluster: MapPhotoCluster, onReady: () -> Unit = {}) {
+        viewModelScope.launch {
+            val photos = repository.getPhotosByIdsPreservingOrder(cluster.photoIds.take(24))
+            val uris = photos.map { it.contentUri }
+            if (uris.isEmpty()) {
+                showMessage("No photos available for this location")
+                return@launch
+            }
+            _slideshowPhotoUris.value = uris
+            _slideshowConfig.value = SlideshowConfig(
+                title = "${cluster.label} Trip",
+                subtitle = "${cluster.country} · ${uris.size} moments"
+            )
+            _audioAnalysis.value = null
+            _slideshowExportState.value = SlideshowExportState.Idle
+            if (_onlineAudioResults.value.isEmpty()) {
+                searchOnlineAudio("travel acoustic instrumental")
+            }
+            onReady()
+        }
+    }
+
+    // ─── HD Collage Maker Studio ───
+    private val _collagePhotoUris = MutableStateFlow<List<String>>(emptyList())
+    val collagePhotoUris: StateFlow<List<String>> = _collagePhotoUris.asStateFlow()
+
+    private val _collageConfig = MutableStateFlow(CollageConfig())
+    val collageConfig: StateFlow<CollageConfig> = _collageConfig.asStateFlow()
+
+    private val _collageExportState = MutableStateFlow<CollageExportState>(CollageExportState.Idle)
+    val collageExportState: StateFlow<CollageExportState> = _collageExportState.asStateFlow()
+
+    private fun defaultLayoutForCount(count: Int): CollageLayout = when {
+        count <= 2 -> CollageLayout.SPLIT_VERTICAL
+        count == 3 -> CollageLayout.HERO_THREE
+        count <= 5 -> CollageLayout.GRID_FOUR
+        else -> CollageLayout.BENTO_SIX
+    }
+
+    fun prepareCollageFromPhotos(photos: List<IndexedPhotoEntity>) {
+        val uris = photos.take(6).map { it.contentUri }
+        _collagePhotoUris.value = uris
+        _collageConfig.value = CollageConfig(layout = defaultLayoutForCount(uris.size))
+        _collageExportState.value = CollageExportState.Idle
+    }
+
+    fun prepareCollageFromUris(uris: List<Uri>) {
+        val strings = uris.take(6).map { it.toString() }
+        _collagePhotoUris.value = strings
+        _collageConfig.value = CollageConfig(layout = defaultLayoutForCount(strings.size))
+        _collageExportState.value = CollageExportState.Idle
+    }
+
+    fun replaceCollagePhotoUris(uris: List<String>) {
+        val clipped = uris.take(6)
+        _collagePhotoUris.value = clipped
+        _collageConfig.update { it.copy(layout = defaultLayoutForCount(clipped.size)) }
+        _collageExportState.value = CollageExportState.Idle
+    }
+
+    fun swapCollagePhotos(slotA: Int, slotB: Int) {
+        _collagePhotoUris.update { cur ->
+            if (cur.isEmpty()) return@update cur
+            val idxA = slotA % cur.size
+            val idxB = slotB % cur.size
+            if (idxA == idxB) return@update cur
+            cur.toMutableList().apply {
+                val tmp = this[idxA]
+                this[idxA] = this[idxB]
+                this[idxB] = tmp
+            }
+        }
+        _collageExportState.value = CollageExportState.Idle
+    }
+
+    fun updateCollageConfig(config: CollageConfig) {
+        _collageConfig.value = config
+        if (_collageExportState.value is CollageExportState.Completed) {
+            _collageExportState.value = CollageExportState.Idle
+        }
+    }
+
+    fun resetCollageExportState() {
+        _collageExportState.value = CollageExportState.Idle
+    }
+
+    fun exportCollageImage() {
+        val uris = _collagePhotoUris.value
+        if (uris.size < 2) {
+            showMessage("Select at least 2 photos to export a collage")
+            return
+        }
+        if (_collageExportState.value is CollageExportState.Exporting) return
+        viewModelScope.launch {
+            _collageExportState.value = CollageExportState.Exporting
+            val result = CollageBitmapRenderer.renderAndSaveCollage(
+                context = getApplication(),
+                photoUris = uris,
+                config = _collageConfig.value
+            )
+            _collageExportState.value = result
+            when (result) {
+                is CollageExportState.Completed -> showMessage("HD Collage saved to Pictures/SmartPhoto Collages")
+                is CollageExportState.Error -> showMessage(result.message)
+                else -> Unit
+            }
+        }
     }
 
     fun showMessage(msg: String) {

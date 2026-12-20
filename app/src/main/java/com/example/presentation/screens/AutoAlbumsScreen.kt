@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Celebration
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.FlightTakeoff
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MoreVert
@@ -110,6 +111,7 @@ fun AutoAlbumsScreen(
     onWatchOnThisDayReel: (OnThisDayMemory) -> Unit,
     onWatchPersonReel: (PeopleHighlightReel) -> Unit,
     onCreateCustomSlideshow: (List<Uri>) -> Unit,
+    onCreateCollage: (List<Uri>) -> Unit = {},
     onStartGalleryScan: () -> Unit
 ) {
     var selectedTypeFilter by remember { mutableStateOf<AutoAlbumType?>(null) }
@@ -129,6 +131,14 @@ fun AutoAlbumsScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             onCreateCustomSlideshow(uris)
+        }
+    }
+
+    val collagePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6)
+    ) { uris ->
+        if (uris.size >= 2) {
+            onCreateCollage(uris)
         }
     }
 
@@ -184,6 +194,21 @@ fun AutoAlbumsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = {
+                    collagePhotoPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("create_collage_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.GridView,
+                    contentDescription = "Create HD photo collage"
                 )
             }
             FilledTonalButton(

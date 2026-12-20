@@ -128,12 +128,26 @@ enum class CropAspectRatio(val label: String, val ratio: Float?) {
     STORY_9_16("9:16", 9f / 16f)
 }
 
+enum class PhotoFrameStyle(val label: String) {
+    NONE("No Frame"),
+    WHITE_MAT("Gallery White"),
+    CINEMA_DARK("Cinema Dark"),
+    POLAROID_INSTANT("Polaroid")
+}
+
+enum class StampPosition(val label: String) {
+    BOTTOM_LEFT("Left"),
+    BOTTOM_CENTER("Center"),
+    BOTTOM_RIGHT("Right")
+}
+
 enum class StudioToolTab(val label: String) {
     REMASTER("Enhance"),
     PORTRAIT("Portrait"),
     STYLES("Styles"),
     ADJUST("Adjust"),
-    CROP("Crop")
+    CROP("Crop"),
+    FRAMES("Frame")
 }
 
 enum class AdjustGroup(val label: String) {
@@ -201,7 +215,15 @@ data class PhotoEditState(
     val straightenDegrees: Float = 0f,
     val flipHorizontal: Boolean = false,
     val flipVertical: Boolean = false,
-    val cropAspect: CropAspectRatio = CropAspectRatio.ORIGINAL
+    val cropAspect: CropAspectRatio = CropAspectRatio.ORIGINAL,
+
+    // Gallery Frames & EXIF Date / Watermark Stamp
+    val frameStyle: PhotoFrameStyle = PhotoFrameStyle.NONE,
+    val showDateStamp: Boolean = false,
+    val dateStampText: String = "",
+    val customWatermark: String = "",
+    val stampPosition: StampPosition = StampPosition.BOTTOM_RIGHT,
+    val stampWarmAmber: Boolean = true
 ) {
     val fStopLabel: String
         get() = if (apertureFStop >= 10f) {
@@ -216,6 +238,11 @@ data class PhotoEditState(
             flipHorizontal ||
             flipVertical ||
             cropAspect != CropAspectRatio.ORIGINAL
+
+    fun hasFrameOrStamp(): Boolean =
+        frameStyle != PhotoFrameStyle.NONE ||
+            (showDateStamp && dateStampText.isNotBlank()) ||
+            customWatermark.isNotBlank()
 
     fun isModified(): Boolean {
         return remasterEnabled ||
@@ -234,7 +261,8 @@ data class PhotoEditState(
             clarity > 0.01f ||
             sharpness > 0.01f ||
             vignette > 0.01f ||
-            hasGeometryEdits()
+            hasGeometryEdits() ||
+            hasFrameOrStamp()
     }
 
     fun valueOf(param: AdjustParam): Float = when (param) {
