@@ -53,6 +53,21 @@ object BitmapSafeDecoder {
         return decodeDownscaled(context, uri, maxDimension)
     }
 
+    /**
+     * Full-frame, EXIF-rotated bitmap decoder specifically for ML Kit face detection & MobileFaceNet.
+     * Deliberately bypasses `MediaStore.loadThumbnail` because OEM MediaStore implementations often
+     * return tiny 160x120 EXIF thumbnails or center-crop to 1:1 square — chopping off people on the
+     * edges of wide/tall photos and destroying small group faces before neural embedding extraction.
+     */
+    fun decodeForFaceRecognition(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 960
+    ): Bitmap? {
+        return decodeDownscaled(context, uri, maxDimension)
+            ?: decodeFastThumbnail(context, uri, maxDimension)
+    }
+
     fun decodeDownscaled(
         context: Context,
         uri: Uri,
@@ -219,7 +234,7 @@ object BitmapSafeDecoder {
         }
 
         val uri = runCatching { Uri.parse(photoUriString) }.getOrNull() ?: return null
-        val decoded = decodeFastThumbnail(context, uri, maxDimension = 384) ?: return null
+        val decoded = decodeForFaceRecognition(context, uri, maxDimension = 640) ?: return null
         return try {
             val savedPath = saveCroppedFaceThumbnail(
                 context = context,

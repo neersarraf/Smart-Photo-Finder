@@ -128,6 +128,19 @@ class SmartPhotoRepository(
 
     val settingsFlow: Flow<AppSettings> = preferences.settingsFlow
     val indexingProgress: StateFlow<IndexingProgress> = indexer.progress
+    val dismissedMergePairsFlow: Flow<Set<String>> = preferences.dismissedMergePairsFlow
+    val skippedFacePairsFlow: Flow<Set<String>> = preferences.skippedFacePairsFlow
+
+    suspend fun addDismissedMergePair(pairKey: String) = preferences.addDismissedMergePair(pairKey)
+    suspend fun addSkippedFacePair(pairKey: String) = preferences.addSkippedFacePair(pairKey)
+    suspend fun clearSkippedFacePairs() = preferences.clearSkippedFacePairs()
+
+    fun startDeepFaceRescanOnly() {
+        invalidateFaceEmbeddingCache()
+        indexer.startDeepFaceRescanOnly(useForegroundService = true)
+    }
+
+    fun getFaceEngineDiagnostics(): String = faceRecognition.getEngineDiagnostics()
     val totalPhotoCount: Flow<Int> = dao.observeTotalPhotoCount()
     val indexedPhotoCount: Flow<Int> = dao.observeIndexedPhotoCount()
     val faceIndexedPhotoCount: Flow<Int> = dao.observeFaceIndexedPhotoCount()
@@ -516,7 +529,7 @@ class SmartPhotoRepository(
 
         val uri = runCatching { Uri.parse(photo.contentUri) }.getOrNull() ?: return@withContext
         val bitmap = withContext(Dispatchers.IO) {
-            BitmapSafeDecoder.decodeFastThumbnail(context, uri, maxDimension = 640)
+            BitmapSafeDecoder.decodeForFaceRecognition(context, uri, maxDimension = 960)
         } ?: return@withContext
 
         try {
@@ -525,10 +538,15 @@ class SmartPhotoRepository(
             var detectedNow = emptyList<com.example.data.ai.DetectedFaceEmbedding>()
 
             if (!photo.faceIndexed) {
-                detectedNow = faceRecognition.detectAndEmbed(bitmap, minFacePixels = 20)
+                detectedNow = faceRecognition.detectAndEmbed(
+                    bitmap = bitmap,
+                    minFacePixels = 16,
+                    retryLowLightBoost = true
+                )
                 finalFaceCount = detectedNow.size
                 if (detectedNow.isNotEmpty()) {
-                    val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.48f, 0.82f)
+                    val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.38f, 0.76f)
+                    val hardCentroidFloor = (threshold - 0.075f).coerceAtLeast(0.36f)
                     val clusters = dao.getAllFaceClusters()
                     val allFaces = dao.getAllFaces()
                     val facesByCluster = allFaces.groupBy { it.clusterId }
@@ -542,9 +560,9 @@ class SmartPhotoRepository(
                             if (c.id in usedClusterIds) continue
                             val centroid = FaceRecognitionService.fromByteArray(c.centroidBlob)
                             val cSim = FaceRecognitionService.cosineSimilarity(face.embedding, centroid)
-                            if (cSim < (threshold - 0.055f).coerceAtLeast(0.45f)) continue
+                            if (cSim < hardCentroidFloor) continue
                             var maxSim = cSim
-                            val cFaces = facesByCluster[c.id].orEmpty().take(6)
+                            val cFaces = facesByCluster[c.id].orEmpty().take(10)
                             for (cf in cFaces) {
                                 val s = FaceRecognitionService.cosineSimilarity(
                                     face.embedding,
@@ -650,12 +668,16 @@ class SmartPhotoRepository(
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return 0
         dao.renameCluster(clusterId, trimmed)
-        return autoMergeHighConfidenceMatches(targetClusterId = clusterId)
+        val recalled = expandAndRecallClusterPhotos(clusterId = clusterId, markPulledAsConfirmed = false)
+        val merged = autoMergeHighConfidenceMatches(targetClusterId = clusterId)
+        return recalled + merged
     }
 
     suspend fun linkClusterToContact(clusterId: Long, contact: DeviceContact): Int {
         dao.linkClusterToContact(clusterId, contact.id, contact.name)
-        return autoMergeHighConfidenceMatches(targetClusterId = clusterId)
+        val recalled = expandAndRecallClusterPhotos(clusterId = clusterId, markPulledAsConfirmed = false)
+        val merged = autoMergeHighConfidenceMatches(targetClusterId = clusterId)
+        return recalled + merged
     }
 
     suspend fun setClusterPinned(clusterId: Long, pinned: Boolean) {
@@ -670,44 +692,27 @@ class SmartPhotoRepository(
         if (sourceClusterId == targetClusterId) return
         val source = dao.getClusterById(sourceClusterId) ?: return
         val target = dao.getClusterById(targetClusterId) ?: return
-        val mergedCentroid = FaceRecognitionService.blendCentroid(
-            existing = FaceRecognitionService.fromByteArray(target.centroidBlob),
-            incoming = FaceRecognitionService.fromByteArray(source.centroidBlob),
-            existingWeight = target.photoCount
-        )
-        dao.reassignFacesToCluster(sourceClusterId, targetClusterId)
+        // Permanently mark all merged faces as user-confirmed so the AI remembers this person's look
+        dao.reassignAndConfirmFacesToCluster(sourceClusterId, targetClusterId)
         dao.updateCluster(
             target.copy(
-                centroidBlob = FaceRecognitionService.toByteArray(mergedCentroid),
-                photoCount = target.photoCount + source.photoCount,
                 isPinned = target.isPinned || source.isPinned,
                 isHidden = false
             )
         )
         dao.deleteClusterById(sourceClusterId)
-        dao.refreshAllClusterCounts()
-        invalidateFaceEmbeddingCache()
-    }
-
-    suspend fun reassignFaceToCluster(faceId: Long, targetClusterId: Long) {
-        val face = dao.getFaceById(faceId) ?: return
-        if (face.clusterId == targetClusterId) return
-        val target = dao.getClusterById(targetClusterId) ?: return
-        val blended = FaceRecognitionService.blendCentroid(
-            existing = FaceRecognitionService.fromByteArray(target.centroidBlob),
-            incoming = FaceRecognitionService.fromByteArray(face.embeddingBlob),
-            existingWeight = target.photoCount
-        )
-        dao.reassignSingleFace(faceId, targetClusterId)
-        dao.updateCluster(
-            target.copy(
-                centroidBlob = FaceRecognitionService.toByteArray(blended),
-                isHidden = false
-            )
-        )
+        recomputeClusterCentroid(targetClusterId)
         dao.refreshAllClusterCounts()
         dao.pruneEmptyClusters()
         invalidateFaceEmbeddingCache()
+        // Auto-absorb any remaining unnamed faces matching the newly merged & confirmed look
+        expandAndRecallClusterPhotos(clusterId = targetClusterId, markPulledAsConfirmed = true)
+    }
+
+    suspend fun reassignFaceToCluster(faceId: Long, targetClusterId: Long) {
+        // Delegate to confirmFaceMatch so manually moving a face permanently teaches the AI
+        // and cascades to all matching photos of that same person without asking again!
+        confirmFaceMatch(faceId, targetClusterId)
     }
 
     suspend fun splitFaceToNewCluster(faceId: Long, photoUri: String, newName: String) {
@@ -939,17 +944,27 @@ class SmartPhotoRepository(
     }
 
     /**
-     * Computes ONLY rare, genuinely uncertain edge-case face matches (e.g. heavy sunglasses,
-     * tough lighting, extreme angles in the narrow [threshold - 0.09, threshold) band).
-     * Clear matches (>= threshold) are handled automatically and NEVER spammed for confirmation.
+     * Intelligent Anti-Repeat Borderline Review Engine:
+     * 1) SILENT AUTO-LEARN PASS: Before asking the user ANYTHING, checks every unnamed face against
+     *    ALL faces the user has ALREADY confirmed for each named person (up to 32 distinct confirmed
+     *    anchors!). Any unnamed face resembling an already-confirmed look (`sim >= threshold - 0.06`
+     *    with safe centroid support) is SILENTLY auto-assigned & confirmed — NEVER asked again!
+     * 2) NEGATIVE REJECTION MEMORY: Any face resembling a face the user previously tapped "No" on
+     *    for that person (`sim >= 0.48`) is permanently suppressed and NEVER asked again!
+     * 3) STRICT ANTI-SPAM DEDUPLICATION: Only surfaces genuinely new, unseen edge-case looks
+     *    (max 1 representative per unnamed cluster, max 2 distinct looks per person, similarity dedup
+     *    at 0.46) so the user is NEVER asked repeatedly about the same face!
      */
     suspend fun computeBorderlineMatchCandidates(
         targetClusterId: Long? = null,
-        maxCandidates: Int = 12
+        maxCandidates: Int = 10
     ): List<FaceMatchCandidate> = withContext(Dispatchers.Default) {
-        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.48f, 0.82f)
-        val minBorderline = (threshold - 0.08f).coerceIn(0.44f, 0.60f)
+        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.38f, 0.76f)
+        val minBorderline = (threshold - 0.075f).coerceIn(0.36f, 0.56f)
         val maxBorderlineExclusive = threshold
+        val confirmedAutoLearnFloor = (threshold - 0.06f).coerceAtLeast(0.41f)
+        val confirmedCentroidSupportFloor = (threshold - 0.12f).coerceAtLeast(0.34f)
+        val rejectedLookalikeFloor = 0.48f
 
         val allClusters = dao.getAllFaceClusters().filter { !it.isHidden && it.photoCount > 0 }
         if (allClusters.isEmpty()) return@withContext emptyList()
@@ -965,29 +980,61 @@ class SmartPhotoRepository(
         val allFaces = dao.getAllFacesWithPhotoMeta()
         if (allFaces.isEmpty()) return@withContext emptyList()
 
-        val facesByCluster = allFaces.groupBy { it.clusterId }
+        val faceVecById = HashMap<Long, FloatArray>(allFaces.size * 2)
+        val facesByCluster = HashMap<Long?, MutableList<com.example.data.local.FaceWithPhotoMetaRow>>()
         val photosByCluster = HashMap<Long, HashSet<Long>>(allClusters.size * 2)
         for (f in allFaces) {
+            faceVecById[f.faceId] = FaceRecognitionService.fromByteArray(f.embeddingBlob)
+            facesByCluster.getOrPut(f.clusterId) { mutableListOf() }.add(f)
             val cid = f.clusterId ?: continue
             photosByCluster.getOrPut(cid) { HashSet() }.add(f.photoId)
         }
-        val rejectedPairs = dao.getAllFaceRejections()
-            .map { "${it.faceId}_${it.clusterId}" }
-            .toHashSet()
 
-        val targetPrototypes = namedTargets.associate { cluster ->
-            val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
-            val anchors = mutableListOf(centroid)
-            val clusterFaces = facesByCluster[cluster.id].orEmpty()
-                .sortedByDescending { if (it.userConfirmed) 2 else 1 }
-            for (f in clusterFaces) {
-                if (anchors.size >= 6) break
-                val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
-                if (f.userConfirmed || anchors.none { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f }) {
-                    anchors.add(vec)
+        val allRejections = dao.getAllFaceRejections()
+        val rejectedPairs = HashSet<String>(allRejections.size * 2)
+        val rejectedVectorsByCluster = HashMap<Long, MutableList<FloatArray>>()
+        for (r in allRejections) {
+            rejectedPairs.add("${r.faceId}_${r.clusterId}")
+            val vec = faceVecById[r.faceId]
+            if (vec != null && !FaceRecognitionService.isLegacyFallbackEmbedding(vec)) {
+                val list = rejectedVectorsByCluster.getOrPut(r.clusterId) { ArrayList() }
+                if (list.size < 40 && list.none { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.88f }) {
+                    list.add(vec)
                 }
             }
-            cluster.id to anchors
+        }
+        val skippedPairs = preferences.skippedFacePairsFlow.first()
+
+        // Build full confirmed-anchor memory (up to 32 distinct user-recognized looks!) + regular prototypes
+        val confirmedAnchorsByTarget = HashMap<Long, List<FloatArray>>(namedTargets.size * 2)
+        val regularPrototypesByTarget = HashMap<Long, List<FloatArray>>(namedTargets.size * 2)
+        for (cluster in namedTargets) {
+            val centroid = FaceRecognitionService.fromByteArray(cluster.centroidBlob)
+            val cFaces = facesByCluster[cluster.id].orEmpty()
+            val confirmedList = ArrayList<FloatArray>(16)
+            for (f in cFaces) {
+                if (!f.userConfirmed) continue
+                if (confirmedList.size >= 32) break
+                val vec = faceVecById[f.faceId] ?: continue
+                if (confirmedList.none { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.90f }) {
+                    confirmedList.add(vec)
+                }
+            }
+            confirmedAnchorsByTarget[cluster.id] = confirmedList
+
+            val regularList = ArrayList<FloatArray>(12).apply { add(centroid) }
+            val sortedFaces = cFaces.sortedWith(
+                compareByDescending<com.example.data.local.FaceWithPhotoMetaRow> { it.userConfirmed }
+                    .thenBy { kotlin.math.abs(it.headYaw) }
+            )
+            for (f in sortedFaces) {
+                if (regularList.size >= 12) break
+                val vec = faceVecById[f.faceId] ?: continue
+                if (regularList.none { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.86f }) {
+                    regularList.add(vec)
+                }
+            }
+            regularPrototypesByTarget[cluster.id] = regularList
         }
 
         val candidatePool = allFaces.filter { face ->
@@ -996,24 +1043,94 @@ class SmartPhotoRepository(
             !ownerIsNamed
         }
 
-        val matches = mutableListOf<FaceMatchCandidate>()
+        // PASS A: Silently auto-assign any face matching an already-confirmed look (zero user annoyance!)
+        val autoLearnedByTarget = HashMap<Long, MutableList<Long>>()
+        val affectedOldClusterIds = HashSet<Long>()
+        val silentlyAbsorbedFaceIds = HashSet<Long>()
+
         for (face in candidatePool) {
-            val faceVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
-            var bestTarget: FaceClusterEntity? = null
-            var bestSim = -1f
+            val faceVec = faceVecById[face.faceId] ?: continue
+            var bestAutoTargetId: Long? = null
+            var bestAutoSim = -1f
 
             for (target in namedTargets) {
                 if (face.clusterId == target.id) continue
                 if ("${face.faceId}_${target.id}" in rejectedPairs) continue
                 if (face.photoId in photosByCluster[target.id].orEmpty()) continue
 
-                val prototypes = targetPrototypes[target.id] ?: continue
-                val centroidSim = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[0])
+                val confirmedAnchors = confirmedAnchorsByTarget[target.id].orEmpty()
+                if (confirmedAnchors.isEmpty()) continue
+
+                val rejectedVecs = rejectedVectorsByCluster[target.id].orEmpty()
+                if (rejectedVecs.any { FaceRecognitionService.dotProductNormalized(faceVec, it) >= rejectedLookalikeFloor }) {
+                    continue
+                }
+
+                val regularProtos = regularPrototypesByTarget[target.id] ?: continue
+                val centroidSim = FaceRecognitionService.dotProductNormalized(faceVec, regularProtos[0])
+                if (centroidSim < confirmedCentroidSupportFloor) continue
+
+                var maxConfSim = -1f
+                for (anchor in confirmedAnchors) {
+                    val s = FaceRecognitionService.dotProductNormalized(faceVec, anchor)
+                    if (s > maxConfSim) maxConfSim = s
+                }
+                if (maxConfSim >= confirmedAutoLearnFloor && maxConfSim > bestAutoSim) {
+                    bestAutoSim = maxConfSim
+                    bestAutoTargetId = target.id
+                }
+            }
+
+            if (bestAutoTargetId != null) {
+                autoLearnedByTarget.getOrPut(bestAutoTargetId) { mutableListOf() }.add(face.faceId)
+                photosByCluster.getOrPut(bestAutoTargetId) { HashSet() }.add(face.photoId)
+                silentlyAbsorbedFaceIds.add(face.faceId)
+                face.clusterId?.let { affectedOldClusterIds.add(it) }
+            }
+        }
+
+        if (autoLearnedByTarget.isNotEmpty()) {
+            for ((targetId, faceIds) in autoLearnedByTarget) {
+                faceIds.chunked(400).forEach { chunk ->
+                    dao.bulkAssignAndConfirmFaces(chunk, targetId)
+                }
+                recomputeClusterCentroid(targetId)
+            }
+            for (oldCid in affectedOldClusterIds) {
+                recomputeClusterCentroid(oldCid)
+            }
+            dao.refreshAllClusterCounts()
+            dao.pruneEmptyClusters()
+            invalidateFaceEmbeddingCache()
+        }
+
+        // PASS B: Collect ONLY genuinely new, never-seen-before borderline faces
+        val matches = mutableListOf<FaceMatchCandidate>()
+        for (face in candidatePool) {
+            if (face.faceId in silentlyAbsorbedFaceIds) continue
+            val faceVec = faceVecById[face.faceId] ?: continue
+            var bestTarget: FaceClusterEntity? = null
+            var bestSim = -1f
+
+            for (target in namedTargets) {
+                if (face.clusterId == target.id) continue
+                val pairKey = "${face.faceId}_${target.id}"
+                if (pairKey in rejectedPairs || pairKey in skippedPairs) continue
+                if (face.photoId in photosByCluster[target.id].orEmpty()) continue
+
+                // Never ask again for any face resembling a previously rejected face for this person
+                val rejectedVecs = rejectedVectorsByCluster[target.id].orEmpty()
+                if (rejectedVecs.any { FaceRecognitionService.dotProductNormalized(faceVec, it) >= rejectedLookalikeFloor }) {
+                    continue
+                }
+
+                val prototypes = regularPrototypesByTarget[target.id] ?: continue
+                val centroidSim = FaceRecognitionService.dotProductNormalized(faceVec, prototypes[0])
                 if (centroidSim < minBorderline - 0.03f) continue
 
                 var maxProtoSim = centroidSim
                 for (idx in 1 until prototypes.size) {
-                    val s = FaceRecognitionService.cosineSimilarity(faceVec, prototypes[idx])
+                    val s = FaceRecognitionService.dotProductNormalized(faceVec, prototypes[idx])
                     if (s > maxProtoSim) maxProtoSim = s
                 }
                 if (maxProtoSim >= minBorderline && maxProtoSim < maxBorderlineExclusive && maxProtoSim > bestSim) {
@@ -1041,26 +1158,27 @@ class SmartPhotoRepository(
             }
         }
 
-        // Diversity-deduplicated cap per person: if multiple borderline faces look nearly identical
-        // (sim >= 0.66 to an already-queued candidate for the same person), show ONLY 1 representative.
-        // Confirming (or rejecting) that 1 photo automatically cascades to all its similar siblings!
-        val selectedByPerson = HashMap<Long, MutableList<FloatArray>>()
-        val candidateVecMap = HashMap<Long, FloatArray>(matches.size)
-        for (face in candidatePool) {
-            if (matches.any { it.faceId == face.faceId }) {
-                candidateVecMap[face.faceId] = FaceRecognitionService.fromByteArray(face.embeddingBlob)
-            }
-        }
+        // Aggressive anti-repeat deduplication per person:
+        // - At most 1 representative per (sourceClusterId, targetPerson)
+        // - At most 2 genuinely distinct looks per person (never spam 4+ similar looks)
+        // - Any face with sim >= 0.46 to an already queued candidate for that person is collapsed
+        val selectedVecsByPerson = HashMap<Long, MutableList<FloatArray>>()
+        val seenSourceClusterByPerson = HashMap<Long, HashSet<Long>>()
         matches
             .sortedByDescending { it.similarity }
             .filter { cand ->
-                val list = selectedByPerson.getOrPut(cand.targetCluster.id) { ArrayList(4) }
-                if (list.size >= 4) return@filter false
-                val vec = candidateVecMap[cand.faceId]
-                if (vec != null && list.any { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.66f }) {
+                val targetId = cand.targetCluster.id
+                val list = selectedVecsByPerson.getOrPut(targetId) { ArrayList(2) }
+                if (list.size >= 2) return@filter false
+                val srcCid = cand.currentClusterId
+                val seenSrc = seenSourceClusterByPerson.getOrPut(targetId) { HashSet() }
+                if (srcCid != null && srcCid in seenSrc) return@filter false
+                val vec = faceVecById[cand.faceId]
+                if (vec != null && list.any { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.46f }) {
                     return@filter false
                 }
                 if (vec != null) list.add(vec)
+                if (srcCid != null) seenSrc.add(srcCid)
                 true
             }
             .take(maxCandidates)
@@ -1068,17 +1186,18 @@ class SmartPhotoRepository(
 
     /**
      * User tapped "Yes, Same Person":
-     * 1. Assigns & confirms this face as a high-weight anchor for `targetClusterId`.
-     * 2. Smart Cascade Auto-Confirm across the ENTIRE library: immediately auto-pulls ALL other
-     *    unnamed faces that closely match this newly confirmed look/lighting/angle (`sim >= 0.61`
-     *    to confirmed face + safe centroid support `>= 0.51`), respecting rejections & same-photo
-     *    must-not-link — so the user NEVER has to confirm similar 61% photos again!
+     * 1. Permanently confirms this face (`userConfirmed = true`) as a learned identity anchor for `targetClusterId`.
+     * 2. Full-Library Smart Learning Cascade: immediately auto-pulls & confirms ALL compatible sibling faces
+     *    in the same unnamed cluster AND every similar unnamed face across the ENTIRE library matching this
+     *    newly recognized look — respecting rejections & same-photo must-not-link.
+     * 3. Runs a 2nd-hop multi-prototype recall using ALL confirmed anchors so the user NEVER has to
+     *    confirm this person's same face or look again!
      */
     suspend fun confirmFaceMatch(faceId: Long, targetClusterId: Long): Int = withContext(Dispatchers.IO) {
         val face = dao.getFaceById(faceId) ?: return@withContext 0
         val oldClusterId = face.clusterId
         val confirmedVec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
-        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.50f, 0.82f)
+        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.38f, 0.76f)
 
         dao.reassignAndConfirmFace(faceId, targetClusterId, confirmed = true)
         dao.deleteFaceRejection(faceId, targetClusterId)
@@ -1089,28 +1208,51 @@ class SmartPhotoRepository(
         val targetCluster = clusterById[targetClusterId]
         val targetCentroid = targetCluster?.let { FaceRecognitionService.fromByteArray(it.centroidBlob) }
 
-        val rejectedSet = dao.getAllFaceRejections()
+        val allRejections = dao.getAllFaceRejections()
+        val rejectedSet = allRejections
             .filter { it.clusterId == targetClusterId }
             .map { it.faceId }
             .toHashSet()
 
-        val (decodedFaces, _) = getOrLoadDecodedFaceCache()
+        val (decodedFaces, facesByCluster) = getOrLoadDecodedFaceCache()
         val targetPhotoIds = HashSet<Long>()
-        for ((f, _) in decodedFaces) {
-            if (f.clusterId == targetClusterId) targetPhotoIds.add(f.photoId)
+        val targetConfirmedAnchors = ArrayList<FloatArray>(24).apply { add(confirmedVec) }
+        for ((f, vec) in decodedFaces) {
+            if (f.clusterId == targetClusterId) {
+                targetPhotoIds.add(f.photoId)
+                if (f.userConfirmed && targetConfirmedAnchors.size < 32 &&
+                    targetConfirmedAnchors.none { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.90f }
+                ) {
+                    targetConfirmedAnchors.add(vec)
+                }
+            }
         }
         targetPhotoIds.add(face.photoId)
+
+        // Check whether the old unnamed cluster has zero same-photo conflicts with targetCluster
+        val oldClusterOwner = oldClusterId?.let { clusterById[it] }
+        val oldClusterIsUnnamed = oldClusterOwner != null &&
+            oldClusterOwner.displayName.startsWith("Person ") &&
+            oldClusterOwner.contactName.isNullOrBlank()
+        val oldClusterFaces = if (oldClusterIsUnnamed && oldClusterId != null) {
+            facesByCluster[oldClusterId].orEmpty()
+        } else {
+            emptyList()
+        }
+        val oldClusterConflictFree = oldClusterIsUnnamed &&
+            oldClusterFaces.none { (of, _) -> of.id != faceId && (of.photoId in targetPhotoIds || of.id in rejectedSet) }
 
         val affectedOldClusterIds = HashSet<Long>()
         if (oldClusterId != null && oldClusterId != targetClusterId) {
             affectedOldClusterIds.add(oldClusterId)
         }
 
-        // Cascade threshold: once user confirms a 61% edge look (e.g. sunglasses, lighting, angle),
-        // auto-assign every other unnamed face across the library that matches this exact confirmed look!
-        val sameClusterCascadeFloor = (threshold - 0.04f).coerceIn(0.56f, 0.62f)
-        val libraryCascadeFloor = maxOf(0.61f, threshold - 0.01f)
-        val safeCentroidSupportFloor = 0.51f
+        // Calibrated learning cascade floors: once user confirms a face, aggressively auto-learn all
+        // matching photos of that look so the app NEVER asks about them again!
+        val sameClusterCascadeFloor = (threshold - 0.09f).coerceAtLeast(0.39f)
+        val libraryCascadeFloor = (threshold - 0.04f).coerceAtLeast(0.43f)
+        val safeCentroidSupportFloor = (threshold - 0.12f).coerceAtLeast(0.34f)
+        val siblingCentroidFloor = (threshold - 0.13f).coerceAtLeast(0.33f)
 
         val autoConfirmedFaceIds = ArrayList<Long>()
         for ((otherFace, otherVec) in decodedFaces) {
@@ -1124,18 +1266,23 @@ class SmartPhotoRepository(
                 (!ownerCluster.displayName.startsWith("Person ") || !ownerCluster.contactName.isNullOrBlank())
             if (ownerIsNamed) continue
 
-            val simToConfirmed = FaceRecognitionService.cosineSimilarity(confirmedVec, otherVec)
+            var bestAnchorSim = FaceRecognitionService.dotProductNormalized(confirmedVec, otherVec)
+            for (idx in 1 until targetConfirmedAnchors.size) {
+                val s = FaceRecognitionService.dotProductNormalized(targetConfirmedAnchors[idx], otherVec)
+                if (s > bestAnchorSim) bestAnchorSim = s
+            }
             val simToCentroid = if (targetCentroid != null && !FaceRecognitionService.isLegacyFallbackEmbedding(targetCentroid)) {
-                FaceRecognitionService.cosineSimilarity(targetCentroid, otherVec)
+                FaceRecognitionService.dotProductNormalized(targetCentroid, otherVec)
             } else {
-                simToConfirmed
+                bestAnchorSim
             }
 
             val isSiblingInOldCluster = oldClusterId != null && otherFace.clusterId == oldClusterId
             val shouldAutoPull = if (isSiblingInOldCluster) {
-                simToConfirmed >= sameClusterCascadeFloor && simToCentroid >= 0.49f
+                (bestAnchorSim >= sameClusterCascadeFloor && simToCentroid >= siblingCentroidFloor) ||
+                    (oldClusterConflictFree && bestAnchorSim >= (sameClusterCascadeFloor - 0.03f).coerceAtLeast(0.37f) && simToCentroid >= siblingCentroidFloor)
             } else {
-                simToConfirmed >= libraryCascadeFloor && simToCentroid >= safeCentroidSupportFloor
+                bestAnchorSim >= libraryCascadeFloor && simToCentroid >= safeCentroidSupportFloor
             }
 
             if (shouldAutoPull) {
@@ -1145,10 +1292,14 @@ class SmartPhotoRepository(
             }
         }
 
-        for (pullId in autoConfirmedFaceIds) {
-            dao.reassignAndConfirmFace(pullId, targetClusterId, confirmed = true)
-            dao.deleteFaceRejection(pullId, targetClusterId)
-            addedCount++
+        if (autoConfirmedFaceIds.isNotEmpty()) {
+            autoConfirmedFaceIds.chunked(400).forEach { chunk ->
+                dao.bulkAssignAndConfirmFaces(chunk, targetClusterId)
+            }
+            for (pullId in autoConfirmedFaceIds) {
+                dao.deleteFaceRejection(pullId, targetClusterId)
+            }
+            addedCount += autoConfirmedFaceIds.size
         }
 
         recomputeClusterCentroid(targetClusterId)
@@ -1158,26 +1309,32 @@ class SmartPhotoRepository(
         dao.refreshAllClusterCounts()
         dao.pruneEmptyClusters()
         invalidateFaceEmbeddingCache()
+
+        // 2nd-hop absorption: now that the target person has learned this new look, pull any remaining
+        // matching photos across the library immediately so zero repeats remain in the review queue!
+        addedCount += expandAndRecallClusterPhotos(clusterId = targetClusterId, markPulledAsConfirmed = true)
         addedCount
     }
 
     /**
-     * User tapped "No, Different": permanently records rejection for this face AND any tightly
-     * matching sibling faces (sim >= 0.70) in the same unnamed cluster so the user is never asked
-     * repeatedly about the same wrong person.
+     * User tapped "No, Different": permanently records rejection for this face AND every similar
+     * unnamed face across the ENTIRE library (`sim >= 0.48`, or `>= 0.44` in the same unnamed cluster)
+     * so the user is NEVER asked repeatedly about the same wrong person!
      */
     suspend fun rejectFaceMatch(faceId: Long, targetClusterId: Long) = withContext(Dispatchers.IO) {
         dao.insertFaceRejection(FaceRejectionEntity(faceId = faceId, clusterId = targetClusterId))
         val rejectedFace = dao.getFaceById(faceId) ?: return@withContext
         val rejectedVec = FaceRecognitionService.fromByteArray(rejectedFace.embeddingBlob)
         if (FaceRecognitionService.isLegacyFallbackEmbedding(rejectedVec)) return@withContext
-        val oldCid = rejectedFace.clusterId ?: return@withContext
-        val siblings = dao.getFacesForCluster(oldCid)
-        for (sib in siblings) {
-            if (sib.id == faceId) continue
-            val sibVec = FaceRecognitionService.fromByteArray(sib.embeddingBlob)
-            if (FaceRecognitionService.cosineSimilarity(rejectedVec, sibVec) >= 0.70f) {
-                dao.insertFaceRejection(FaceRejectionEntity(faceId = sib.id, clusterId = targetClusterId))
+
+        val oldCid = rejectedFace.clusterId
+        val (decodedFaces, _) = getOrLoadDecodedFaceCache()
+        for ((otherFace, otherVec) in decodedFaces) {
+            if (otherFace.id == faceId || otherFace.clusterId == targetClusterId) continue
+            val sim = FaceRecognitionService.dotProductNormalized(rejectedVec, otherVec)
+            val sameCluster = oldCid != null && otherFace.clusterId == oldCid
+            if ((sameCluster && sim >= 0.44f) || sim >= 0.48f) {
+                dao.insertFaceRejection(FaceRejectionEntity(faceId = otherFace.id, clusterId = targetClusterId))
             }
         }
     }
@@ -1199,14 +1356,25 @@ class SmartPhotoRepository(
         )
     }
 
-    fun computeSimilarClusterSuggestions(
+    suspend fun computeSimilarClusterSuggestions(
         clusters: List<FaceClusterEntity>,
         dismissedPairs: Set<String>,
-        minSimilarity: Float = 0.57f
-    ): List<SimilarClusterSuggestion> {
+        minSimilarity: Float = 0.45f
+    ): List<SimilarClusterSuggestion> = withContext(Dispatchers.Default) {
         val visible = clusters.filter { !it.isHidden && it.photoCount >= 2 }.take(50)
-        if (visible.size < 2) return emptyList()
+        if (visible.size < 2) return@withContext emptyList()
         val vectors = visible.associate { it.id to FaceRecognitionService.fromByteArray(it.centroidBlob) }
+
+        val (_, facesByCluster) = getOrLoadDecodedFaceCache()
+        val photosByCluster = visible.associate { c ->
+            c.id to facesByCluster[c.id].orEmpty().map { it.first.photoId }.toHashSet()
+        }
+        val allRejections = dao.getAllFaceRejections()
+        val rejectedFaceClusterPairs = HashSet<String>(allRejections.size * 2)
+        for (r in allRejections) {
+            rejectedFaceClusterPairs.add("${r.faceId}_${r.clusterId}")
+        }
+
         val suggestions = mutableListOf<SimilarClusterSuggestion>()
         for (i in visible.indices) {
             for (j in i + 1 until visible.size) {
@@ -1214,13 +1382,28 @@ class SmartPhotoRepository(
                 val b = visible[j]
                 val key = "${minOf(a.id, b.id)}_${maxOf(a.id, b.id)}"
                 if (key in dismissedPairs) continue
+                val aNamed = !a.displayName.startsWith("Person ") || !a.contactName.isNullOrBlank()
+                val bNamed = !b.displayName.startsWith("Person ") || !b.contactName.isNullOrBlank()
+                // Never suggest merging two differently named people
+                if (aNamed && bNamed) continue
+
+                // Same-photo must-not-link guard: two people appearing in the same photo are distinct
+                val photosA = photosByCluster[a.id].orEmpty()
+                val photosB = photosByCluster[b.id].orEmpty()
+                if (photosA.any { it in photosB }) continue
+
+                // Never suggest merging if user already rejected faces between these two clusters
+                val aFaces = facesByCluster[a.id].orEmpty()
+                val bFaces = facesByCluster[b.id].orEmpty()
+                val hasRejection = aFaces.any { "${it.first.id}_${b.id}" in rejectedFaceClusterPairs } ||
+                    bFaces.any { "${it.first.id}_${a.id}" in rejectedFaceClusterPairs }
+                if (hasRejection) continue
+
                 val vecA = vectors[a.id] ?: continue
                 val vecB = vectors[b.id] ?: continue
-                val sim = FaceRecognitionService.cosineSimilarity(vecA, vecB)
+                val sim = FaceRecognitionService.dotProductNormalized(vecA, vecB)
                 // Only suggest genuinely borderline pairs below the auto-merge ceiling
                 if (sim >= minSimilarity && sim < AUTO_MERGE_HIGH_CONFIDENCE) {
-                    val aNamed = !a.displayName.startsWith("Person ")
-                    val bNamed = !b.displayName.startsWith("Person ")
                     val (target, source) = when {
                         aNamed && !bNamed -> a to b
                         bNamed && !aNamed -> b to a
@@ -1231,20 +1414,24 @@ class SmartPhotoRepository(
                 }
             }
         }
-        return suggestions.sortedByDescending { it.similarity }.take(3)
+        suggestions.sortedByDescending { it.similarity }.take(3)
     }
 
     /**
-     * Pro Deep Person Recall: whenever the user taps a person's face to view their photos,
-     * scans all unnamed stored face embeddings in <40ms using up to 8 diverse anchors of that
-     * person and auto-pulls any missed/fragmented clear matches directly into their album
-     * (respecting user rejections and same-photo must-not-link).
+     * Pro Deep Person Recall: whenever the user taps a person's face or confirms/merges a face,
+     * scans all unnamed stored face embeddings in <40ms using up to 32 user-confirmed anchors +
+     * 12 diverse prototypes of that person and auto-pulls any missed/fragmented matches directly
+     * into their album (respecting user rejections, rejected lookalikes, and same-photo must-not-link).
      */
-    suspend fun expandAndRecallClusterPhotos(clusterId: Long): Int = withContext(Dispatchers.Default) {
+    suspend fun expandAndRecallClusterPhotos(
+        clusterId: Long,
+        markPulledAsConfirmed: Boolean = false
+    ): Int = withContext(Dispatchers.Default) {
         val targetCluster = dao.getClusterById(clusterId) ?: return@withContext 0
-        val savedThreshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.54f, 0.84f)
-        val threshold = maxOf(savedThreshold, 0.62f)
-        val hardCentroidFloor = (threshold - 0.03f).coerceAtLeast(0.58f)
+        val threshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.38f, 0.76f)
+        val hardCentroidFloor = (threshold - 0.07f).coerceAtLeast(0.36f)
+        val confirmedAutoLearnFloor = (threshold - 0.06f).coerceAtLeast(0.41f)
+        val confirmedCentroidSupportFloor = (threshold - 0.12f).coerceAtLeast(0.34f)
 
         val allClusters = dao.getAllFaceClusters()
         val clusterById = allClusters.associateBy { it.id }
@@ -1254,16 +1441,28 @@ class SmartPhotoRepository(
         val targetFaces = allFaces.filter { it.clusterId == clusterId }
         if (targetFaces.isEmpty()) return@withContext 0
 
+        val faceVecById = HashMap<Long, FloatArray>(allFaces.size * 2)
+        for (f in allFaces) {
+            faceVecById[f.faceId] = FaceRecognitionService.fromByteArray(f.embeddingBlob)
+        }
+
         val centroid = FaceRecognitionService.fromByteArray(targetCluster.centroidBlob)
         val prototypes = mutableListOf(centroid)
+        val confirmedAnchors = ArrayList<FloatArray>(16)
         val sortedTarget = targetFaces.sortedWith(
             compareByDescending<com.example.data.local.FaceWithPhotoMetaRow> { it.userConfirmed }
                 .thenBy { kotlin.math.abs(it.headYaw) }
         )
         for (f in sortedTarget) {
-            if (prototypes.size >= 8) break
-            val vec = FaceRecognitionService.fromByteArray(f.embeddingBlob)
-            if (f.userConfirmed || prototypes.none { FaceRecognitionService.cosineSimilarity(it, vec) >= 0.88f }) {
+            val vec = faceVecById[f.faceId] ?: continue
+            if (f.userConfirmed && confirmedAnchors.size < 32 &&
+                confirmedAnchors.none { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.90f }
+            ) {
+                confirmedAnchors.add(vec)
+            }
+            if (prototypes.size < 12 &&
+                (f.userConfirmed || prototypes.none { FaceRecognitionService.dotProductNormalized(it, vec) >= 0.85f })
+            ) {
                 prototypes.add(vec)
             }
         }
@@ -1273,6 +1472,9 @@ class SmartPhotoRepository(
             .filter { it.clusterId == clusterId }
             .map { it.faceId }
             .toHashSet()
+        val rejectedVectors = rejectedFaceIds.mapNotNull { faceVecById[it] }
+            .filter { !FaceRecognitionService.isLegacyFallbackEmbedding(it) }
+            .take(40)
 
         val pulledFaceIds = mutableListOf<Long>()
         val affectedOldClusterIds = mutableSetOf<Long>()
@@ -1288,16 +1490,40 @@ class SmartPhotoRepository(
                 (!owner.displayName.startsWith("Person ") || !owner.contactName.isNullOrBlank())
             if (ownerIsNamed) continue
 
-            val vec = FaceRecognitionService.fromByteArray(face.embeddingBlob)
-            val centroidSim = FaceRecognitionService.cosineSimilarity(vec, prototypes[0])
-            if (centroidSim < hardCentroidFloor) continue
-
-            var maxSim = centroidSim
-            for (idx in 1 until prototypes.size) {
-                val s = FaceRecognitionService.cosineSimilarity(vec, prototypes[idx])
-                if (s > maxSim) maxSim = s
+            val vec = faceVecById[face.faceId] ?: continue
+            if (rejectedVectors.any { FaceRecognitionService.dotProductNormalized(vec, it) >= 0.48f }) {
+                continue
             }
-            if (maxSim >= threshold) {
+
+            val centroidSim = FaceRecognitionService.dotProductNormalized(vec, prototypes[0])
+            if (centroidSim < confirmedCentroidSupportFloor) continue
+
+            var maxConfirmedSim = -1f
+            for (anchor in confirmedAnchors) {
+                val s = FaceRecognitionService.dotProductNormalized(vec, anchor)
+                if (s > maxConfirmedSim) maxConfirmedSim = s
+            }
+            val matchedByConfirmedMemory = confirmedAnchors.isNotEmpty() &&
+                maxConfirmedSim >= confirmedAutoLearnFloor
+
+            var matchedByRegular = false
+            if (!matchedByConfirmedMemory && centroidSim >= hardCentroidFloor) {
+                var maxSim = centroidSim
+                var secondSim = -1f
+                for (idx in 1 until prototypes.size) {
+                    val s = FaceRecognitionService.dotProductNormalized(vec, prototypes[idx])
+                    if (s > maxSim) {
+                        secondSim = maxSim
+                        maxSim = s
+                    } else if (s > secondSim) {
+                        secondSim = s
+                    }
+                }
+                val consensusRecall = prototypes.size >= 3 && secondSim >= (threshold - 0.035f).coerceAtLeast(0.39f)
+                matchedByRegular = maxSim >= threshold || consensusRecall
+            }
+
+            if (matchedByConfirmedMemory || matchedByRegular) {
                 pulledFaceIds.add(face.faceId)
                 targetPhotoIds.add(face.photoId)
                 face.clusterId?.let { affectedOldClusterIds.add(it) }
@@ -1306,7 +1532,11 @@ class SmartPhotoRepository(
 
         if (pulledFaceIds.isNotEmpty()) {
             pulledFaceIds.chunked(400).forEach { chunk ->
-                dao.bulkAssignFacesToCluster(chunk, clusterId)
+                if (markPulledAsConfirmed) {
+                    dao.bulkAssignAndConfirmFaces(chunk, clusterId)
+                } else {
+                    dao.bulkAssignFacesToCluster(chunk, clusterId)
+                }
             }
             recomputeClusterCentroid(clusterId)
             for (oldId in affectedOldClusterIds) {
@@ -1314,18 +1544,20 @@ class SmartPhotoRepository(
             }
             dao.refreshAllClusterCounts()
             dao.pruneEmptyClusters()
+            invalidateFaceEmbeddingCache()
         }
         pulledFaceIds.size
     }
 
     /**
-     * High-Precision "ONLY This Person" Face Embedding Search:
-     * 1) Scans EVERY stored neural face embedding directly against `queryEmbedding` with Flip-TTA
-     *    calibrated thresholds so strangers are strictly excluded.
-     * 2) Identifies at most the SINGLE highest-matching person cluster (never unioning multiple
-     *    unrelated clusters!) and verifies EVERY member face inside that cluster against
-     *    `queryEmbedding` before adding it, so any mis-clustered stranger inside a cluster is filtered out.
-     * 3) Always guarantees `includePhotoId` (if picked from gallery) ranks #1.
+     * High-Recall, High-Precision "Find This Person" AI Search with 2-Pass Query Expansion (QE):
+     * - Pass 1: Scans EVERY stored 192-D neural face embedding against the 3-view TTA `queryEmbedding`
+     *   using calibrated MobileFaceNet thresholds, and locks onto the primary matching person cluster
+     *   plus any non-conflicting unnamed sibling sub-clusters of the same person.
+     * - Pass 2 (Query Expansion): Builds an L2-normalized expanded identity vector combining
+     *   `queryEmbedding` (weight 3.0) + top high-confidence direct matches & primary cluster anchors,
+     *   so searching with a side-angle, dim, or smiling photo still finds frontal, outdoor, and group
+     *   photos of that person while enforcing a strict anti-stranger direct similarity floor!
      */
     suspend fun searchPhotosByFaceEmbedding(
         queryEmbedding: FloatArray,
@@ -1334,15 +1566,16 @@ class SmartPhotoRepository(
         previewBitmap: Bitmap? = null,
         includePhotoId: Long? = null
     ): VisualSearchResult = withContext(Dispatchers.Default) {
-        val savedThreshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.54f, 0.84f)
+        val savedThreshold = preferences.settingsFlow.first().faceMatchThreshold.coerceIn(0.38f, 0.76f)
         val directFaceFloor = if (strictMode) {
-            maxOf(savedThreshold + 0.06f, 0.68f).coerceAtMost(0.84f)
+            (savedThreshold + 0.06f).coerceAtMost(0.76f)
         } else {
-            maxOf(savedThreshold, 0.62f)
+            (savedThreshold - 0.03f).coerceAtLeast(0.40f)
         }
-        val clusterCentroidFloor = (directFaceFloor - 0.02f).coerceAtLeast(0.58f)
-        val clusterAnchorFloor = (directFaceFloor + 0.04f).coerceAtMost(0.86f)
-        val clusterMemberFloor = (directFaceFloor - 0.06f).coerceAtLeast(0.55f)
+        val clusterCentroidFloor = (directFaceFloor - 0.05f).coerceAtLeast(0.36f)
+        val clusterAnchorFloor = (directFaceFloor + 0.01f).coerceAtMost(0.78f)
+        val clusterMemberFloor = (directFaceFloor - 0.07f).coerceAtLeast(0.35f)
+        val qeDirectGuardFloor = (directFaceFloor - 0.09f).coerceAtLeast(0.34f)
 
         val allClusters = dao.getAllFaceClusters().filter { !it.isHidden }
         val (decodedFaces, facesByCluster) = getOrLoadDecodedFaceCache()
@@ -1363,20 +1596,25 @@ class SmartPhotoRepository(
             photoBestScore[includePhotoId] = 2.0f
         }
 
-        // 1. Direct per-face embedding scan across ALL stored faces (exact match against selected face)
+        // Pass 1A: Direct per-face embedding scan across ALL stored faces
+        val directSimByFaceId = HashMap<Long, Float>(decodedFaces.size)
+        val topDirectMatches = ArrayList<Pair<Float, FloatArray>>(64)
         for ((face, storedVec) in decodedFaces) {
             val sim = FaceRecognitionService.dotProductNormalized(queryEmbedding, storedVec)
+            directSimByFaceId[face.id] = sim
             if (sim >= directFaceFloor) {
                 val prev = photoBestScore[face.photoId] ?: -1f
                 if (sim > prev) {
                     photoBestScore[face.photoId] = sim
                 }
+                if (sim >= directFaceFloor + 0.03f && kotlin.math.abs(face.headYaw) <= 32f) {
+                    topDirectMatches.add(sim to storedVec)
+                }
             }
         }
 
-        // 2. Find ONLY the single strongest matching person cluster (never union multiple people!)
-        var bestCluster: FaceClusterEntity? = null
-        var bestClusterScore = -1f
+        // Pass 1B: Identify primary matching person cluster + compatible unnamed sibling sub-clusters
+        val clusterCandidates = mutableListOf<Triple<FaceClusterEntity, Float, Float>>()
         for (cluster in allClusters) {
             val cFaces = facesByCluster[cluster.id].orEmpty()
             if (cFaces.isEmpty()) continue
@@ -1391,28 +1629,94 @@ class SmartPhotoRepository(
                     compareByDescending<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>> { it.first.userConfirmed }
                         .thenByDescending { it.first.faceAreaRatio }
                 )
-                .take(6)
+                .take(8)
             for ((_, anchorVec) in anchors) {
                 val s = FaceRecognitionService.dotProductNormalized(queryEmbedding, anchorVec)
                 if (s > bestAnchorSim) bestAnchorSim = s
             }
 
-            if (bestAnchorSim >= clusterAnchorFloor && bestAnchorSim > bestClusterScore) {
-                bestClusterScore = bestAnchorSim
-                bestCluster = cluster
+            if (bestAnchorSim >= clusterAnchorFloor) {
+                clusterCandidates.add(Triple(cluster, bestAnchorSim, centroidSim))
+            }
+        }
+        clusterCandidates.sortByDescending { it.second }
+        val bestCluster = clusterCandidates.firstOrNull()?.first
+
+        val matchedClusters = mutableListOf<FaceClusterEntity>()
+        val matchedClusterPhotoIds = HashSet<Long>()
+        if (bestCluster != null) {
+            matchedClusters.add(bestCluster)
+            facesByCluster[bestCluster.id].orEmpty().forEach { matchedClusterPhotoIds.add(it.first.photoId) }
+
+            // Include unnamed sibling sub-clusters of the same person (strictly no same-photo overlap!)
+            val siblingFloor = (savedThreshold + 0.02f).coerceAtLeast(0.47f)
+            for ((cand, _, candCentroidSim) in clusterCandidates.drop(1)) {
+                val isNamed = !cand.displayName.startsWith("Person ") || !cand.contactName.isNullOrBlank()
+                if (isNamed || candCentroidSim < siblingFloor) continue
+                val candPhotos = facesByCluster[cand.id].orEmpty().map { it.first.photoId }
+                if (candPhotos.none { it in matchedClusterPhotoIds }) {
+                    matchedClusters.add(cand)
+                    matchedClusterPhotoIds.addAll(candPhotos)
+                }
             }
         }
 
-        // 3. Verified cluster recall: pull angled/lighting-shifted photos from THAT single person's
-        //    cluster ONLY if each face still passes `clusterMemberFloor` against the selected face!
+        // Pass 2: Query Expansion (QE) — fuse queryEmbedding + top crisp matches + primary cluster anchors
+        val qeVectors = mutableListOf<Pair<FloatArray, Float>>(queryEmbedding to 3.0f)
+        topDirectMatches
+            .sortedByDescending { it.first }
+            .take(6)
+            .forEach { (_, vec) -> qeVectors.add(vec to 1.0f) }
+
         if (bestCluster != null) {
-            val memberFaces = facesByCluster[bestCluster.id].orEmpty()
+            facesByCluster[bestCluster.id].orEmpty()
+                .sortedWith(
+                    compareByDescending<Pair<com.example.data.local.PhotoFaceEntity, FloatArray>> { it.first.userConfirmed }
+                        .thenByDescending { it.first.faceAreaRatio }
+                )
+                .take(4)
+                .forEach { (_, anchorVec) ->
+                    if (FaceRecognitionService.dotProductNormalized(queryEmbedding, anchorVec) >= directFaceFloor) {
+                        qeVectors.add(anchorVec to 1.0f)
+                    }
+                }
+        }
+
+        val expandedQuery = if (qeVectors.size >= 2) {
+            FaceRecognitionService.computeWeightedCentroid(qeVectors) ?: queryEmbedding
+        } else {
+            queryEmbedding
+        }
+
+        if (expandedQuery !== queryEmbedding) {
+            for ((face, storedVec) in decodedFaces) {
+                val directSim = directSimByFaceId[face.id] ?: -1f
+                if (directSim < qeDirectGuardFloor) continue
+                val qeSim = FaceRecognitionService.dotProductNormalized(expandedQuery, storedVec)
+                val combinedSim = maxOf(directSim, qeSim * 0.96f)
+                if (combinedSim >= directFaceFloor) {
+                    val prev = photoBestScore[face.photoId] ?: -1f
+                    if (combinedSim > prev) {
+                        photoBestScore[face.photoId] = combinedSim
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Verified member recall from matched cluster(s) using expandedQuery + direct anti-stranger floor
+        val memberDirectGuard = (clusterMemberFloor - 0.03f).coerceAtLeast(0.33f)
+        for (mc in matchedClusters) {
+            val memberFaces = facesByCluster[mc.id].orEmpty()
             for ((cf, memberVec) in memberFaces) {
-                val memberSim = FaceRecognitionService.dotProductNormalized(queryEmbedding, memberVec)
-                if (memberSim >= clusterMemberFloor) {
+                val directSim = directSimByFaceId[cf.id]
+                    ?: FaceRecognitionService.dotProductNormalized(queryEmbedding, memberVec)
+                if (directSim < memberDirectGuard) continue
+                val qeSim = FaceRecognitionService.dotProductNormalized(expandedQuery, memberVec)
+                val combinedSim = maxOf(directSim, qeSim * 0.96f)
+                if (combinedSim >= clusterMemberFloor) {
                     val prev = photoBestScore[cf.photoId] ?: -1f
-                    if (memberSim > prev) {
-                        photoBestScore[cf.photoId] = memberSim
+                    if (combinedSim > prev) {
+                        photoBestScore[cf.photoId] = combinedSim
                     }
                 }
             }
@@ -1441,8 +1745,9 @@ class SmartPhotoRepository(
 
     /**
      * Analyzes any photo Bitmap for person search:
+     * - Uses low-light boost retry + 3-view TTA for maximum accuracy on dark/angled query photos.
      * - 0 faces -> NoFaceFound
-     * - 1 face -> immediately crops preview + returns ONLY matching photos of that person
+     * - 1 face -> immediately crops preview + returns matching photos of that person via 2-pass QE
      * - 2+ faces -> returns cropped preview faces so user can pick WHICH person in the group photo to find!
      */
     suspend fun analyzeBitmapForPersonSearch(
@@ -1450,7 +1755,12 @@ class SmartPhotoRepository(
         labelPrefix: String = "Selected Person",
         includePhotoId: Long? = null
     ): PhotoPersonSearchOutcome = withContext(Dispatchers.Default) {
-        val queryFaces = faceRecognition.detectAndEmbed(bitmap, minFacePixels = 18)
+        val queryFaces = faceRecognition.detectAndEmbed(
+            bitmap = bitmap,
+            minFacePixels = 14,
+            retryLowLightBoost = true,
+            highAccuracyTta = true
+        )
         if (queryFaces.isEmpty()) {
             return@withContext PhotoPersonSearchOutcome.NoFaceFound("No clear face detected in selected photo")
         }
@@ -1492,7 +1802,7 @@ class SmartPhotoRepository(
 
             val bestCluster = clusterCentroids
                 .map { (c, vec) -> c to FaceRecognitionService.cosineSimilarity(face.embedding, vec) }
-                .filter { it.second >= 0.62f }
+                .filter { it.second >= 0.48f }
                 .maxByOrNull { it.second }
                 ?.first
 
@@ -1529,7 +1839,7 @@ class SmartPhotoRepository(
         uri: Uri,
         includePhotoId: Long? = null
     ): PhotoPersonSearchOutcome = withContext(Dispatchers.IO) {
-        val bitmap = BitmapSafeDecoder.decodeFastThumbnail(context, uri, maxDimension = 1024)
+        val bitmap = BitmapSafeDecoder.decodeForFaceRecognition(context, uri, maxDimension = 1280)
             ?: return@withContext PhotoPersonSearchOutcome.NoFaceFound("Could not read selected photo")
         try {
             analyzeBitmapForPersonSearch(
@@ -1557,7 +1867,12 @@ class SmartPhotoRepository(
         bitmap: Bitmap,
         labelPrefix: String = "Camera Face Match"
     ): VisualSearchResult = withContext(Dispatchers.Default) {
-        val queryFaces = faceRecognition.detectAndEmbed(bitmap, minFacePixels = 18)
+        val queryFaces = faceRecognition.detectAndEmbed(
+            bitmap = bitmap,
+            minFacePixels = 14,
+            retryLowLightBoost = true,
+            highAccuracyTta = true
+        )
         if (queryFaces.isEmpty()) {
             return@withContext VisualSearchResult(emptyList(), "No clear face detected in selected photo")
         }
@@ -1566,7 +1881,7 @@ class SmartPhotoRepository(
     }
 
     suspend fun visualFaceSearchFromUri(uri: Uri): VisualSearchResult = withContext(Dispatchers.IO) {
-        val bitmap = BitmapSafeDecoder.decodeFastThumbnail(context, uri, maxDimension = 1024)
+        val bitmap = BitmapSafeDecoder.decodeForFaceRecognition(context, uri, maxDimension = 1280)
             ?: return@withContext VisualSearchResult(emptyList(), "Could not read selected photo")
         try {
             visualFaceSearch(bitmap, labelPrefix = "Photo Face Match")
@@ -1819,7 +2134,7 @@ class SmartPhotoRepository(
     }
 
     companion object {
-        const val AUTO_MERGE_HIGH_CONFIDENCE = 0.65f
+        const val AUTO_MERGE_HIGH_CONFIDENCE = 0.56f
 
         @Volatile
         private var INSTANCE: SmartPhotoRepository? = null

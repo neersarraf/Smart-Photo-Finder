@@ -44,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -162,6 +163,7 @@ fun PeopleScreen(
     onOpenCameraSearch: () -> Unit = {},
     onScanFacesNow: () -> Unit = {},
     onReclusterFaces: () -> Unit = {},
+    onDeepRescanFaces: () -> Unit = {},
     onRenameCluster: (Long, String) -> Unit,
     onLinkClusterToContact: (Long, DeviceContact) -> Unit,
     onMergeClusters: (Long, Long) -> Unit,
@@ -367,8 +369,11 @@ fun PeopleScreen(
                                 "Tap people to find photos together"
                             }
                             showHiddenClusters -> "Tap the menu on any person to unhide"
-                            isScanningFaces -> "Finding faces · ${activeClusters.size} people so far"
-                            activeClusters.isNotEmpty() -> "${activeClusters.size} people · $namedCount named"
+                            isScanningFaces -> "Finding faces (MobileFaceNet AI) · ${activeClusters.size} people so far"
+                            activeClusters.isNotEmpty() -> buildString {
+                                append("${activeClusters.size} people · $namedCount named")
+                                if (isUsingNeuralFaceAi) append(" · 192-D AI")
+                            }
                             else -> "People in your photos appear here automatically"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -494,6 +499,25 @@ fun PeopleScreen(
                             },
                             label = { Text(if (isReclusteringFaces) "Re-grouping…" else "Re-group") },
                             modifier = Modifier.testTag("people_regroup_faces_chip")
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = false,
+                            enabled = !isReclusteringFaces && !isScanningFaces,
+                            onClick = onDeepRescanFaces,
+                            shape = RoundedCornerShape(999.dp),
+                            border = null,
+                            colors = subtleChipColors,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("AI Re-Scan") },
+                            modifier = Modifier.testTag("people_deep_rescan_chip")
                         )
                     }
                 }

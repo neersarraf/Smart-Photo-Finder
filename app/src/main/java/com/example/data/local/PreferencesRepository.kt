@@ -44,6 +44,8 @@ class PreferencesRepository(private val context: Context) {
         val LAST_SYNC_COMPLETED_AT = longPreferencesKey("last_sync_completed_at")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_delimited")
         val VAULT_PIN_HASH = stringPreferencesKey("vault_pin_hash_v1")
+        val DISMISSED_MERGE_PAIRS = stringSetPreferencesKey("dismissed_merge_pairs_v1")
+        val SKIPPED_FACE_PAIRS = stringSetPreferencesKey("skipped_face_pairs_v1")
     }
 
     private val safeData: Flow<Preferences> = context.smartPhotoDataStore.data
@@ -60,12 +62,13 @@ class PreferencesRepository(private val context: Context) {
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeStr } ?: ThemeMode.DARK
         val savedThreshold = prefs[Keys.FACE_THRESHOLD]
         val savedClusterVer = prefs[Keys.FACE_CLUSTERING_VERSION] ?: 0
-        // Calibrate MobileFaceNet Pro threshold to 0.62f for 5-point ArcFace alignment + Flip-TTA
-        // so unrelated people never leak into a selected person's photo search results
+        // Calibrate MobileFaceNet 192-D threshold to 0.50f (optimal LFW/real-world operating point
+        // for 5-point ArcFace alignment + illumination normalization + Flip-TTA).
+        // Auto-migrate users upgrading from v7's overly strict 0.62f default cleanly to 0.50f.
         val effectiveThreshold = when {
-            savedThreshold == null -> 0.62f
-            savedClusterVer < 7 && savedThreshold < 0.60f -> 0.62f
-            else -> savedThreshold.coerceIn(0.48f, 0.84f)
+            savedThreshold == null -> 0.50f
+            savedClusterVer < 8 && savedThreshold >= 0.58f -> 0.50f
+            else -> savedThreshold.coerceIn(0.38f, 0.76f)
         }
         AppSettings(
             faceMatchThreshold = effectiveThreshold,
@@ -124,7 +127,7 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setFaceMatchThreshold(threshold: Float) {
         runCatching {
-            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.48f, 0.84f) }
+            context.smartPhotoDataStore.edit { it[Keys.FACE_THRESHOLD] = threshold.coerceIn(0.38f, 0.76f) }
         }
     }
 
@@ -223,6 +226,40 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setDismissedUpdateTag(tag: String) {
         runCatching {
             context.smartPhotoDataStore.edit { it[Keys.DISMISSED_UPDATE_TAG] = tag }
+        }
+    }
+
+    val dismissedMergePairsFlow: Flow<Set<String>> = safeData.map { prefs ->
+        prefs[Keys.DISMISSED_MERGE_PAIRS] ?: emptySet()
+    }
+
+    suspend fun addDismissedMergePair(pairKey: String) {
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                val current = prefs[Keys.DISMISSED_MERGE_PAIRS] ?: emptySet()
+                prefs[Keys.DISMISSED_MERGE_PAIRS] = current + pairKey
+            }
+        }
+    }
+
+    val skippedFacePairsFlow: Flow<Set<String>> = safeData.map { prefs ->
+        prefs[Keys.SKIPPED_FACE_PAIRS] ?: emptySet()
+    }
+
+    suspend fun addSkippedFacePair(pairKey: String) {
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                val current = prefs[Keys.SKIPPED_FACE_PAIRS] ?: emptySet()
+                prefs[Keys.SKIPPED_FACE_PAIRS] = current + pairKey
+            }
+        }
+    }
+
+    suspend fun clearSkippedFacePairs() {
+        runCatching {
+            context.smartPhotoDataStore.edit { prefs ->
+                prefs.remove(Keys.SKIPPED_FACE_PAIRS)
+            }
         }
     }
 

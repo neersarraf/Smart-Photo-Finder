@@ -684,7 +684,7 @@ fun FaceMatchReviewDialog(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Helps find more photos of them accurately",
+                        text = "Confirm once — AI remembers & auto-groups similar photos",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

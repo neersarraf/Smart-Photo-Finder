@@ -286,22 +286,38 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     private val _showHiddenClusters = MutableStateFlow(false)
     val showHiddenClusters: StateFlow<Boolean> = _showHiddenClusters.asStateFlow()
 
-    private val _dismissedMergePairs = MutableStateFlow<Set<String>>(emptySet())
-
-    private val _skippedCandidateKeys = MutableStateFlow<Set<String>>(emptySet())
+    private val _optimisticDismissedMergePairs = MutableStateFlow<Set<String>>(emptySet())
+    private val _optimisticSkippedCandidateKeys = MutableStateFlow<Set<String>>(emptySet())
+    private val _answeredReviewFaceIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val inFlightReviewFaceIds = HashSet<Long>()
     private val _borderlineCandidates = MutableStateFlow<List<FaceMatchCandidate>>(emptyList())
+
+    private val persistedSkippedCandidateKeys: Flow<Set<String>> = repository.skippedFacePairsFlow
+        .catch { emit(emptySet()) }
+
+    private val persistedDismissedMergePairs: Flow<Set<String>> = repository.dismissedMergePairsFlow
+        .catch { emit(emptySet()) }
+
     val borderlineCandidates: StateFlow<List<FaceMatchCandidate>> = combine(
         _borderlineCandidates,
-        _skippedCandidateKeys
-    ) { list, skipped ->
-        list.filter { "${it.faceId}_${it.targetCluster.id}" !in skipped }
+        persistedSkippedCandidateKeys,
+        _optimisticSkippedCandidateKeys,
+        _answeredReviewFaceIds
+    ) { list, persistedSkipped, optimisticSkipped, answeredIds ->
+        val allSkipped = persistedSkipped + optimisticSkipped
+        list.filter { cand ->
+            cand.faceId !in answeredIds &&
+                "${cand.faceId}_${cand.targetCluster.id}" !in allSkipped
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val similarClusterSuggestions: StateFlow<List<SimilarClusterSuggestion>> = combine(
         faceClusters,
-        _dismissedMergePairs
-    ) { clusters, dismissed ->
-        runCatching { repository.computeSimilarClusterSuggestions(clusters, dismissed) }
+        persistedDismissedMergePairs,
+        _optimisticDismissedMergePairs
+    ) { clusters, persistedDismissed, optimisticDismissed ->
+        val allDismissed = persistedDismissed + optimisticDismissed
+        runCatching { repository.computeSimilarClusterSuggestions(clusters, allDismissed) }
             .getOrDefault(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -1584,39 +1600,81 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     fun mergeClusters(sourceId: Long, targetId: Long) {
         viewModelScope.launch {
             repository.mergeClusters(sourceId, targetId)
-            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
-            showMessage("Merged matching faces together")
+            _borderlineCandidates.value = withContext(Dispatchers.IO) {
+                repository.computeBorderlineMatchCandidates()
+            }
+            showMessage("Merged & remembered matching faces permanently")
         }
     }
 
     fun confirmFaceMatch(candidate: FaceMatchCandidate) {
+        if (!inFlightReviewFaceIds.add(candidate.faceId)) return
+        // Optimistic instant removal so the review dialog advances in 0ms without repeat flicker
+        _answeredReviewFaceIds.update { it + candidate.faceId }
+        _borderlineCandidates.update { list ->
+            list.filterNot { item ->
+                item.faceId == candidate.faceId ||
+                    (candidate.currentClusterId != null &&
+                        item.currentClusterId == candidate.currentClusterId &&
+                        item.targetCluster.id == candidate.targetCluster.id)
+            }
+        }
         viewModelScope.launch {
-            val added = repository.confirmFaceMatch(candidate.faceId, candidate.targetCluster.id)
-            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
-            if (added > 1) {
-                showMessage("Added $added matching photos to ${candidate.targetCluster.displayName}")
-            } else if (added == 1) {
-                showMessage("Confirmed as ${candidate.targetCluster.displayName}")
+            try {
+                val added = repository.confirmFaceMatch(candidate.faceId, candidate.targetCluster.id)
+                _borderlineCandidates.value = withContext(Dispatchers.IO) {
+                    repository.computeBorderlineMatchCandidates()
+                }
+                if (added > 1) {
+                    showMessage("Remembered ${candidate.targetCluster.displayName} · Auto-grouped $added matching photos")
+                } else if (added == 1) {
+                    showMessage("Remembered as ${candidate.targetCluster.displayName}")
+                }
+            } finally {
+                _answeredReviewFaceIds.update { it - candidate.faceId }
+                inFlightReviewFaceIds.remove(candidate.faceId)
             }
         }
     }
 
     fun rejectFaceMatch(candidate: FaceMatchCandidate) {
+        if (!inFlightReviewFaceIds.add(candidate.faceId)) return
+        // Optimistic instant removal so the rejected face & same-cluster siblings disappear immediately
+        _answeredReviewFaceIds.update { it + candidate.faceId }
+        _borderlineCandidates.update { list ->
+            list.filterNot { item ->
+                item.faceId == candidate.faceId ||
+                    (candidate.currentClusterId != null &&
+                        item.currentClusterId == candidate.currentClusterId &&
+                        item.targetCluster.id == candidate.targetCluster.id)
+            }
+        }
         viewModelScope.launch {
-            repository.rejectFaceMatch(candidate.faceId, candidate.targetCluster.id)
-            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            try {
+                repository.rejectFaceMatch(candidate.faceId, candidate.targetCluster.id)
+                _borderlineCandidates.value = withContext(Dispatchers.IO) {
+                    repository.computeBorderlineMatchCandidates()
+                }
+            } finally {
+                _answeredReviewFaceIds.update { it - candidate.faceId }
+                inFlightReviewFaceIds.remove(candidate.faceId)
+            }
         }
     }
 
     fun skipFaceCandidate(candidate: FaceMatchCandidate) {
         val key = "${candidate.faceId}_${candidate.targetCluster.id}"
-        _skippedCandidateKeys.update { it + key }
+        _optimisticSkippedCandidateKeys.update { it + key }
+        viewModelScope.launch {
+            runCatching { repository.addSkippedFacePair(key) }
+        }
     }
 
     fun refreshBorderlineCandidates() {
         viewModelScope.launch {
-            _skippedCandidateKeys.value = emptySet()
-            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
+            _borderlineCandidates.value = withContext(Dispatchers.IO) {
+                repository.computeBorderlineMatchCandidates()
+            }
         }
     }
 
@@ -1639,14 +1697,19 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun dismissMergeSuggestion(pairKey: String) {
-        _dismissedMergePairs.update { it + pairKey }
+        _optimisticDismissedMergePairs.update { it + pairKey }
+        viewModelScope.launch {
+            runCatching { repository.addDismissedMergePair(pairKey) }
+        }
     }
 
     fun reassignFaceToCluster(faceId: Long, targetClusterId: Long, targetName: String) {
         viewModelScope.launch {
             repository.reassignFaceToCluster(faceId, targetClusterId)
-            _borderlineCandidates.value = repository.computeBorderlineMatchCandidates()
-            showMessage("Moved face to $targetName")
+            _borderlineCandidates.value = withContext(Dispatchers.IO) {
+                repository.computeBorderlineMatchCandidates()
+            }
+            showMessage("Moved & remembered face as $targetName")
         }
     }
 
@@ -1695,6 +1758,13 @@ class SmartPhotoViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
     }
+
+    fun startDeepFaceRescanOnly() {
+        repository.startDeepFaceRescanOnly()
+        showMessage("Deep AI Face Re-Scan started (names & OCR preserved)")
+    }
+
+    fun getFaceEngineDiagnostics(): String = repository.getFaceEngineDiagnostics()
 
     fun loadContacts(query: String = "") {
         viewModelScope.launch {

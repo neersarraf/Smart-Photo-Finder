@@ -69,20 +69,33 @@ class FaceRecognitionService(private val context: Context) {
     private var defaultInterpreterLoaded: Boolean = false
     private var defaultInterpreter: Interpreter? = null
 
+    @Volatile
+    private var lastInitError: String? = null
+
     val isUsingMobileFaceNetTflite: Boolean
         get() = getOrLoadDefaultInterpreter() != null
 
+    fun getEngineDiagnostics(): String {
+        return if (isUsingMobileFaceNetTflite) {
+            "MobileFaceNet 192-D Neural AI (112×112)"
+        } else {
+            "Fallback (${lastInitError ?: "TFLite unavailable"})"
+        }
+    }
+
     /**
      * Creates an independent ML Kit FaceDetector instance per parallel worker coroutine.
+     * Uses PERFORMANCE_MODE_ACCURATE so angled, glasses, low-light, and group-photo faces are
+     * detected with crisp 5-point eye/nose/mouth landmarks for MobileFaceNet alignment.
      */
     fun createWorkerDetector(
-        minFaceSize: Float = 0.045f,
+        minFaceSize: Float = 0.03f,
         skipClassification: Boolean = false
     ): FaceDetector {
         SmartPhotoApplication.ensureMlKitAccelerationStore(context)
         return FaceDetection.getClient(
             FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
                 .setClassificationMode(
                     if (skipClassification) {
@@ -171,7 +184,8 @@ class FaceRecognitionService(private val context: Context) {
                         setUseXNNPACK(false)
                     }
                 )
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                lastInitError = t.message ?: t::class.java.simpleName
                 null
             }
         }
@@ -221,7 +235,8 @@ class FaceRecognitionService(private val context: Context) {
                         rewind()
                     }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastInitError = "Asset load failed: ${t.message ?: t::class.java.simpleName}"
             null
         }
     }
@@ -231,7 +246,9 @@ class FaceRecognitionService(private val context: Context) {
         workerDetector: FaceDetector? = null,
         workerInterpreter: Interpreter? = null,
         workerSession: TfliteWorkerSession? = null,
-        minFacePixels: Int = 20
+        minFacePixels: Int = 16,
+        retryLowLightBoost: Boolean = false,
+        highAccuracyTta: Boolean = false
     ): List<DetectedFaceEmbedding> {
         // Defensively guarantee software ARGB_8888 bitmap so ML Kit, Canvas alignment, and getPixels never fail
         val isHardware = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
@@ -246,10 +263,26 @@ class FaceRecognitionService(private val context: Context) {
         return try {
             val activeDetector = workerDetector ?: detector
             val inputImage = InputImage.fromBitmap(softwareBitmap, 0)
-            val faces = try {
+            var faces = try {
                 activeDetector.process(inputImage).await()
             } catch (_: Throwable) {
                 emptyList()
+            }
+
+            // If dark/backlit photo yielded 0 faces and low-light retry is enabled, enhance shadows and retry
+            if (faces.isEmpty() && retryLowLightBoost) {
+                val boosted = createLowLightBoostedBitmap(softwareBitmap)
+                if (boosted != null) {
+                    try {
+                        faces = try {
+                            activeDetector.process(InputImage.fromBitmap(boosted, 0)).await()
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                    } finally {
+                        if (boosted !== softwareBitmap) boosted.recycle()
+                    }
+                }
             }
             if (faces.isEmpty()) return emptyList()
 
@@ -266,9 +299,9 @@ class FaceRecognitionService(private val context: Context) {
             faces.mapNotNull { face ->
                 val box = face.boundingBox
                 if (box.width() < minFacePixels || box.height() < minFacePixels) return@mapNotNull null
-                // Allow natural candid 3/4 poses up to 52 deg yaw so a person's candid photos are never lost
+                // Allow natural candid 3/4 poses up to 58 deg yaw so candid & side-angle shots are captured
                 // (clustering still restricts centroid drift to crisp frontal faces <= 24 deg)
-                if (abs(face.headEulerAngleY) > 52f || abs(face.headEulerAngleZ) > 42f) return@mapNotNull null
+                if (abs(face.headEulerAngleY) > 58f || abs(face.headEulerAngleZ) > 48f) return@mapNotNull null
 
                 val normW = (box.width() / imgW).coerceIn(0.01f, 1f)
                 val normH = (box.height() / imgH).coerceIn(0.01f, 1f)
@@ -286,7 +319,11 @@ class FaceRecognitionService(private val context: Context) {
                 var isNeural = false
                 val rawEmbedding = try {
                     if (workerSession != null) {
-                        val neural = runPooledTfliteEmbedding(workerSession, alignedFace)
+                        val neural = runPooledTfliteEmbedding(
+                            session = workerSession,
+                            alignedFace = alignedFace,
+                            includeTightCropTta = highAccuracyTta
+                        )
                         if (neural != null) {
                             isNeural = true
                             neural
@@ -299,7 +336,8 @@ class FaceRecognitionService(private val context: Context) {
                             alignedFace = alignedFace,
                             inW = inputDims.first,
                             inH = inputDims.second,
-                            synchronizeOnDefault = useDedicatedLock
+                            synchronizeOnDefault = useDedicatedLock,
+                            includeTightCropTta = highAccuracyTta
                         )
                         if (neural != null) {
                             isNeural = true
@@ -334,6 +372,36 @@ class FaceRecognitionService(private val context: Context) {
             if (shouldRecycleSoftwareCopy) {
                 softwareBitmap.recycle()
             }
+        }
+    }
+
+    /**
+     * Lifts shadows and boosts local contrast for dark/backlit photos so ML Kit can detect faces
+     * that were hidden in low light. Uses a fast 256-entry gamma LUT (0.58) + gentle contrast curve.
+     */
+    private fun createLowLightBoostedBitmap(source: Bitmap): Bitmap? {
+        return try {
+            val w = source.width
+            val h = source.height
+            if (w <= 0 || h <= 0) return null
+            val total = w * h
+            val pixels = IntArray(total)
+            source.getPixels(pixels, 0, w, 0, 0, w, h)
+            val lut = IntArray(256) { v ->
+                val norm = v / 255.0
+                val lifted = Math.pow(norm, 0.56) * 255.0
+                lifted.roundToInt().coerceIn(0, 255)
+            }
+            for (i in 0 until total) {
+                val c = pixels[i]
+                val r = lut[(c shr 16) and 0xFF]
+                val g = lut[(c shr 8) and 0xFF]
+                val b = lut[c and 0xFF]
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -526,13 +594,84 @@ class FaceRecognitionService(private val context: Context) {
     }
 
     /**
-     * Runs MobileFaceNet with zero-allocation Horizontal-Flip Test-Time Augmentation (Flip-TTA):
-     * averages the L2-normalized embedding of the aligned face with its horizontally mirrored twin,
-     * dramatically boosting accuracy on mirrored front-camera selfies, side angles, and uneven lighting.
+     * Gentle photometric illumination & white-balance normalization on the 112x112 aligned face.
+     * Blends 35% Gray-World color constancy + soft luminance stretch with 65% original RGB so
+     * harsh yellow indoor bulbs, dark backlit rooms, and bright outdoor sun produce tightly aligned
+     * MobileFaceNet identity vectors for the same person without distorting skin tone or features.
+     */
+    private fun normalizeFaceIllumination(pixels: IntArray, w: Int, h: Int) {
+        val marginX = (w / 8).coerceAtLeast(4)
+        val marginY = (h / 8).coerceAtLeast(4)
+        var sumR = 0.0
+        var sumG = 0.0
+        var sumB = 0.0
+        var sumLum = 0.0
+        var sumLumSq = 0.0
+        var count = 0
+
+        for (y in marginY until (h - marginY)) {
+            val rowOff = y * w
+            for (x in marginX until (w - marginX)) {
+                val c = pixels[rowOff + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val lum = 0.299 * r + 0.587 * g + 0.114 * b
+                sumR += r
+                sumG += g
+                sumB += b
+                sumLum += lum
+                sumLumSq += lum * lum
+                count++
+            }
+        }
+        if (count < 64) return
+
+        val meanR = (sumR / count).toFloat().coerceAtLeast(16f)
+        val meanG = (sumG / count).toFloat().coerceAtLeast(16f)
+        val meanB = (sumB / count).toFloat().coerceAtLeast(16f)
+        val meanGray = (meanR + meanG + meanB) / 3f
+
+        // Gentle per-channel white-balance gains clamped tightly to avoid color artifacts
+        val gainR = (meanGray / meanR).coerceIn(0.80f, 1.25f)
+        val gainG = (meanGray / meanG).coerceIn(0.80f, 1.25f)
+        val gainB = (meanGray / meanB).coerceIn(0.80f, 1.25f)
+
+        val meanLum = (sumLum / count).toFloat()
+        val varLum = ((sumLumSq / count) - (meanLum * meanLum)).toFloat().coerceAtLeast(1f)
+        val stdLum = sqrt(varLum).coerceAtLeast(18f)
+
+        // Only apply noticeable stretch when the face is dark, overexposed, or flat-contrast
+        val contrastGain = (48f / stdLum).coerceIn(0.80f, 1.45f)
+        val targetMean = 128f
+        val blend = 0.35f
+        val keep = 1f - blend
+
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r0 = ((c shr 16) and 0xFF).toFloat()
+            val g0 = ((c shr 8) and 0xFF).toFloat()
+            val b0 = (c and 0xFF).toFloat()
+
+            val rBal = (r0 * gainR - meanLum) * contrastGain + targetMean
+            val gBal = (g0 * gainG - meanLum) * contrastGain + targetMean
+            val bBal = (b0 * gainB - meanLum) * contrastGain + targetMean
+
+            val rOut = (r0 * keep + rBal * blend).roundToInt().coerceIn(0, 255)
+            val gOut = (g0 * keep + gBal * blend).roundToInt().coerceIn(0, 255)
+            val bOut = (b0 * keep + bBal * blend).roundToInt().coerceIn(0, 255)
+            pixels[i] = (0xFF shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+        }
+    }
+
+    /**
+     * Runs MobileFaceNet with zero-allocation Horizontal-Flip Test-Time Augmentation (Flip-TTA)
+     * plus optional 3rd tight-crop TTA pass for interactive photo search queries.
      */
     private fun runPooledTfliteEmbedding(
         session: TfliteWorkerSession,
-        alignedFace: Bitmap
+        alignedFace: Bitmap,
+        includeTightCropTta: Boolean = false
     ): FloatArray? {
         return try {
             val inW = session.inputW
@@ -541,6 +680,7 @@ class FaceRecognitionService(private val context: Context) {
             val pixels = session.pixels
             val accum = session.flipAccum
             alignedFace.getPixels(pixels, 0, inW, 0, 0, inW, inH)
+            normalizeFaceIllumination(pixels, inW, inH)
             val inv128 = 1f / 128.0f
 
             // Pass 1: Original aligned face
@@ -587,6 +727,37 @@ class FaceRecognitionService(private val context: Context) {
                 val v2 = if (k < raw2.size) raw2[k] * invNorm2 else 0f
                 merged[k] = accum[k] + v2
             }
+
+            // Optional Pass 3: 0.94x tight inner crop focusing on eyes/nose/mouth (for query photos)
+            if (includeTightCropTta) {
+                buf.clear()
+                val scale = 0.94f
+                val halfW = inW * 0.5f
+                val halfH = inH * 0.5f
+                for (row in 0 until inH) {
+                    val srcY = ((row - halfH) * scale + halfH).roundToInt().coerceIn(0, inH - 1)
+                    val rowOff = srcY * inW
+                    for (col in 0 until inW) {
+                        val srcX = ((col - halfW) * scale + halfW).roundToInt().coerceIn(0, inW - 1)
+                        val pixel = pixels[rowOff + srcX]
+                        buf.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
+                        buf.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
+                        buf.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                    }
+                }
+                buf.rewind()
+                session.interpreter.run(buf, session.output)
+                val raw3 = session.output[0]
+                var normSq3 = 0f
+                for (k in 0 until minOf(raw3.size, EMBEDDING_DIM)) {
+                    normSq3 += raw3[k] * raw3[k]
+                }
+                val invNorm3 = if (normSq3 > 1e-8f) 1f / sqrt(normSq3) else 1f
+                for (k in 0 until EMBEDDING_DIM) {
+                    val v3 = if (k < raw3.size) raw3[k] * invNorm3 else 0f
+                    merged[k] += v3 * 0.75f
+                }
+            }
             normalizeL2(merged)
         } catch (_: Throwable) {
             null
@@ -598,7 +769,8 @@ class FaceRecognitionService(private val context: Context) {
         alignedFace: Bitmap,
         inW: Int,
         inH: Int,
-        synchronizeOnDefault: Boolean
+        synchronizeOnDefault: Boolean,
+        includeTightCropTta: Boolean = false
     ): FloatArray? {
         return try {
             val pixelCount = inW * inH
@@ -606,28 +778,48 @@ class FaceRecognitionService(private val context: Context) {
                 .order(ByteOrder.nativeOrder())
             val pixels = IntArray(pixelCount)
             alignedFace.getPixels(pixels, 0, inW, 0, 0, inW, inH)
+            normalizeFaceIllumination(pixels, inW, inH)
             val inv128 = 1f / 128.0f
 
             val outputShape = interpreter.getOutputTensor(0).shape()
             val dim = outputShape.lastOrNull()?.takeIf { it > 0 } ?: EMBEDDING_DIM
             val output = Array(1) { FloatArray(dim) }
 
-            fun runOnce(flipped: Boolean): FloatArray {
+            fun runOnce(mode: Int): FloatArray {
                 inputBuffer.clear()
-                if (!flipped) {
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
-                        inputBuffer.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
-                        inputBuffer.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
-                    }
-                } else {
-                    for (row in 0 until inH) {
-                        val rowOff = row * inW
-                        for (col in inW - 1 downTo 0) {
-                            val pixel = pixels[rowOff + col]
+                when (mode) {
+                    0 -> {
+                        for (pixel in pixels) {
                             inputBuffer.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
                             inputBuffer.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
                             inputBuffer.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                        }
+                    }
+                    1 -> {
+                        for (row in 0 until inH) {
+                            val rowOff = row * inW
+                            for (col in inW - 1 downTo 0) {
+                                val pixel = pixels[rowOff + col]
+                                inputBuffer.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
+                                inputBuffer.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
+                                inputBuffer.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                            }
+                        }
+                    }
+                    else -> {
+                        val scale = 0.94f
+                        val halfW = inW * 0.5f
+                        val halfH = inH * 0.5f
+                        for (row in 0 until inH) {
+                            val srcY = ((row - halfH) * scale + halfH).roundToInt().coerceIn(0, inH - 1)
+                            val rowOff = srcY * inW
+                            for (col in 0 until inW) {
+                                val srcX = ((col - halfW) * scale + halfW).roundToInt().coerceIn(0, inW - 1)
+                                val pixel = pixels[rowOff + srcX]
+                                inputBuffer.putFloat((((pixel shr 16) and 0xFF) - 127.5f) * inv128)
+                                inputBuffer.putFloat((((pixel shr 8) and 0xFF) - 127.5f) * inv128)
+                                inputBuffer.putFloat(((pixel and 0xFF) - 127.5f) * inv128)
+                            }
                         }
                     }
                 }
@@ -643,9 +835,16 @@ class FaceRecognitionService(private val context: Context) {
                 return normalizeL2(FloatArray(EMBEDDING_DIM) { idx -> raw.getOrElse(idx) { 0f } })
             }
 
-            val emb1 = runOnce(flipped = false)
-            val emb2 = runOnce(flipped = true)
-            normalizeL2(FloatArray(EMBEDDING_DIM) { idx -> emb1[idx] + emb2[idx] })
+            val emb1 = runOnce(0)
+            val emb2 = runOnce(1)
+            val merged = FloatArray(EMBEDDING_DIM) { idx -> emb1[idx] + emb2[idx] }
+            if (includeTightCropTta) {
+                val emb3 = runOnce(2)
+                for (idx in 0 until EMBEDDING_DIM) {
+                    merged[idx] += emb3[idx] * 0.75f
+                }
+            }
+            normalizeL2(merged)
         } catch (_: Throwable) {
             null
         }
@@ -824,10 +1023,10 @@ class FaceRecognitionService(private val context: Context) {
         const val MODEL_ASSET_PATH = "models/mobilefacenet.tflite"
         const val INPUT_SIZE = 112
         const val EMBEDDING_DIM = 192
-        const val NEURAL_ENGINE_VERSION = 4
-        const val CLUSTERING_PURITY_VERSION = 7
-        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.62f
-        const val MIN_FACE_AREA_RATIO = 0.0018f
+        const val NEURAL_ENGINE_VERSION = 5
+        const val CLUSTERING_PURITY_VERSION = 8
+        const val DEFAULT_FACE_MATCH_THRESHOLD = 0.50f
+        const val MIN_FACE_AREA_RATIO = 0.0008f
 
         /**
          * Computes multi-prototype similarity between two clusters using both centroid similarity

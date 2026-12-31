@@ -18,7 +18,7 @@ import kotlinx.serialization.json.Json
 data class SmartPhotoBackupPayload(
     val formatVersion: Int = 1,
     val exportedAtMillis: Long = System.currentTimeMillis(),
-    val faceMatchThreshold: Float = 0.62f,
+    val faceMatchThreshold: Float = 0.50f,
     val chargingOnlyIndexing: Boolean = false,
     val clusters: List<BackedUpCluster> = emptyList(),
     val shortcuts: List<BackedUpShortcut> = emptyList(),

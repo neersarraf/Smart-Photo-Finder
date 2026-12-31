@@ -95,6 +95,7 @@ fun SettingsScreen(
     totalPhotoCount: Int,
     indexedPhotoCount: Int,
     isUsingTfliteMobileFaceNet: Boolean,
+    faceEngineDiagnostics: String = "",
     installedSigningCertSha256: String?,
     updateState: UpdateCheckState,
     updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
@@ -102,6 +103,7 @@ fun SettingsScreen(
     onSyncNow: () -> Unit,
     onFullReindex: () -> Unit,
     onReclusterFaces: () -> Unit = {},
+    onDeepRescanFaces: () -> Unit = {},
     isReclusteringFaces: Boolean = false,
     onClearCaches: () -> Unit,
     onFaceThresholdChange: (Float) -> Unit,
@@ -699,13 +701,13 @@ fun SettingsScreen(
                                     )
                                 }
                                 Slider(
-                                    value = settings.faceMatchThreshold.coerceIn(0.48f, 0.82f),
+                                    value = settings.faceMatchThreshold.coerceIn(0.38f, 0.76f),
                                     onValueChange = onFaceThresholdChange,
-                                    valueRange = 0.48f..0.82f,
+                                    valueRange = 0.38f..0.76f,
                                     modifier = Modifier.testTag("face_threshold_slider")
                                 )
                                 Text(
-                                    text = "Default 0.56 balances full recall & high accuracy. Lower catches tougher angles; higher is stricter.",
+                                    text = "Default 0.50 is calibrated for MobileFaceNet 192-D AI. Lower (0.42–0.48) finds tougher angles & lighting; higher (0.55–0.65) is stricter.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -730,6 +732,19 @@ fun SettingsScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text("Re-group Faces Now (~1s)")
                                     }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                FilledTonalButton(
+                                    onClick = onDeepRescanFaces,
+                                    enabled = !isReclusteringFaces,
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_deep_face_rescan_button")
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Deep AI Face Re-Scan (keeps names & OCR)")
                                 }
                             }
 
@@ -853,7 +868,9 @@ fun SettingsScreen(
                                 )
                                 PermissionStatusRow(
                                     "Face engine",
-                                    if (isUsingTfliteMobileFaceNet) "Neural (Offline)" else "Standard",
+                                    faceEngineDiagnostics.ifBlank {
+                                        if (isUsingTfliteMobileFaceNet) "MobileFaceNet 192-D AI (Active)" else "Standard"
+                                    },
                                     granted = isUsingTfliteMobileFaceNet
                                 )
                                 if (!installedSigningCertSha256.isNullOrBlank()) {

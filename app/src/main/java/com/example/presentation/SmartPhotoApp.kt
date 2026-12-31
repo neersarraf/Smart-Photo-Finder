@@ -660,6 +660,7 @@ private fun SmartPhotoLoadedContent(
                                     onOpenCameraSearch = { navController.navigate(CameraSearchRoute) },
                                     onScanFacesNow = { viewModel.startIncrementalSync(forceFullReindex = false) },
                                     onReclusterFaces = viewModel::reclusterFacesNow,
+                                    onDeepRescanFaces = viewModel::startDeepFaceRescanOnly,
                                     onRenameCluster = viewModel::renameCluster,
                                     onLinkClusterToContact = viewModel::linkClusterToContact,
                                     onMergeClusters = viewModel::mergeClusters,
@@ -726,6 +727,9 @@ private fun SmartPhotoLoadedContent(
                                     totalPhotoCount = totalPhotoCount,
                                     indexedPhotoCount = indexedPhotoCount,
                                     isUsingTfliteMobileFaceNet = isUsingTfliteMobileFaceNet,
+                                    faceEngineDiagnostics = remember(isUsingTfliteMobileFaceNet) {
+                                        viewModel.getFaceEngineDiagnostics()
+                                    },
                                     installedSigningCertSha256 = installedSigningCertSha256,
                                     updateState = updateState,
                                     updateDownloadState = updateDownloadState,
@@ -739,6 +743,7 @@ private fun SmartPhotoLoadedContent(
                                         viewModel.showMessage("Full offline re-indexing started")
                                     },
                                     onReclusterFaces = viewModel::reclusterFacesNow,
+                                    onDeepRescanFaces = viewModel::startDeepFaceRescanOnly,
                                     isReclusteringFaces = isReclusteringFaces,
                                     onClearCaches = viewModel::clearAiCaches,
                                     onFaceThresholdChange = viewModel::setFaceMatchThreshold,

@@ -490,6 +490,12 @@ interface SmartPhotoDao {
     @Query("UPDATE photo_faces SET clusterId = :targetClusterId WHERE clusterId = :sourceClusterId")
     suspend fun reassignFacesToCluster(sourceClusterId: Long, targetClusterId: Long)
 
+    @Query("UPDATE photo_faces SET clusterId = :targetClusterId, userConfirmed = 1 WHERE clusterId = :sourceClusterId")
+    suspend fun reassignAndConfirmFacesToCluster(sourceClusterId: Long, targetClusterId: Long)
+
+    @Query("UPDATE photo_faces SET clusterId = :targetClusterId, userConfirmed = 1 WHERE id IN (:faceIds)")
+    suspend fun bulkAssignAndConfirmFaces(faceIds: List<Long>, targetClusterId: Long)
+
     @Query("DELETE FROM face_clusters WHERE id = :clusterId")
     suspend fun deleteClusterById(clusterId: Long)
 
